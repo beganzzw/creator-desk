@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 function userCache() {
   if (process.env.CREATOR_DESK_CACHE_DIR) return resolve(process.env.CREATOR_DESK_CACHE_DIR)
@@ -56,7 +56,26 @@ export async function ensureFrontend(app) {
   console.error(`正在构建工作台界面：${project}`)
   try {
     await mkdir(join(project, 'node_modules'))
-    for (const [name, path] of packages) await symlink(path, join(project, 'node_modules', name), 'junction')
+    let cli = require.resolve('next/dist/bin/next')
+    for (const [name, path] of packages) {
+      const target = join(project, 'node_modules', name)
+      if (name === 'next' && isAbsolute(relative(await realpath(project), path))) {
+        // Webpack constructs its client entry relative to the project. On Windows
+        // a relative path cannot span volumes, including through an npm junction.
+        await cp(path, target, { recursive: true, verbatimSymlinks: true })
+        const nextPackage = JSON.parse(await readFile(join(path, 'package.json')))
+        const resolver = createRequire(join(path, 'package.json'))
+        for (const dep of Object.keys({ ...nextPackage.dependencies, ...nextPackage.optionalDependencies, ...nextPackage.peerDependencies })) {
+          if (manifest.dependencies[dep]) continue
+          const depRoot = resolver.resolve.paths(dep)?.map(base => join(base, dep)).find(dir => existsSync(join(dir, 'package.json')))
+          if (!depRoot) continue
+          const dest = join(project, 'node_modules', dep)
+          await mkdir(dirname(dest), { recursive: true })
+          await symlink(depRoot, dest, 'junction')
+        }
+        cli = join(target, 'dist', 'bin', 'next')
+      } else await symlink(path, target, 'junction')
+    }
     await writeFile(join(project, 'package.json'), JSON.stringify({ private: true, dependencies: manifest.dependencies }))
     await writeFile(join(project, 'next.config.mjs'), 'export default { outputFileTracingRoot: import.meta.dirname }\n')
     for (const [file, contents] of files) {
@@ -64,7 +83,7 @@ export async function ensureFrontend(app) {
       await mkdir(dirname(dest), { recursive: true })
       await writeFile(dest, contents)
     }
-    await build(project, require.resolve('next/dist/bin/next'))
+    await build(project, cli)
     await rm(join(project, '.next', 'cache'), { recursive: true, force: true })
     await writeFile(join(project, '.ready'), '')
     return project

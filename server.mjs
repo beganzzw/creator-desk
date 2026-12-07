@@ -11,9 +11,19 @@ import { blockedPublish, liveStates, loadCatalog, publishingPages, root, states 
 import { publishMaterial } from './publish-material.mjs'
 import { createAgentRunner } from './agent-runner.mjs'
 import { listAgentModels } from './agent-models.mjs'
+import { checkUpdate, getUpdateInfo } from './auto-update.mjs'
 import { createStickerSync } from './sticker-sync.mjs'
 
 checkStorage()
+const currentVersion = JSON.parse(readFileSync(join(app, 'package.json'), 'utf8')).version
+let updateCheck
+async function updateStatus(check) {
+  if (check && !updateCheck) updateCheck = checkUpdate().finally(() => { updateCheck = undefined })
+  const info = await (check ? updateCheck : getUpdateInfo())
+  return { currentVersion, latestVersion: info.latestVersion ?? null, readyVersion: info.version && info.version !== currentVersion ? info.version : null,
+    checkedAt: info.lastCheck ?? null, enabled: info.automaticEnabled, installed: info.installed,
+    message: info.message ?? '' }
+}
 const manifest = JSON.parse(readFileSync(join(app, 'chrome-extension', 'manifest.json'), 'utf8'))
 const extensionId = createHash('sha256').update(Buffer.from(manifest.key, 'base64')).digest('hex').slice(0, 32).replace(/[0-9a-f]/g, value => String.fromCharCode(97 + parseInt(value, 16)))
 const extensionOrigin = `chrome-extension://${extensionId}`
@@ -471,7 +481,7 @@ const server = createServer(async (req, res) => {
     const token = req.headers['x-desk-run']
     if (token != null && req.method !== 'GET' && !taskUpdate) return response(res, 409, { error: '自动任务只能通过原任务回写。' })
     if (req.method === 'GET' && pathname === '/api/service') {
-      return response(res, 200, { app: 'creator-desk', frontend: 'next-react', pid: process.pid, startedAt, controlId, activeTasks: activeTasks(), managed: Boolean(controlFile) })
+      return response(res, 200, { app: 'creator-desk', version: currentVersion, frontend: 'next-react', pid: process.pid, startedAt, controlId, activeTasks: activeTasks(), managed: Boolean(controlFile) })
     }
     if (req.method === 'POST' && pathname === '/api/service/stop') {
       if (req.headers['x-desk-control'] !== controlToken) return response(res, 403, { error: '请使用本机工作台命令停止服务。' })
@@ -494,6 +504,14 @@ const server = createServer(async (req, res) => {
       return await renderPage(req, res)
     }
     if (req.method === 'GET' && staticFiles.has(pathname)) return file(res, join(app, staticFiles.get(pathname)))
+    if (pathname === '/api/update') {
+      if (req.method === 'GET') return response(res, 200, await updateStatus(false))
+      if (req.method === 'POST') {
+        if (!req.headers['content-type']?.startsWith('application/json')) return response(res, 415, { error: '请提交 JSON 表单。' })
+        if ((await input(req))?.action !== 'check') return response(res, 400, { error: '请选择检查更新。' })
+        return response(res, 200, await updateStatus(true))
+      }
+    }
     if (req.method === 'GET' && pathname === '/api/catalog') return response(res, 200, catalogPayload())
     // Both routes return {status, mode, lastCheckedAt, message, changes, login, version, report}.
     // report: null | {checked, changed, skipped, unbound, partial, errors, loginRequired, unmatchedTitles} (last finished run).

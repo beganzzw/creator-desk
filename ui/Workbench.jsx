@@ -29,6 +29,97 @@ function Clock() {
   return <time id="clock" className="clock" aria-label="当前时间"><small>{parts.month || '--'}/{parts.day || '--'} {parts.weekday}</small>{parts.hour || '--'}:{parts.minute || '--'}</time>
 }
 
+function ServiceVersion({ preserveEditingFocus }) {
+  const [status, setStatus] = useState(null)
+  const [open, setOpen] = useState(false)
+  const [checking, setChecking] = useState(false)
+  const [feedback, setFeedback] = useState('')
+  const pending = useRef(null)
+  const container = useRef(null)
+  const trigger = useRef(null)
+
+  const load = useCallback(async (check = false) => {
+    if (pending.current?.check) return
+    pending.current?.controller.abort()
+    const controller = new AbortController()
+    pending.current = { controller, check }
+    setChecking(check)
+    setFeedback('')
+    try {
+      const result = await request('/api/update', check ? { action: 'check' } : undefined, controller.signal)
+      if (!controller.signal.aborted) {
+        setStatus(result)
+        if (check && !result.message) setFeedback('版本检查已完成。')
+      }
+    } catch (e) {
+      if (!controller.signal.aborted) setFeedback(`无法${check ? '检查更新' : '读取版本信息'}。请确认${check ? '网络连接' : '本地服务连接'}后重试。${e instanceof SyntaxError ? '' : e.message}`)
+    } finally {
+      if (!controller.signal.aborted) {
+        pending.current = null
+        setChecking(false)
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    void load()
+    return () => pending.current?.controller.abort()
+  }, [load])
+
+  useEffect(() => {
+    if (!open) return
+    function dismissOutside(event) {
+      if (!container.current.contains(event.target)) setOpen(false)
+    }
+    function escape(event) {
+      if (event.key !== 'Escape') return
+      if (container.current.contains(document.activeElement)) trigger.current.focus()
+      setOpen(false)
+    }
+    document.addEventListener('pointerdown', dismissOutside)
+    document.addEventListener('focusin', dismissOutside)
+    document.addEventListener('keydown', escape)
+    return () => {
+      document.removeEventListener('pointerdown', dismissOutside)
+      document.removeEventListener('focusin', dismissOutside)
+      document.removeEventListener('keydown', escape)
+    }
+  }, [open])
+
+  const source = status?.installed === false
+  const guidance = source ? '保存编辑并等任务结束后，由部署者按源码部署流程更新。'
+    : <>保存编辑并等队列任务结束后，运行 <code>creator-desk stop</code>。{!status?.enabled && <>如需手动更新全局安装，运行 <code>npm install -g creator-desk@latest</code>。</>}再从原工作区运行 <code>creator-desk</code> 启动。</>
+  const version = value => /^\d/.test(value) ? `v${value}` : value
+  return <div className="service-version" ref={container}>
+    <button type="button" ref={trigger} className="light ok service-trigger" aria-expanded={open} aria-controls="service-version-panel"
+      title="查看服务版本与更新" onMouseDown={preserveEditingFocus} onClick={() => {
+        if (!open && !pending.current) void load()
+        setOpen(!open)
+      }}>
+      本地服务 运行中 <span>{status?.currentVersion ? version(status.currentVersion) : '版本'}</span>
+    </button>
+    <section id="service-version-panel" className="service-panel" aria-labelledby="service-version-title" hidden={!open}>
+      <h2 id="service-version-title">服务版本与更新</h2>
+      {status && <>
+        <dl>
+          <dt>运行版本</dt><dd>{version(status.currentVersion)}</dd>
+          <dt>自动更新</dt><dd>{source ? '源码部署 · 手动更新' : status.enabled ? '已开启（全局安装默认）' : <>已关闭<br /><code>CREATOR_DESK_AUTO_UPDATE=0</code></>}</dd>
+          <dt>最近查到的版本</dt><dd>{status.latestVersion ? version(status.latestVersion) : '暂无记录'}</dd>
+          {status.readyVersion && <><dt>已就绪</dt><dd>{version(status.readyVersion)}</dd></>}
+          <dt>上次检查</dt><dd>{status.checkedAt ? <time dateTime={status.checkedAt}>{new Date(status.checkedAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}（北京时间）</time> : '尚未检查'}</dd>
+        </dl>
+        {status.enabled && !source && <p>服务停止后，下次启动时若距上次检查已满 24 小时或从未检查，启动器会检查更新，自动下载并切换到新版。</p>}
+        <p>{guidance}</p>
+      </>}
+      <p role="status" className="service-feedback">{feedback || (checking ? '正在检查版本信息…' : status?.message || (!status ? '正在读取版本信息…' : ''))}</p>
+      <div className="service-check">
+        <button type="button" className="btn btn-pill" aria-describedby="service-check-hint" aria-disabled={checking} onMouseDown={preserveEditingFocus} onClick={() => load(true)}>检查更新</button>
+        <span id="service-check-hint">仅查询版本信息</span>
+      </div>
+    </section>
+  </div>
+}
+
 export default function Workbench() {
   const [catalog, setCatalog] = useState(null)
   const [view, setView] = useState('overview')
@@ -216,7 +307,7 @@ export default function Workbench() {
             </nav>
             <div className="top-right">
               <div className="lights" id="top-lights" aria-label="工作区状态">
-                <span className="light ok">本地服务 运行中</span>
+                <ServiceVersion preserveEditingFocus={preserveEditingFocus} />
                 <span className={'light' + (catalog ? ' ok' : '')} id="light-works">
                   {catalog ? `${catalog.works.length} 件作品 · ${new Set(catalog.works.map(w => w.series)).size} 系列` : '读取中'}
                 </span>

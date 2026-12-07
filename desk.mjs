@@ -4,7 +4,8 @@ import { mkdir, open, readFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import { dirname, isAbsolute, join, relative } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { ensureFrontend, frontendCache } from './scripts/prepare-release.mjs'
+import { pathToFileURL } from 'node:url'
+import { frontendCache } from './scripts/prepare-release.mjs'
 import { app, checkStorage, controlFingerprint, controlPath, database, installed, port, workspace } from './runtime-paths.mjs'
 
 const address = `http://127.0.0.1:${port}`
@@ -23,7 +24,12 @@ const help = `自媒体工作台
   creator-desk status           查看当前端口的服务和活动任务数
   creator-desk open             在默认浏览器中打开正在运行的工作台
   creator-desk stop             请求停止工作台，有活动任务时会被拒绝
+  creator-desk --version        显示下次冷启动可用的本地版本
+  creator-desk check-update     查询稳定版元数据，显示本地版本和当前服务状态
   creator-desk --help           显示用法
+
+npm 安装的启动器只在服务冷启动时自动检查并准备新版，常规检查间隔为 24 小时。
+服务运行期间再次启动会复用当前进程。设置 CREATOR_DESK_AUTO_UPDATE=0 可关闭自动检查和下载。
 
 CREATOR_DESK_PORT 默认 8789。全局安装默认以启动目录作为作品工作区，数据库位于工作区的 自媒体工作台/data/desk.sqlite。
 源码部署默认读取程序上一级工作区，数据库位于程序的 data/desk.sqlite。
@@ -90,39 +96,120 @@ async function probe() {
   return body
 }
 
-async function startServer() {
-  checkStorage()
-  await ensureFrontend(app)
+async function attemptLaunch({ appDir }, log) {
+  try {
+    const { ensureFrontend } = await import(pathToFileURL(join(appDir, 'scripts', 'prepare-release.mjs')).href)
+    await ensureFrontend(appDir)
+  } catch (failure) {
+    return { failure }
+  }
+  // An older launcher may have started a service during staging or prebuild.
+  const existing = await probe()
+  if (existing) return { service: existing }
+
+  const child = spawn(process.execPath, [join(appDir, 'server.mjs')], {
+    cwd: appDir,
+    env: { ...process.env, CREATOR_DESK_BOOTSTRAP: app, CREATOR_DESK_CACHE_DIR: frontendCache,
+      CREATOR_DESK_WORKSPACE: workspace, CREATOR_DESK_DB: database, CREATOR_DESK_PORT: String(port) },
+    detached: true,
+    windowsHide: true,
+    stdio: ['ignore', log.fd, log.fd],
+  })
+  let failure
+  let deadline = Date.now() + 20000
+  function exited(error) {
+    failure = error
+    deadline = Math.min(deadline, Date.now() + 1000)
+  }
+  child.once('error', exited)
+  child.once('exit', (code, signal) => exited(new Error(`服务进程已退出（${code ?? signal}）`)))
+  child.unref()
+  do {
+    try {
+      const service = await probe()
+      if (service) return { service, pid: child.pid }
+    } catch (error) {
+      if (!['ECONNRESET', 'ABORT_ERR'].includes(error.cause?.code)) throw error
+    }
+    await delay(125)
+  } while (Date.now() < deadline)
+  if (failure) return { failure }
+  throw new Error(`等待 PID ${child.pid} 就绪超时，请用 creator-desk status 查看服务。`)
+}
+
+async function launchCold() {
+  const { resolveLaunchUpdate, markLaunchSuccess, rejectLaunchUpdate } = await import('./auto-update.mjs')
+  let selection = await resolveLaunchUpdate()
+  if (selection.message) console.error(selection.message)
   await mkdir(directory, { recursive: true })
   const log = await open(logFile, 'a', 0o600)
-  let exitMessage
+  const failed = new Set()
   try {
-    const child = spawn(process.execPath, [join(app, 'server.mjs')], {
-      cwd: app,
-      env: { ...process.env, CREATOR_DESK_CACHE_DIR: frontendCache, CREATOR_DESK_WORKSPACE: workspace, CREATOR_DESK_DB: database, CREATOR_DESK_PORT: String(port) },
-      detached: true,
-      windowsHide: true,
-      stdio: ['ignore', log.fd, log.fd],
-    })
-    child.on('error', error => { exitMessage = error.message })
-    child.once('exit', (code, signal) => { exitMessage = `退出码或信号 ${code ?? signal}` })
-    child.unref()
+    for (;;) {
+      const { service, pid, failure } = await attemptLaunch(selection, log)
+      if (service) {
+        if (pid && service.pid === pid) {
+          if (!service.managed) throw new Error(`工作台 PID ${pid} 缺少控制凭据。`)
+          await readControl(service, 'start')
+          let version = service.version
+          if (version === undefined) {
+            // 1.1.x identifies the process and its binding but omits the version.
+            const manifest = JSON.parse(await readFile(join(selection.appDir, 'package.json'), 'utf8'))
+            if (manifest.name !== 'creator-desk') throw new Error(`PID ${pid} 的程序目录缺少匹配的 creator-desk 包信息。`)
+            version = manifest.version
+          }
+          if (version !== selection.version) throw new Error(`PID ${pid} 的服务版本与所选版本 ${selection.version} 不匹配。`)
+          try { await markLaunchSuccess(selection.appDir) } catch (error) {
+            console.error(`工作台已启动，保存版本 ${selection.version} 的启动记录失败：${error.message}`)
+          }
+          return { ...service, version }
+        }
+        return service
+      }
+
+      // Only a failed prebuild or an exited child can reach rollback. A probe
+      // error or a still-starting child must never trigger another launch.
+      const existing = await probe()
+      if (existing) return existing
+      if (selection.appDir === app) throw failure
+      failed.add(selection.appDir)
+      await rejectLaunchUpdate(selection.appDir)
+      console.error(`工作台 ${selection.version} 启动失败：${failure.message}`)
+      const local = await resolveLaunchUpdate({ check: false })
+      // Another staged but untried version can sort ahead of the last working one.
+      selection = local.appDir === selection.fallback?.appDir ? local : local.fallback ?? local
+      if (failed.has(selection.appDir)) throw new Error(`回退后仍选中了启动失败的版本 ${selection.version}。`)
+      console.error(`尝试使用工作台 ${selection.version}。`)
+    }
+  } catch (error) {
+    throw new Error(`${error.message}\n服务日志：${logFile}`, { cause: error })
   } finally {
     await log.close()
   }
+}
 
-  let deadline = Date.now() + 20000
+async function startServer() {
+  checkStorage()
+  // A separate per-port SQLite lock is released by the OS even if this CLI
+  // exits during a build. It never locks the workspace database.
+  await mkdir(dirname(controlFile), { recursive: true, mode: 0o700 })
+  const { DatabaseSync } = await import('node:sqlite')
+  const lock = new DatabaseSync(join(dirname(controlFile), `desk-${port}.start.sqlite`))
   try {
-    do {
-      const running = await probe()
-      if (running) return running
-      // A concurrent starter may have won the bind just as our child exited.
-      if (exitMessage) deadline = Math.min(deadline, Date.now() + 1000)
-      await delay(125)
-    } while (Date.now() < deadline)
-    throw new Error(exitMessage ? `服务进程已退出（${exitMessage}）` : '等待服务就绪超时')
-  } catch (error) {
-    throw new Error(`${error.message}\n服务日志：${logFile}`)
+    for (;;) {
+      try {
+        lock.exec('BEGIN IMMEDIATE')
+        break
+      } catch (error) {
+        if (error.errcode !== 5) throw error // SQLITE_BUSY
+        const service = await probe()
+        if (service) return service
+        await delay(125)
+      }
+    }
+    return await probe() || await launchCold()
+  } finally {
+    lock.close()
   }
 }
 
@@ -218,12 +305,24 @@ async function stopServer(service, control) {
 
 async function main([command = 'start', ...args]) {
   if ((command === '--help' || command === '-h') && !args.length) return console.log(help)
+  if (command === '--version' && !args.length) {
+    const { getUpdateInfo } = await import('./auto-update.mjs')
+    const { version, bootstrapVersion } = await getUpdateInfo()
+    return console.log(version + (version === bootstrapVersion ? '' : `（启动器 ${bootstrapVersion}）`))
+  }
   const [option] = args
-  if (!['start', 'open', 'status', 'stop'].includes(command) || (args.length > 0 &&
+  if (!['start', 'open', 'status', 'stop', 'check-update'].includes(command) || (args.length > 0 &&
       (command !== 'start' || args.length !== 1 || !['--no-open', '--app'].includes(option)))) {
     throw new Error('命令或参数无效。运行 creator-desk --help 查看用法。')
   }
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('CREATOR_DESK_PORT 必须是 1 到 65535 的整数。')
+  if (command === 'check-update') {
+    const { checkUpdate } = await import('./auto-update.mjs')
+    const info = await checkUpdate()
+    console.log(`启动器 ${info.bootstrapVersion}  下次冷启动的本地版本 ${info.version}  最新稳定版 ${info.latestVersion ?? '未知'}`)
+    if (!info.installed) console.log('当前为源码部署，请按源码部署方式更新。')
+    if (info.message) console.log(info.message)
+  }
   let service = await probe()
   if (!service && command === 'start') service = await startServer()
   if (!service) {
@@ -232,6 +331,7 @@ async function main([command = 'start', ...args]) {
     return console.log(stopped)
   }
   if (service === legacyService) {
+    if (command === 'check-update') return console.log(`当前运行旧版工作台（版本未知）  ${address}`)
     if (installed) throw new Error(`端口 ${port} 上的旧版工作台缺少工作区绑定，请使用原启动入口。`)
     if (command === 'stop') throw new Error('旧版工作台缺少停止接口。请等 Agent 任务完成后，从原启动入口关闭。')
     console.log(`旧版工作台已运行  ${address}`)
@@ -239,7 +339,7 @@ async function main([command = 'start', ...args]) {
     if (!service.managed && (command === 'stop' || installed)) throw new Error(`工作台 PID ${service.pid} 缺少控制凭据。`)
     const control = (installed || service.controlId !== undefined || command === 'stop') ? await readControl(service, command) : null
     if (command === 'stop') return stopServer(service, control)
-    console.log(`工作台正在运行  ${address}  PID ${service.pid}  活动任务 ${service.activeTasks}  启动时间 ${service.startedAt}  受控 ${service.managed ? '是' : '否'}`)
+    console.log(`工作台正在运行  ${address}  版本 ${service.version ?? '未知'}  PID ${service.pid}  活动任务 ${service.activeTasks}  启动时间 ${service.startedAt}  受控 ${service.managed ? '是' : '否'}`)
   }
   if (command === 'open' || (command === 'start' && option !== '--no-open')) await openBrowser(option === '--app')
 }

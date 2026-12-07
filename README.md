@@ -36,7 +36,11 @@ creator-desk
 
 ### 更新版本
 
-运行 `creator-desk status` 确认服务空闲，执行 `creator-desk stop`，再运行 `npm install -g creator-desk@latest --registry=https://registry.npmjs.org/`。从原工作区重新启动后即可使用新版本。维护者的打包、安装验证、npm 发布和 GitHub 标签步骤见 [版本发布流程](RELEASING.md)。
+从 1.2.0 起，通过 npm 安装的启动器默认开启自动更新。服务停止后首次运行 `creator-desk` 时，启动器会检查 npm 官方仓库的 `latest`，常规检查间隔为 24 小时。发现更高的稳定版本后，启动器会校验压缩包，在用户缓存中安装并构建新版，再用原作品目录、端口和数据库启动。再次打开正在运行的工作台会复用当前服务。关闭浏览器窗口后，后台服务仍会继续运行。
+
+点击顶栏的「本地服务」可以查看正在运行的版本，并手动检查更新。终端也可以运行 `creator-desk check-update`。要使用新版本，请等工作结束后执行 `creator-desk stop`，再执行 `creator-desk`。终端的 `creator-desk --version` 显示下次启动选用的版本，`npm list -g creator-desk` 显示全局启动器版本。通过 `CREATOR_DESK_AUTO_UPDATE=0` 可以关闭自动检查和下载，继续使用本机已有版本。源码启动时可查看版本，按源码部署方式更新。
+
+1.1.x 及更早的启动器需要手动升级一次。在包含自动更新功能的版本发布到 npm 后，运行 `npm install -g creator-desk@latest --registry=https://registry.npmjs.org/`。维护者的打包、安装验证、npm 发布和 GitHub 标签步骤见 [版本发布流程](RELEASING.md)。
 
 ### 安装或重建
 

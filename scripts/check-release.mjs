@@ -15,7 +15,7 @@ const temporary = await mkdtemp(join(tmpdir(), 'creator-desk-check-'))
 const prefix = join(temporary, 'prefix')
 const workspace = join(temporary, 'workspace')
 const env = { ...process.env, NEXT_TELEMETRY_DISABLED: '1', CREATOR_DESK_WORKSPACE: workspace,
-  CREATOR_DESK_DB: join(workspace, '自媒体工作台', 'data', 'desk.sqlite'), CREATOR_DESK_CACHE_DIR: join(temporary, 'cache') }
+  CREATOR_DESK_AUTO_UPDATE: '0', CREATOR_DESK_DB: join(workspace, '自媒体工作台', 'data', 'desk.sqlite'), CREATOR_DESK_CACHE_DIR: join(temporary, 'cache') }
 const run = (args, cwd = root) => execFileSync(process.execPath, args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
 const npm = args => run([process.env.npm_execpath, ...args])
 
@@ -53,9 +53,15 @@ try {
   assert(desk('--help').includes('creator-desk start'))
   desk('start', '--no-open')
   try {
-    for (const path of ['/', '/api/catalog', '/api/sticker-sync']) {
+    for (const path of ['/', '/api/catalog', '/api/sticker-sync', '/api/update']) {
       const res = await fetch(address + path, { signal: AbortSignal.timeout(10_000) })
       assert.equal(res.status, 200, path)
+      if (path === '/api/update') {
+        const update = await res.json()
+        assert.equal(update.currentVersion, manifest.version)
+        assert.equal(update.installed, true)
+        assert.equal(update.enabled, false)
+      }
       if (path === '/api/catalog') {
         const catalog = await res.json()
         assert.equal(catalog.works.length, 0)

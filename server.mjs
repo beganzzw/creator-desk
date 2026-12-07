@@ -9,7 +9,7 @@ import next from 'next'
 import { ensureFrontend } from './scripts/prepare-release.mjs'
 import { blockedPublish, liveStates, loadCatalog, publishingPages, root, states } from './catalog.mjs'
 import { publishMaterial } from './publish-material.mjs'
-import { createAgentRunner } from './agent-runner.mjs'
+import { cleanupTaskSpaces, createAgentRunner } from './agent-runner.mjs'
 import { listAgentModels } from './agent-models.mjs'
 import { checkUpdate, getUpdateInfo } from './auto-update.mjs'
 import { createStickerSync } from './sticker-sync.mjs'
@@ -386,8 +386,13 @@ function recordReceipt(workId, platformId, receiptBody, task, update = {}, verif
     savePlan.run(workId, platformId, JSON.stringify(plan))
   }
   const tasks = task ? [task] : activeTasksForChannel.all(workId, platformId)
-  for (const row of tasks) saveTaskUpdate(row, 'done', update, receipt, verified)
-  return { draft: publishDetails(workId, platformId) }
+  const closedSpaces = []
+  for (const row of tasks) {
+    saveTaskUpdate(row, 'done', update, receipt, verified)
+    const spaceId = Number(JSON.parse(row.result_json).taskSpaceId) || 0
+    closedSpaces.push({ id: row.id, spaceId })
+  }
+  return { draft: publishDetails(workId, platformId), closedSpaces }
 }
 
 function updateAgentTask(id, body, token) {
@@ -624,6 +629,9 @@ const server = createServer(async (req, res) => {
       const result = transaction(() => updateAgentTask(id, body || {}, token))
       if (result.error) return response(res, result.errorStatus, { error: result.error })
       if (result.cancelled) runner.cancel(id)
+      for (const item of result.closedSpaces ?? []) {
+        cleanupTaskSpaces({ spaceId: item.spaceId, ...(runner.activeTaskId() !== item.id ? { receiptTask: item.id } : {}) })
+      }
       return response(res, 200, { task: hydrateTask(getTaskRow.get(id)), tasks: listAgentTasks(), catalog: catalogPayload() })
     }
     if ((req.method === 'POST' && pathname === '/api/agent/tasks/remove') || (req.method === 'DELETE' && pathname.startsWith('/api/agent/tasks/'))) {
@@ -648,6 +656,10 @@ const server = createServer(async (req, res) => {
       const body = await input(req)
       const rec = transaction(() => recordReceipt(body?.workId, body?.platform, body))
       if (rec.error) return response(res, rec.errorStatus, { error: rec.error })
+      for (const item of rec.closedSpaces ?? []) {
+        runner.cancel(item.id)
+        cleanupTaskSpaces({ spaceId: item.spaceId, receiptTask: item.id })
+      }
       return response(res, 200, rec.draft)
     }
     if (req.method === 'POST' && pathname === '/api/works') {
@@ -702,12 +714,15 @@ const server = createServer(async (req, res) => {
           for (const row of activeTasksForChannel.all(work.id, platform.id)) {
             if (row.status !== 'awaiting_user') continue
             saveTaskUpdate(row, 'done', {}, receipt)
-            finished.push(row.id)
+            finished.push({ id: row.id, spaceId: Number(JSON.parse(row.result_json).taskSpaceId) || 0 })
           }
         }
         return { finished }
       })
-      for (const id of finished) runner.cancel(id)
+      for (const item of finished) {
+        runner.cancel(item.id)
+        cleanupTaskSpaces({ spaceId: item.spaceId, receiptTask: item.id })
+      }
       return response(res, 200, catalogPayload())
     }
     return response(res, 404, { error: '找不到这个页面。' })

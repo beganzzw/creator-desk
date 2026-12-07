@@ -1,0 +1,95 @@
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { DatabaseSync } from 'node:sqlite'
+import test from 'node:test'
+import { createAgentRunner } from '../agent-runner.mjs'
+
+function makeDb() {
+  const db = new DatabaseSync(':memory:')
+  db.exec(`CREATE TABLE agent_tasks (
+    id TEXT PRIMARY KEY,
+    work_id TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    status TEXT NOT NULL,
+    note TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`)
+  return db
+}
+
+test('receipt phase exit cleans up leaked receipt space without closing user publishing space', async () => {
+  const db = makeDb()
+  const now = 1_700_000_000_000
+  db.prepare('INSERT INTO agent_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+    'task-abcd1234', 'work-1', 'xhs', 'prepare', 'awaiting_user', '',
+    JSON.stringify({ autoStart: true, taskSpaceId: 55, pageLabel: 'p1', receiptAttempts: 0, receiptNextCheckAt: now - 1000 }),
+    '2026-12-07 12:00:00', '2026-12-07 12:00:00',
+  )
+
+  const spawned = []
+  const cleanups = []
+  const runner = createAgentRunner({
+    db,
+    workspace: process.cwd(),
+    address: () => 'http://127.0.0.1:8789',
+    now: () => '2026-12-07 12:05:00',
+    nowMs: () => now,
+    spawnPi: (_cwd, args, opts) => {
+      const child = new EventEmitter()
+      child.stderr = new EventEmitter()
+      child.kill = () => {}
+      spawned.push({ args, env: opts.env, child })
+      return child
+    },
+    cleanupSpaces: (payload) => cleanups.push(payload),
+  })
+
+  runner.start()
+  assert.equal(spawned.length, 1)
+  assert.equal(spawned[0].env.CREATOR_DESK_PHASE, 'receipt')
+  assert.match(spawned[0].args.at(-1), /receipt task-abcd1234/)
+  assert.match(spawned[0].args.at(-1), /space\.finish\(\{ keep: \[\] \}\)/)
+
+  // Simulate receipt child exiting without writing complete (e.g. still pending or leaked tab)
+  spawned[0].child.emit('close', 0)
+  assert.deepEqual(cleanups, [{ receiptTask: 'task-abcd1234' }])
+  assert.equal(cleanups[0].spaceId, undefined)
+
+  runner.stop()
+})
+
+test('preparation phase failure does not auto-close the user publishing space', async () => {
+  const db = makeDb()
+  db.prepare('INSERT INTO agent_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+    'task-beef5678', 'work-1', 'douyin', 'prepare', 'queued', '',
+    JSON.stringify({ autoStart: true, taskSpaceId: 67, pageLabel: 'p1' }),
+    '2026-12-07 12:00:00', '2026-12-07 12:00:00',
+  )
+
+  const spawned = []
+  const cleanups = []
+  const runner = createAgentRunner({
+    db,
+    workspace: process.cwd(),
+    address: () => 'http://127.0.0.1:8789',
+    now: () => '2026-12-07 12:05:00',
+    spawnPi: (_cwd, args, opts) => {
+      const child = new EventEmitter()
+      child.stderr = new EventEmitter()
+      child.kill = () => {}
+      spawned.push({ args, env: opts.env, child })
+      return child
+    },
+    cleanupSpaces: (payload) => cleanups.push(payload),
+  })
+
+  runner.start()
+  assert.equal(spawned.length, 1)
+  assert.equal(spawned[0].env.CREATOR_DESK_PHASE, 'preparation')
+  spawned[0].child.emit('close', 1)
+  assert.deepEqual(cleanups, [])
+  runner.stop()
+})

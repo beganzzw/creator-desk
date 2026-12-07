@@ -30,7 +30,7 @@ $cli = Join-Path $skillDir 'scripts/desk_queue.mjs'
 
 ## 核对回执
 
-1. 用 `show <taskId>` 确认状态仍是 `awaiting_user`。在同一登录配置中新开独立核对页，只读查看作品管理列表或公开作品页。保留用户已有标签与编辑内容。
+1. 用 `show <taskId>` 确认状态仍是 `awaiting_user`。在同一登录配置中新开独立核对页，只读查看作品管理列表或公开作品页（新建空间名须包含 `receipt <taskId>`，并在 `try { ... } finally { await space.finish({ keep: [] }) }` 中关闭）。保留用户已有标签与编辑内容。
 2. 核对平台、账号、唯一匹配的作品内容、平台状态及实际提交或发布时间。视频号可使用 `scripts/channels_receipt.mjs`，按任务提示在独立页读取账号及作品行。比对该行的独有正文、话题、管理动作与平台时间，区分审核、草稿、定时和已发表作品。
-3. 证据齐全时使用 `complete <taskId> --status <published|listed|queued> --time "YYYY-MM-DDTHH:mm" --account "平台显示的账号" --message "核对页、作品匹配依据、平台状态和实际时间"`。时间换算为北京时间。有可见的公开作品链接时加 `--url`。
+3. 证据齐全时使用 `complete <taskId> --status <published|listed|queued> --time "YYYY-MM-DDTHH:mm" --account "平台显示的账号" --message "核对页、作品匹配依据、平台状态和实际时间"`。时间换算为北京时间。有可见的公开作品链接时加 `--url`。写回成功后，工作台会自动关闭原 Agent 创建的发布空间（保留用户自建标签页）。
 4. 证据不足、需登录或任务状态已变化时退出，交由工作台稍后调度。只关闭本次新开的核对页。所有写回均使用本技能 CLI。

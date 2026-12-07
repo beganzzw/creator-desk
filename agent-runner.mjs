@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
@@ -8,8 +9,24 @@ import { app } from './runtime-paths.mjs'
 const firstCheckMs = 90_000
 const maxBackoffMs = 4 * 60 * 60_000
 
+export function cleanupTaskSpaces({ spaceId, receiptTask } = {}) {
+  if (process.env.CREATOR_DESK_CLOSE_SPACE === '0') return
+  const validSpace = Number.isSafeInteger(spaceId) && spaceId > 0 ? String(spaceId) : ''
+  const validTask = typeof receiptTask === 'string' && /^task-[\da-f]+$/i.test(receiptTask) ? receiptTask : ''
+  if (!validSpace && !validTask) return
+  const script = pathToFileURL(join(app, 'scripts', 'close-task-space.mjs'))
+  if (validSpace) script.searchParams.set('space', validSpace)
+  if (validTask) script.searchParams.set('receiptTask', validTask)
+  const executable = process.platform === 'win32' ? 'ego-browser.exe' : 'ego-browser'
+  const url = script.href.replaceAll("'", '%27').replaceAll('$', '%24')
+  const child = execFile(executable, ['nodejs', '-e', `await import('${url}')`], {
+    windowsHide: true, timeout: 20_000, maxBuffer: 512 * 1024, encoding: 'utf8',
+  }, () => {})
+  child.unref()
+}
+
 // Both phases share one child slot. Only the current child receives its phase's token.
-export function createAgentRunner({ db, workspace, address, now, nowMs = Date.now, spawnPi = spawnAgentPi }) {
+export function createAgentRunner({ db, workspace, address, now, nowMs = Date.now, spawnPi = spawnAgentPi, cleanupSpaces = cleanupTaskSpaces }) {
   const automatic = "json_extract(result_json, '$.autoStart') = 1"
   const next = db.prepare(`SELECT id, result_json FROM agent_tasks WHERE status = 'queued' AND ${automatic} ORDER BY rowid LIMIT 1`)
   const change = db.prepare(`UPDATE agent_tasks SET status = ?, updated_at = ?, result_json = json_set(result_json, '$.message', ?) WHERE id = ? AND status = ? AND ${automatic}`)
@@ -65,7 +82,7 @@ export function createAgentRunner({ db, workspace, address, now, nowMs = Date.no
       platformHint = `视频号核对先运行以下只读命令（已包含本次工作台地址），读取助手首页账号及同一作品行的正文、管理动作和实际时间：ego-browser nodejs -e "await import('${probeUrl}')"。视频号作品列表以正文标识作品。若 matchingRecords 只有一项、独有正文及话题对应本期、账号一致，且该行具有平台时间和置顶/评论管理等已发表作品操作，且无审核中或定时标记，即按 published 调用 complete。短标题只用于填写，列表不展示短标题不影响作品匹配；没有公开链接时省略 --url。证据混入多条记录或状态模糊时退出。`
     }
     const prompt = receipt ? `用 ${skill} 的配套 CLI show ${id}，仅在任务仍为 awaiting_user 时核对一次。
-只在同一登录 profile 中新开的独立核对页查看作品管理或公开作品页。绝不接管、刷新或操作正在编辑的页，不点击发布、投稿或预约，不编辑或上传。退出时只关闭本次新建的核对页，绝不关闭用户标签。
+只在同一登录 profile 中新开的独立核对页查看作品管理或公开作品页（新建空间名必须包含 receipt ${id}，并在 try ... finally 中调用 await space.finish({ keep: [] })）。绝不接管、刷新或操作正在编辑的页，不点击发布、投稿或预约，不编辑或上传。退出时只关闭本次新建的核对页，绝不关闭用户标签。
 ${platformHint}
 核对同平台同账号的精确作品（以该平台实际展示的作品标识或独有内容匹配），读取平台显示的实际提交或发布时间并换算北京时间、实际状态及可见的作品公开链接。草稿、预定时间、相似标题和当前时间都不能作为证据。
 证据齐全才用配套 CLI complete ${id} --status <published|listed|queued> --time "YYYY-MM-DDTHH:mm" --account "<账号>" --message "<核对页来源、账号、作品匹配依据、平台显示的时间和状态>"，有可见的公开作品链接时加 --url。不要猜测。
@@ -91,8 +108,10 @@ ${platformHint}
     let diagnosis = 'Pi 已退出，尚未回写填表结果。请核对浏览器页面后重新派发。'
     const finish = () => {
       if (active?.token !== token) return
-      if (receipt) deferRetry()
-      else change.run('failed', now(), diagnosis, id, 'running')
+      if (receipt) {
+        deferRetry()
+        cleanupSpaces({ receiptTask: id })
+      } else change.run('failed', now(), diagnosis, id, 'running')
       active = null
       setImmediate(pump)
     }

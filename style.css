@@ -242,9 +242,7 @@ svg { display: block; }
 .service-panel h2 { color: var(--t1); font-size: 15px; }
 .service-panel dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; margin: 12px 0; }
 .service-panel dd { margin: 0; text-align: right; color: var(--t1); }
-.service-feedback:not(:empty) { margin-top: 8px; color: var(--t1); }
-.service-panel p + p:not(:empty) { margin-top: 8px; }
-.service-check { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
+.service-feedback:not(:empty) { margin-bottom: 8px; color: var(--t1); }
 .service-panel button[aria-disabled="true"] { cursor: wait; opacity: .65; }
 
 .top-actions { display: flex; align-items: center; gap: 6px; }
@@ -883,6 +881,43 @@ svg { display: block; }
 .detail-table th, .detail-table td { padding: 10px 12px; font-size: 12.5px; }
 .detail-table th { background: #fafafa; }
 .detail-snap-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+
+/* 流量采集与历史快照 */
+.traffic-sync { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; }
+.traffic-heading, .traffic-controls, .traffic-status, .traffic-fields, .traffic-form {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.traffic-heading { justify-content: space-between; }
+.traffic-heading h2 { font-size: 17px; }
+.traffic-auto { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.traffic-auto input { accent-color: var(--accent); width: 16px; height: 16px; }
+.traffic-fields, .traffic-form { align-items: end; min-width: 0; }
+.traffic-form { flex: 1 1 auto; }
+.traffic-fields label { display: grid; gap: 4px; max-width: 100%; color: var(--t2); font-size: 12px; }
+.traffic-fields input, .traffic-fields select { min-width: 0; max-width: 100%; width: 12rem; border-radius: 10px; }
+.traffic-fields select { width: auto; max-width: min(26rem, 100%); }
+.traffic-fields > .work-sub, .traffic-account { flex-basis: 100%; min-width: 0; }
+.traffic-status { padding-top: 10px; border-top: 1px solid var(--line); color: var(--t2); font-size: 13px; }
+.traffic-status strong { color: var(--t1); }
+.traffic-status progress { width: 5rem; height: 6px; accent-color: var(--accent); }
+.traffic-error { color: var(--crit); }
+.traffic-account summary, .traffic-history summary { cursor: pointer; font-size: 13px; font-weight: 550; }
+.traffic-account .work-sub, .traffic-account .table-wrap { margin-top: 6px; }
+.traffic-account table { min-width: 0; }
+.traffic-account th, .traffic-account td { overflow-wrap: anywhere; }
+.traffic-item-metric { display: inline-block; margin-inline-end: 12px; }
+.traffic-history { margin-top: 8px; }
+.traffic-history summary { color: var(--info); }
+.traffic-history .review-plat-block { margin-top: 8px; }
+.review-plat-block dd small { display: block; font-size: 11px; color: var(--t2); font-weight: 500; }
+@media (max-width: 650px) {
+  .traffic-fields, .traffic-form { display: grid; grid-template-columns: minmax(0, 1fr); align-items: stretch; }
+  .traffic-fields input, .traffic-fields select { width: 100%; }
+  .traffic-fields > .work-sub, .traffic-account { flex-basis: auto; }
+}
 
 /* 复盘按作品聚合卡片 */
 .review-work-grid {

@@ -72,9 +72,28 @@ function formatMetric(name, value) {
 }
 
 function parseTime(text) {
-  if (!text || text.length < 16) return NaN
-  const normalized = text.replace(' ', 'T').replace(/\s+\+08:00$/, '+08:00')
-  return Date.parse(normalized.endsWith('+08:00') ? normalized : `${normalized}+08:00`)
+  if (!text) return NaN
+  const normalized = text.length === 10 ? `${text}T00:00` : text.replace(' ', 'T').replace(/\s+(?=[+-]\d\d:\d\d$)/, '')
+  return Date.parse(/(?:Z|[+-]\d\d:\d\d)$/.test(normalized) ? normalized : `${normalized}+08:00`)
+}
+
+// A catalog response is immutable. Share its newest observations across rows and dialogs.
+const snapshotsByResponse = new WeakMap()
+export function latestSnapshots(snapshots) {
+  const cached = snapshotsByResponse.get(snapshots)
+  if (cached) return cached.slice()
+  const latest = new Map()
+  for (const snap of snapshots) {
+    const key = `${snap.platform}/${snap.workId}`
+    const previous = latest.get(key)
+    const captured = parseTime(snap.capturedAt)
+    if (!previous || (Number.isFinite(captured) && (!Number.isFinite(parseTime(previous.capturedAt)) || captured >= parseTime(previous.capturedAt)))) {
+      latest.set(key, snap)
+    }
+  }
+  const values = [...latest.values()]
+  snapshotsByResponse.set(snapshots, values)
+  return values.slice()
 }
 
 export function todayBeijing() {
@@ -92,16 +111,18 @@ export function useDesk() {
     const workById = id => catalog.works.find(work => work.id === id)
     const worksFor = series => catalog.works.filter(work => !series || work.series === series)
     const seriesNames = () => [...new Set(catalog.works.map(work => work.series))]
-    const snapshotFor = (workId, platformId) => catalog.snapshots.find(item => item.workId === workId && item.platform === platformId)
+    const latest = latestSnapshots(catalog.snapshots)
+    const snapshotFor = (workId, platformId) => latest.find(item => item.workId === workId && item.platform === platformId)
 
     function workHeadlineMetric(work) {
       const parts = []
-      for (const snap of catalog.snapshots.filter(item => item.workId === work.id)) {
+      for (const snap of latest.filter(item => item.workId === work.id)) {
         const m = snap.metrics
-        if (typeof m['观看数'] === 'number') parts.push(`${platformShortNames[snap.platform]} ${number.format(m['观看数'])} 观看`)
-        else if (typeof m['播放次数'] === 'number') parts.push(`${platformShortNames[snap.platform]} ${number.format(m['播放次数'])} 播放`)
-        else if (typeof m['累计发送'] === 'number') parts.push(`${number.format(m['累计发送'])} 发送`)
-        else if (typeof m['阅读人数'] === 'number') parts.push(`${platformShortNames[snap.platform]} ${number.format(m['阅读人数'])} 阅读`)
+        const name = ['观看数', '播放次数', '观看次数', '播放量', '播放总量', '累计发送', '阅读人数'].find(key => Number.isFinite(m[key]))
+        if (name) {
+          const prefix = snap.approximateMetrics?.includes(name) ? '约 ' : ''
+          parts.push(`${platformShortNames[snap.platform]} ${name} ${prefix}${number.format(m[name])}`)
+        }
       }
       return parts.length ? parts.join(' · ') : '—'
     }

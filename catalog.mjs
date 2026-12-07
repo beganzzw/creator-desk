@@ -145,6 +145,7 @@ export function loadCatalog(overrides, manualWorks = [], applyStickerSources) {
     if (!work.channels.xhs?.evidence) {
       work.channels.xhs = { ...work.channels.xhs, status: 'published', account: ai.xhsAccount, publishedAt: entry.publishedAt }
     }
+    if (entry.noteId && !work.channels.xhs.platformWorkId) work.channels.xhs.platformWorkId = String(entry.noteId)
     snapshot(id, 'xhs', entry, link(historicalPath, '历史同类视频数据'))
   }
   for (const entry of history?.['视频号历史快照'] ?? []) {

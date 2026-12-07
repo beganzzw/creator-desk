@@ -1,0 +1,188 @@
+/* Server protocol • ego-browser nodejs -e "await import(<module file URL>)".
+ * URL.searchParams.set('job', absolutePrivateTempJsonPath). Runner owns/deletes file.
+ * JSON {platform,account,mode:'works'|'account',interactive:boolean,works:[{workId,id?:platformNativeId,title,platformTitle?,body?,url?}],taskSpaceId?:number,pageLabel?:'p1'}.
+ * interactive:false is unattended. Resume interactively with the same job and both space fields.
+ * Read TRAFFIC_PLATFORM_JSON=<one JSON object> on stdout or stderr.
+ * ok {status:'ok',platform,platformName,account,complete,rows:[{id:string|null,title,url?,metrics:{中文指标:number|null},units:{中文指标:string},source:string}],skipped:[{workId,reason}]}.
+ * id is native only (null when unavailable). Server owns final catalog matching. complete indicates verified source coverage.
+ * Account-wide discovery: bilibili, douyin, xhs. Works mode reports observed matches and explicit skips separately.
+ * Other results {status:'awaiting_login',taskSpaceId,pageLabel}, {status:'login_required'}, {status:'error',reason}.
+ * Never infer zeros, dates or removals from missing rows/metrics. Unsupported platform: error unsupported_platform.
+ * WeChat /s/<slug> and /s?__biz=...&mid=...&idx=... are public article URLs in distinct namespaces.
+ * This reader exports the canonical URL and id:null for those rows. Never compare a slug with a message ID.
+ * Verification: live creator work lists on Channels and MP, empty uploads/Shorts/live on YouTube,
+ * unattended logged-out Kuaishou/Zhihu. Isolated populated-row fixtures cover the latter three.
+ * Protocol fixtures exercise delegated-space resume/replay, ambiguous titles, explicit reader skips,
+ * null vs measured zero, official-article query allowlisting, and dedicated reader source labels.
+ */
+import { open, lstat } from 'node:fs/promises'
+import { isAbsolute } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+
+const platforms = {
+  channels:['微信视频号','视频号助手 · 视频管理'], wechat:['微信公众号','微信公众平台 · 发表记录'],
+  youtube:['YouTube','YouTube Studio · 频道内容'], kuaishou:['快手','快手创作者服务平台 · 作品管理'],
+  zhihu:['知乎','知乎创作中心 · 内容管理'], stickers:['微信表情开放平台','微信表情开放平台 · 我的作品 · 专辑'],
+  bilibili:['B站','哔哩哔哩创作中心 · 稿件管理'], douyin:['抖音','抖音创作者中心 · 作品管理'],
+  xhs:['小红书','小红书创作服务平台 · 笔记管理'],
+}
+const domestic = new Set(['bilibili','douyin','xhs'])
+const fail = reason => { throw new Error(reason) }
+const safeText = (s,max) => typeof s === 'string' && s.length <= max && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(s)
+const normalized = s => s?.replace(/\s+/gu,' ').trim() || ''
+
+async function jobInput() {
+  const q = new URL(import.meta.url).searchParams, path = q.get('job')
+  if ([...q].length !== 1 || !path || !isAbsolute(path) || /^(?:\\\\|\/\/)/.test(path)) fail('invalid_job_path')
+  let job
+  try {
+    const info = await lstat(path)
+    if (!info.isFile() || info.size > 16*1024*1024 || (process.platform !== 'win32' && (info.mode & 0o077))) fail('invalid_job_file')
+    const file = await open(path,'r')
+    try { job = JSON.parse((await file.readFile('utf8')).replace(/^\uFEFF/,'')) } finally { await file.close() }
+  } catch { fail('invalid_job_file') }
+  if (!job || !Object.hasOwn(platforms, job.platform)) fail('unsupported_platform')
+  if (!['works','account'].includes(job.mode) || typeof job.interactive !== 'boolean' || !safeText(job.account,128) || !job.account.trim() ||
+      /[\r\n]/.test(job.account) || !Array.isArray(job.works) || job.works.length > 20000 || (job.mode === 'works' && !job.works.length)) fail('invalid_job')
+  if (job.mode === 'account' && !domestic.has(job.platform)) fail('unsupported_account_mode')
+  const ids = new Set()
+  for (const w of job.works) {
+    if (!w || !safeText(w.workId,256) || !w.workId.trim() || /[\r\n]/.test(w.workId) || ids.has(w.workId) || !safeText(w.title,2000) ||
+        [['id',256],['url',8192],['body',100000],['platformTitle',2000]].some(([k,max])=>w[k]!=null && !safeText(w[k],max))) fail('invalid_job')
+    ids.add(w.workId)
+  }
+  if ('taskSpaceId' in job || 'pageLabel' in job) {
+    if (!job.interactive || !Number.isSafeInteger(job.taskSpaceId) || job.taskSpaceId < 1 || job.pageLabel !== 'p1') fail('invalid_resume')
+  }
+  return job
+}
+
+function publicLink(platform, raw) {
+  let u
+  try { u = new URL(raw) } catch { return null }
+  if (u.protocol !== 'https:' || u.port || u.username || u.password) return null
+  if (platform === 'wechat' && u.hostname === 'mp.weixin.qq.com') {
+    if (/^\/s\/[\w-]{1,200}$/.test(u.pathname)) return u.origin + u.pathname
+    if (u.pathname !== '/s') return null
+    const article = new URL('/s',u.origin)
+    for (const [key,pattern] of [['__biz',/^[\w+/=-]{1,128}$/],['mid',/^\d{1,24}$/],['idx',/^\d{1,8}$/]]) {
+      const vs = u.searchParams.getAll(key)
+      if (vs.length !== 1 || !pattern.test(vs[0])) return null
+      article.searchParams.set(key,vs[0])
+    }
+    return article.href
+  }
+  if (platform === 'zhihu' && u.origin === 'https://www.zhihu.com' && /^\/creator\/analytics\/work\/pin\/\d+\/?$/.test(u.pathname)) {
+    return 'https://www.zhihu.com/pin/' + u.pathname.match(/\d+\/?$/)[0].replace(/\/$/,'')
+  }
+  if (platform === 'youtube') {
+    const id = u.hostname === 'youtu.be' ? u.pathname.slice(1) : ['www.youtube.com','youtube.com'].includes(u.hostname) ?
+      (u.pathname === '/watch' && u.searchParams.getAll('v').length === 1 ? u.searchParams.get('v') : u.pathname.match(/^\/shorts\/([\w-]+)$/)?.[1]) : null
+    return /^[\w-]{11}$/.test(id||'') ? `https://www.youtube.com/watch?v=${id}` : null
+  }
+  const rules = { bilibili:['bilibili.com',/^\/video\/(?:BV[\w]{10}|av\d+)$/], douyin:['douyin.com',/^\/(?:video|note)\/\d+$/],
+    xhs:['xiaohongshu.com',/^\/(?:explore|discovery\/item)\/[0-9a-f]{24}$/i], kuaishou:['kuaishou.com',/^\/short-video\/[\w-]+$/],
+    zhihu:['zhihu.com',/^\/(?:pin|zvideo|video)\/\d+$/], channels:['channels.weixin.qq.com',/^\/platform\/post\/detail\/[\w-]+$/] }
+  const rule = rules[platform], path = u.pathname.replace(/\/$/,'')
+  if (rule && u.hostname.replace(/^www\./,'')===rule[0] && rule[1].test(path)) return u.origin+path
+  return null
+}
+
+const units = { 阅读人数:'人',点赞人数:'人',分享人数:'人',推荐人数:'人',划线人数:'人',转发人数:'人',留言条数:'条',弹幕数:'条',
+  评论数:'条',累计下载:'次',累计发送:'次',播放次数:'次',播放量:'次',观看次数:'次',观看数:'次',点赞数:'次',分享数:'次',收藏数:'次',
+  阅读量:'次',赞同:'次',赞同数:'次',喜欢数:'次',推荐数:'次',投币数:'枚',播放总量:'次',赞同总数:'次',评论总量:'条',收藏总量:'次',转发总数:'次',喜欢总量:'次',分享总量:'次' }
+function sanitizeRow(r,platform) {
+  if (!r || !safeText(r.title,20000) || !normalized(r.title)) fail('unreadable_row')
+  const url = publicLink(platform,r.url), id = r.id ?? null
+  if (id !== null && (typeof id !== 'string' || !/^[\w-]{1,256}$/.test(id))) fail('unreadable_id')
+  const metrics = {}, rowUnits = {}
+  for (const [k,v] of Object.entries(r.metrics || {})) {
+    if (!Object.hasOwn(units,k)) continue
+    if (v !== null && (!Number.isFinite(v) || v < 0)) fail('unreadable_metrics')
+    metrics[k]=v; rowUnits[k]=units[k]
+  }
+  const source = platform === 'zhihu' && r.source === '知乎创作中心 · 想法作品分析 · 数据总览' ? r.source : platforms[platform][1]
+  const row = {id,title:normalized(r.title),...(url && {url}),metrics,units:rowUnits,source}
+  if (platform === 'channels' && safeText(r.body,20000)) row.body = normalized(r.body)
+  if (typeof r.publishedAt === 'string' && /^\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d(?:\.\d{3})?)?(?:Z|[+-]\d\d:\d\d)?)?$/.test(r.publishedAt) && Number.isFinite(Date.parse(r.publishedAt))) row.publishedAt=r.publishedAt
+  if (Array.isArray(r.approximateMetrics)) row.approximateMetrics=r.approximateMetrics.filter(k=>Object.hasOwn(metrics,k))
+  return row
+}
+
+function candidates(work, rows, platform, complete) {
+  const url = publicLink(platform,work.url)
+  if (work.url && !url) return []
+  if (work.id && url && platform !== 'wechat') {
+    const link = new URL(url)
+    const linkedId = platform === 'youtube' ? link.searchParams.get('v') : link.pathname.split('/').at(-1)
+    if (linkedId !== work.id) return []
+  }
+  if (work.id) {
+    const byId = rows.filter(r=>r.id===work.id)
+    if (byId.length) return byId
+  }
+  if (url) {
+    const byUrl = rows.filter(r=>r.url===url)
+    if (byUrl.length) return byUrl
+  }
+  if (!complete) return []
+  const title = normalized(work.platformTitle || work.title), signature = work.body?.replace(/\s/gu,'').slice(0,36)
+  return rows.filter(r => {
+    if (work.id && r.id && work.id !== r.id) return false
+    if (url && r.url && url !== r.url) {
+      // MP can expose a short and a parameterized link for the same article.
+      if (platform !== 'wechat' || new URL(url).pathname.startsWith('/s/') === new URL(r.url).pathname.startsWith('/s/')) return false
+    }
+    return platform === 'channels' ? signature?.length >= 12 && r.body?.replace(/\s/gu,'').startsWith(signature) : r.title === title
+  })
+}
+
+async function run() {
+  const job = await jobInput(), {platform,mode,works,account,interactive,taskSpaceId} = job
+  const binding = createHash('sha256').update(JSON.stringify([platform,mode,account,works.map(w=>[w.workId,w.id,w.title,w.platformTitle,w.body,w.url])])).digest('hex').slice(0,24)
+  const prefix = `工作台流量 ${platform} ${binding} `
+  let space
+  if (taskSpaceId) {
+    const entry = (await listTaskSpaces()).find(s=>s.id===taskSpaceId)
+    if (!entry?.name.startsWith(prefix) || entry.ownership !== 'agentDelegatedToUser') fail('invalid_resume')
+    space = await takeOverTaskSpace(taskSpaceId)
+  } else space = await taskSpace(prefix + randomUUID())
+  let handedOff=false
+  try {
+    if (taskSpaceId && !(await space.pages()).some(p=>p.label==='p1')) fail('resume_page_missing')
+    const page = space.page('p1')
+    let reply
+    if (domestic.has(platform)) reply = await (await import('./traffic-domestic.mjs')).readDomestic(page,{platform,mode,works,account})
+    else if (platform==='stickers') reply = await (await import('./sticker-albums.mjs')).readStickerTraffic(page,{account})
+    else reply = await (await import('./traffic-other.mjs')).readOther(page,{platform,account,works})
+    if (reply.account !== account) fail('account_mismatch')
+    if (!Array.isArray(reply.rows) || typeof reply.complete !== 'boolean') fail('unverified_result')
+    const all = reply.rows.map(r=>sanitizeRow(r,platform)), skipped=[], selected=new Set()
+    const nativeSkips = new Map((reply.skipped || []).map(s=>[s.workId,safeReason(s.reason)]))
+    if (mode==='works') {
+      const proposals = works.map(w=>nativeSkips.has(w.workId) ? [] : candidates(w,all,platform,reply.complete)), uses = new Map()
+      for (const matches of proposals) for (const r of matches) uses.set(r,(uses.get(r)||0)+1)
+      for (const [i,matches] of proposals.entries()) {
+        const r = matches[0]
+        let reason
+        if (!matches.length) reason=nativeSkips.get(works[i].workId) || reply.reason || (reply.complete?'work_missing':'list_incomplete')
+        else if (matches.length!==1 || uses.get(r)!==1) reason='ambiguous_work'
+        else if (!Object.values(r.metrics).some(Number.isFinite)) reason='metrics_unavailable'
+        else selected.add(r)
+        if (reason) skipped.push({workId:works[i].workId,reason:safeReason(reason)})
+      }
+    }
+    if (reply.accountId != null && (!safeText(reply.accountId, 256) || !reply.accountId.trim() || /[\r\n]/.test(reply.accountId))) fail('account_unverified')
+    return {status:'ok',platform,platformName:platforms[platform][0],account,...(reply.accountId && {accountId:reply.accountId}),complete:reply.complete,
+      rows:mode==='account'?all:[...selected],skipped,...(reply.reason && {reason:safeReason(reply.reason)})}
+  } catch(e) {
+    if (e.message !== 'login_required') throw e
+    if (!interactive) return {status:'login_required'}
+    await space.handOff(); handedOff=true
+    return {status:'awaiting_login',taskSpaceId:space.spaceId,pageLabel:'p1'}
+  } finally { if (!handedOff) await space.finish({keep:[]}) }
+}
+function safeReason(value) { return typeof value==='string' && /^[a-z][a-z_]{1,64}$/.test(value)?value:'browser_error' }
+let result
+try { result=await run() } catch(e) { result={status:'error',reason:safeReason(e.message)} }
+console.log('TRAFFIC_PLATFORM_JSON='+JSON.stringify(result))

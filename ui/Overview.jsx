@@ -1,5 +1,5 @@
 import React from 'react'
-import { BarSvg, Cover, Logo, WorkChannelPills, WorkProgressTag, useDesk } from './shared'
+import { BarSvg, Cover, latestSnapshots, Logo, WorkChannelPills, WorkProgressTag, useDesk } from './shared'
 
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 const isQueued = ({ channel }) => ['queued', 'review'].includes(channel.status)
@@ -138,7 +138,8 @@ function XhsPulse({ snapshots, toggle }) {
   const { workById } = useDesk()
   const label = snap => { const work = workById(snap.workId); return work?.episode ? `第${work.episode}期` : work?.title ?? snap.workId }
   const totalViews = snapshots.reduce((sum, snap) => sum + (snap.metrics['观看数'] ?? 0), 0)
-  const totalExposures = snapshots.reduce((sum, snap) => sum + (snap.metrics['曝光数'] ?? 0), 0)
+  const exposures = snapshots.map(snap => snap.metrics['曝光数']).filter(Number.isFinite)
+  const totalExposures = exposures.reduce((sum, value) => sum + value, 0)
   const best = snapshots.reduce((a, b) => (b.metrics['观看数'] ?? 0) > (a.metrics['观看数'] ?? 0) ? b : a)
   const maxValue = Math.max(10, ...snapshots.map(({ metrics }) => Math.max(metrics['曝光数'] ?? 0, metrics['观看数'] ?? 0)))
   const width = 320, height = 148, top = 18, baseline = height - 22
@@ -150,9 +151,9 @@ function XhsPulse({ snapshots, toggle }) {
       <div className="ph"><h3>数据脉搏</h3>{toggle}</div>
       <div className="val-xl">{number.format(totalViews)}</div>
       <div className="pulse-pills">
-        <span className="gpill">{snapshots.length} 份小红书快照合计观看</span>
+        <span className="gpill">{snapshots.length} 件作品合计观看</span>
         <span className="gpill good">最高 {label(best)} · {best.metrics['观看数']}</span>
-        <span className="gpill">合计曝光 {number.format(totalExposures)}</span>
+        {exposures.length > 0 && <span className="gpill">{exposures.length} 件作品曝光 {number.format(totalExposures)}</span>}
       </div>
       <div className="chart-area">
         <div className="chart-legend"><span>各期曝光与观看对比</span><div className="legend-dots"><span><i className="dot exp" />曝光</span><span><i className="dot xhs" />观看</span></div></div>
@@ -189,7 +190,7 @@ function PulseCard({ catalog, pulseMode, slots }) {
     </div>
   )
   if (pulseMode === 'xhs') {
-    const snapshots = catalog.snapshots.filter(snap => snap.platform === 'xhs' && snap.metrics['观看数'] != null)
+    const snapshots = latestSnapshots(catalog.snapshots.filter(snap => snap.platform === 'xhs' && snap.metrics['观看数'] != null))
       .sort((a, b) => a.workId.localeCompare(b.workId))
     if (snapshots.length) return <XhsPulse snapshots={snapshots} toggle={toggle} />
   }

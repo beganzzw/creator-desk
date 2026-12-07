@@ -53,9 +53,14 @@ try {
   assert(desk('--help').includes('creator-desk start'))
   desk('start', '--no-open')
   try {
-    for (const path of ['/', '/api/catalog', '/api/sticker-sync', '/api/update']) {
+    for (const path of ['/', '/api/catalog', '/api/sticker-sync', '/api/traffic-sync', '/api/update']) {
       const res = await fetch(address + path, { signal: AbortSignal.timeout(10_000) })
       assert.equal(res.status, 200, path)
+      if (path === '/api/traffic-sync') {
+        const traffic = await res.json()
+        assert.equal(traffic.status, 'idle')
+        assert.deepEqual(traffic.eligible, [])
+      }
       if (path === '/api/update') {
         const update = await res.json()
         assert.equal(update.currentVersion, manifest.version)

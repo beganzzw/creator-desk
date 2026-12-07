@@ -13,6 +13,7 @@ import { createAgentRunner } from './agent-runner.mjs'
 import { listAgentModels } from './agent-models.mjs'
 import { checkUpdate, getUpdateInfo } from './auto-update.mjs'
 import { createStickerSync } from './sticker-sync.mjs'
+import { createTrafficSync } from './traffic-sync.mjs'
 
 checkStorage()
 const currentVersion = JSON.parse(readFileSync(join(app, 'package.json'), 'utf8')).version
@@ -85,6 +86,7 @@ const taskOrder = { awaiting_login: 0, awaiting_user: 1, running: 2, queued: 3, 
 const listStickerPlans = db.prepare("SELECT payload FROM plans WHERE platform = 'stickers'")
 const stickerSync = createStickerSync({ db, catalog, hasTask: id => findActiveTask.get(id, 'stickers'),
   stickerPlans: () => listStickerPlans.all().map(row => JSON.parse(row.payload)) })
+const trafficSync = createTrafficSync({ db, catalog })
 const baselineCatalog = () => loadCatalog([], listWorks.all(), stickerSync.applySources)
 let catalogAssets
 function catalog() {
@@ -120,12 +122,12 @@ function file(res, path) {
   stream.pipe(res)
 }
 
-async function input(req) {
+async function input(req, limit = 16_384) {
   const chunks = []
   let size = 0
   for await (const chunk of req) {
     size += chunk.length
-    if (size > 16_384) return null
+    if (size > limit) return null
     chunks.push(chunk)
   }
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { return null }
@@ -253,7 +255,7 @@ function catalogPayload() {
   const agentTasks = listTaskRows.all()
     .map(row => hydrateTask(row, snap))
     .sort((a, b) => (taskOrder[a.status] ?? 9) - (taskOrder[b.status] ?? 9) || b.updatedAt.localeCompare(a.updatedAt))
-  return { ...snap.data, workspace, extensionDirectory: join(app, 'chrome-extension'), agentTasks, agentTaskStates, agentVersion: queueVersion() }
+  return { ...snap.data, snapshots: trafficSync.mergeSnapshots(snap.data), workspace, extensionDirectory: join(app, 'chrome-extension'), agentTasks, agentTaskStates, agentVersion: queueVersion() }
 }
 
 function publishDetails(workId, platformId, preloaded) {
@@ -445,7 +447,7 @@ const controlToken = randomUUID()
 let controlId
 const executingTasks = db.prepare(`SELECT COUNT(*) AS count FROM agent_tasks WHERE status = 'running'
   OR (status = 'queued' AND json_extract(result_json, '$.autoStart') = 1) OR id = ?`)
-const activeTasks = () => executingTasks.get(runner.activeTaskId()).count + Number(stickerSync.active())
+const activeTasks = () => executingTasks.get(runner.activeTaskId()).count + Number(stickerSync.active()) + Number(trafficSync.active())
 let controlFile
 let stopping = false
 let pendingWrites = 0
@@ -488,6 +490,7 @@ const server = createServer(async (req, res) => {
       const count = activeTasks()
       if (count || pendingWrites) return response(res, 409, { error: count ? `有 ${count} 项任务正在执行或等待启动，请在任务结束后重试。` : '工作台正在保存，请稍后重试。' })
       stopping = true
+      trafficSync.stop()
       stickerSync.stop()
       runner.stop()
       forgetControl()
@@ -518,6 +521,14 @@ const server = createServer(async (req, res) => {
     // status: idle | running | awaiting_login | done | failed. mode: null | manual | automatic.
     // Catalog row timing: channel.stickerSync.checkedAt is ISO; lastUpdated preserves the platform's displayed precision.
     // changes: [{workId, title, from, to, checkedAt}], login: null | {taskSpaceId, pageLabel, account}.
+    if (pathname === '/api/traffic-sync') {
+      if (req.method === 'GET') return response(res, 200, trafficSync.state())
+      if (req.method === 'POST') {
+        if (!req.headers['content-type']?.startsWith('application/json')) return response(res, 415, { error: '请提交 JSON 表单。' })
+        const result = trafficSync.request(await input(req, 1_048_576))
+        return response(res, result.errorStatus ?? 200, result)
+      }
+    }
     if (pathname === '/api/sticker-sync') {
       if (req.method === 'GET') return response(res, 200, stickerSync.state())
       if (req.method === 'POST') {
@@ -706,7 +717,7 @@ const server = createServer(async (req, res) => {
     else res.destroy()
   }
 })
-process.on('exit', () => { stickerSync.stop(); runner.stop(); forgetControl() })
+process.on('exit', () => { trafficSync.stop(); stickerSync.stop(); runner.stop(); forgetControl() })
 server.listen(port, host, () => {
   const boundPort = server.address().port
   const record = controlPath(boundPort)
@@ -720,6 +731,7 @@ server.listen(port, host, () => {
   restoreLoginHandoffs()
   runner.start()
   stickerSync.start()
+  trafficSync.start()
   const address = `http://${host}:${server.address().port}`
   console.log(`自媒体工作台  ${address}`)
   if (process.argv.includes('--open') && process.platform === 'win32') {

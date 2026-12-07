@@ -1131,6 +1131,10 @@ svg { display: block; }
   align-items: center;
   gap: 8px;
 }
+.sticker-sync { flex-basis: 100%; color: var(--t2); font-size: 12.5px; }
+.sticker-sync-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.sticker-sync-controls [aria-disabled="true"] { opacity: .65; cursor: wait; }
+.sticker-sync-result:not(:empty) { margin-top: 6px; }
 .filter-pills {
   display: flex;
   flex-wrap: wrap;

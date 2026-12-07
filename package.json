@@ -1,6 +1,6 @@
 {
   "name": "creator-desk",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "repository": { "type": "git", "url": "git+https://github.com/beganzzw/creator-desk.git" },
   "homepage": "https://github.com/beganzzw/creator-desk#readme",
   "publishConfig": {
@@ -19,7 +19,10 @@
     "publish-material.mjs",
     "series-deliveries.mjs",
     "sticker-catalog.mjs",
+    "sticker-sync.mjs",
+    "scripts/sticker-platform.mjs",
     "scripts/prepare-release.mjs",
+    "RELEASING.md",
     "pages/_app.jsx",
     "pages/_document.jsx",
     "pages/index.jsx",
@@ -52,13 +55,16 @@
     "chrome-extension/worker.js",
     "desktop/install-shortcut.ps1",
     "启动工作台.cmd",
-    "skills/creator-desk-agent/"
+    "skills/creator-desk-agent/SKILL.md",
+    "skills/creator-desk-agent/scripts/desk_queue.mjs",
+    "skills/creator-desk-agent/scripts/channels_receipt.mjs"
   ],
   "description": "本地自媒体工作台",
   "bin": { "creator-desk": "desk.mjs" },
   "engines": { "node": ">=24" },
   "scripts": {
     "build": "next build --webpack",
+    "release:check": "node scripts/check-release.mjs",
     "start": "node desk.mjs start"
   },
   "dependencies": {

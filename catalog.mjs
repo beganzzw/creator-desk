@@ -94,7 +94,7 @@ function normalizedTime(value) {
   return value?.replace('年', '-').replace('月', '-').replace('日', '') ?? ''
 }
 
-export function loadCatalog(overrides, manualWorks = []) {
+export function loadCatalog(overrides, manualWorks = [], applyStickerSources) {
   const settings = existsSync(join(root, settingsPath)) ? JSON.parse(read(settingsPath)) : {}
   const { ai, vlog, investigations, stickers, colab } = settings
   const dedicated = [ai, vlog, investigations, stickers, colab].filter(Boolean).map(config => config.directory)
@@ -173,6 +173,7 @@ export function loadCatalog(overrides, manualWorks = []) {
 
   scanDeliveryFolders({ root, directories, read, link, save, platforms }, dedicated)
   for (const work of manualWorks) save(work)
+  applyStickerSources?.(works, overrides)
   for (const plan of overrides) {
     if (!works.has(plan.workId) || !platforms.some(platform => platform.id === plan.platform)) continue
     const work = works.get(plan.workId)
@@ -181,7 +182,7 @@ export function loadCatalog(overrides, manualWorks = []) {
     if (!edits.account) delete edits.account
     if (!edits.url) delete edits.url
     if (!edits.note) delete edits.note
-    if (liveStates.includes(channel.status)) delete edits.status
+    if (liveStates.includes(channel.status) || (channel.stickerSync && plan.status === channel.stickerSync.planStatus)) delete edits.status
     work.channels[plan.platform] = { ...channel, ...edits, local: true, sourceStatus: channel.status }
   }
 

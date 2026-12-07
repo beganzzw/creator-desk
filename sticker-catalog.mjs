@@ -1,7 +1,7 @@
 import { basename, join } from 'node:path'
 import { readdirSync } from 'node:fs'
 
-export function scanStickerAlbums({ root, read, directories, link, save, snapshot, normalizeStatus }, { directory, series, sourcePath }) {
+export function scanStickerAlbums({ root, read, directories, link, save, snapshot, normalizeStatus }, { directory, series, sourcePath, account }) {
   const notes = read(sourcePath)
   const source = link(sourcePath, '表情包运营复盘')
   const capturedAt = notes.match(/核对日期为 \*\*(\d{4}-\d{2}-\d{2})/)?.[1]
@@ -32,7 +32,7 @@ export function scanStickerAlbums({ root, read, directories, link, save, snapsho
     const status = rawStatus?.startsWith('已上传') ? 'uploaded' : normalizeStatus(rawStatus)
     const id = `stickers-${episode}`
     const note = row ? [rawStatus, /^\d+$/.test(count) ? `${count} 款表情` : count].join(' · ') : `本地已生成 ${gifs.length} 款 GIF，平台状态待登记`
-    save({ id, series, title, episode, cover, source: row ? source : assets[0], channels: { stickers: { status, publishedAt: released && released !== '—' ? released : '', note, assets } } })
+    save({ id, series, title, episode, cover, source: row ? source : assets[0], channels: { stickers: { status, ...(account ? { account, configuredAccount: account } : {}), publishedAt: released && released !== '—' ? released : '', note, assets } } })
     if (/^\d+$/.test(downloads) && /^\d+$/.test(sends)) snapshot(id, 'stickers', { capturedAt, metrics: { 累计下载: Number(downloads), 累计发送: Number(sends) } }, source)
   }
 }

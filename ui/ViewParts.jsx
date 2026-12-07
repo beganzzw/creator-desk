@@ -1,5 +1,5 @@
-import React from 'react'
-import { useDesk } from './shared'
+import React, { useEffect, useState } from 'react'
+import { stickerCheckedTime, useDesk } from './shared'
 
 export function PageHead({ title, children, actions }) {
   return <header className="page-head">
@@ -18,6 +18,85 @@ export function Kpi({ label, value, children }) {
 
 export function Action({ className = 'text-button', ...props }) {
   return <button type="button" className={className} {...props} />
+}
+
+function StickerChanges({ changes, currentRun }) {
+  const { catalog } = useDesk()
+  const describe = change => `${change.title}（${catalog.states[change.from] ?? change.from} → ${catalog.states[change.to] ?? change.to}）`
+  const label = currentRun ? '本次变化' : '最近变化'
+  if (changes.length === 1) return <p>{label} · {describe(changes[0])}</p>
+  return <details><summary>{label} {changes.length} 条 · {describe(changes[0])}</summary>
+    <ul>{changes.map(change => <li key={`${change.workId}-${change.checkedAt}`}>{describe(change)} · {stickerCheckedTime(change.checkedAt)}</li>)}</ul>
+  </details>
+}
+
+export function StickerSync({ albumCount, request, refresh, preserveEditingFocus }) {
+  const [command, setCommand] = useState({})
+  const [job, setJob] = useState(null)
+  const [busy, setBusy] = useState(true)
+  const [readError, setReadError] = useState('')
+
+  useEffect(() => {
+    const controller = new AbortController()
+    let timer
+    let polls = 0
+    let sawRunning = false
+    async function update(action) {
+      try {
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20000)])
+        const snapshot = await request('/api/sticker-sync', action ? { action } : undefined, signal)
+        if (controller.signal.aborted) return
+        if (!['idle', 'running', 'awaiting_login', 'done', 'failed'].includes(snapshot?.status)) {
+          throw new Error('工作台返回了无法识别的任务状态。')
+        }
+        setJob(snapshot)
+        if (snapshot.status === 'running') {
+          sawRunning = true
+          if (polls < 30) {
+            polls++
+            timer = setTimeout(() => update(), 2000)
+            return
+          }
+          setReadError('任务仍在运行，可手动查看进度。')
+        } else if (command.userInitiated || sawRunning) {
+          await refresh()
+        }
+      } catch (error) {
+        if (controller.signal.aborted) return
+        setReadError(`暂时无法确认同步状态。${error.message}`)
+      }
+      if (!controller.signal.aborted) setBusy(false)
+    }
+    void update(command.action)
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [command, request, refresh])
+
+  const login = job?.status === 'awaiting_login'
+  const running = job?.status === 'running'
+  const terminal = job?.status === 'done' || job?.status === 'failed'
+  const changedCount = job?.report?.changed
+  const changes = (job?.changes ?? []).slice(0, changedCount ?? 3)
+  const checkedAt = stickerCheckedTime(job?.lastCheckedAt)
+  const label = readError ? '查看同步状态' : login ? '登录后继续同步' : running ? '正在同步…' : '同步平台状态'
+  function activate() {
+    if (busy) return
+    const action = readError ? undefined : login ? 'resume' : 'start'
+    setBusy(true)
+    setCommand({ action, userInitiated: true })
+    setReadError('')
+  }
+  return <section className="sticker-sync" aria-label="微信表情状态同步">
+    <div className="sticker-sync-controls">
+      <Action className="btn btn-soft btn-sm" aria-disabled={busy} onMouseDown={preserveEditingFocus} onClick={activate}>{label}</Action>
+      <span>核对微信表情账号全部专辑（已登记 {albumCount} 张）。工作台运行期间，每 6 小时自动跟踪已上传待核实、待审核和审核中的专辑。</span>
+    </div>
+    <div className="sticker-sync-result" role="status">
+      {readError || <>{job?.message}{login && job.login?.account && `（账号：${job.login.account}）`}
+        {checkedAt && <span> · 最近核对 {checkedAt}</span>}
+        {terminal && changes.length > 0 && <StickerChanges changes={changes} currentRun={changedCount === changes.length} />}
+      </>}
+    </div>
+  </section>
 }
 
 export function FilterSelect({ name, label, choices, filter, setFilter }) {

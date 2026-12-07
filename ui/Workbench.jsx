@@ -9,9 +9,9 @@ const sections = { overview: Overview, distribution: Distribution, calendar: Cal
 const activeStatuses = new Set(['queued', 'running', 'awaiting_login', 'awaiting_user'])
 const clockFormat = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
 
-async function request(path, body) {
-  const res = await fetch(path, body === undefined ? { cache: 'no-store' } : {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+async function request(path, body, signal) {
+  const res = await fetch(path, body === undefined ? { cache: 'no-store', signal } : {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
   })
   const payload = await res.json()
   if (!res.ok) throw new Error(payload.error || '工作台暂时无法读取资料。')
@@ -235,7 +235,7 @@ export default function Workbench() {
               {catalog ? (
                 <Section catalog={catalog} filter={filter} setFilter={setFilter} calendarMonth={calendarMonth}
                   setCalendarMonth={setCalendarMonth} heroWorkId={heroWorkId} pulseMode={pulseMode}
-                  pendingAgentActions={pendingAgentActions} />
+                  pendingAgentActions={pendingAgentActions} request={request} refresh={refresh} preserveEditingFocus={preserveEditingFocus} />
               ) : <p className="empty-state">{error || '正在读取工作区记录…'}</p>}
             </div>
           </main>

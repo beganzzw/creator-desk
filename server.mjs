@@ -11,6 +11,7 @@ import { blockedPublish, liveStates, loadCatalog, publishingPages, root, states 
 import { publishMaterial } from './publish-material.mjs'
 import { createAgentRunner } from './agent-runner.mjs'
 import { listAgentModels } from './agent-models.mjs'
+import { createStickerSync } from './sticker-sync.mjs'
 
 checkStorage()
 const manifest = JSON.parse(readFileSync(join(app, 'chrome-extension', 'manifest.json'), 'utf8'))
@@ -71,10 +72,13 @@ const agentTaskStates = {
 }
 const activeTaskStatuses = new Set(['queued', 'running', 'awaiting_login', 'awaiting_user'])
 const taskOrder = { awaiting_login: 0, awaiting_user: 1, running: 2, queued: 3, failed: 4, done: 5, cancelled: 6 }
-const baselineCatalog = () => loadCatalog([], listWorks.all())
+const listStickerPlans = db.prepare("SELECT payload FROM plans WHERE platform = 'stickers'")
+const stickerSync = createStickerSync({ db, catalog, hasTask: id => findActiveTask.get(id, 'stickers'),
+  stickerPlans: () => listStickerPlans.all().map(row => JSON.parse(row.payload)) })
+const baselineCatalog = () => loadCatalog([], listWorks.all(), stickerSync.applySources)
 let catalogAssets
 function catalog() {
-  const scan = loadCatalog(listPlans.all().map(row => JSON.parse(row.payload)), listWorks.all())
+  const scan = loadCatalog(listPlans.all().map(row => JSON.parse(row.payload)), listWorks.all(), stickerSync.applySources)
   catalogAssets = scan.assets
   return scan
 }
@@ -366,6 +370,7 @@ function recordReceipt(workId, platformId, receiptBody, task, update = {}, verif
     }
     if (liveStates.includes(status)) plan.publishedAt = plan.submittedAt
     if (receipt.evidence) plan.receiptEvidence = receipt.evidence
+    if (platformId === 'stickers') plan.stickerRevision = randomUUID()
     savePlan.run(workId, platformId, JSON.stringify(plan))
   }
   const tasks = task ? [task] : activeTasksForChannel.all(workId, platformId)
@@ -430,7 +435,7 @@ const controlToken = randomUUID()
 let controlId
 const executingTasks = db.prepare(`SELECT COUNT(*) AS count FROM agent_tasks WHERE status = 'running'
   OR (status = 'queued' AND json_extract(result_json, '$.autoStart') = 1) OR id = ?`)
-const activeTasks = () => executingTasks.get(runner.activeTaskId()).count
+const activeTasks = () => executingTasks.get(runner.activeTaskId()).count + Number(stickerSync.active())
 let controlFile
 let stopping = false
 let pendingWrites = 0
@@ -471,8 +476,9 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/service/stop') {
       if (req.headers['x-desk-control'] !== controlToken) return response(res, 403, { error: '请使用本机工作台命令停止服务。' })
       const count = activeTasks()
-      if (count || pendingWrites) return response(res, 409, { error: count ? `有 ${count} 项 Agent 任务正在执行或等待启动，请在任务结束后重试。` : '工作台正在保存，请稍后重试。' })
+      if (count || pendingWrites) return response(res, 409, { error: count ? `有 ${count} 项任务正在执行或等待启动，请在任务结束后重试。` : '工作台正在保存，请稍后重试。' })
       stopping = true
+      stickerSync.stop()
       runner.stop()
       forgetControl()
       res.setHeader('Connection', 'close')
@@ -489,6 +495,21 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === 'GET' && staticFiles.has(pathname)) return file(res, join(app, staticFiles.get(pathname)))
     if (req.method === 'GET' && pathname === '/api/catalog') return response(res, 200, catalogPayload())
+    // Both routes return {status, mode, lastCheckedAt, message, changes, login, version, report}.
+    // report: null | {checked, changed, skipped, unbound, partial, errors, loginRequired, unmatchedTitles} (last finished run).
+    // status: idle | running | awaiting_login | done | failed. mode: null | manual | automatic.
+    // Catalog row timing: channel.stickerSync.checkedAt is ISO; lastUpdated preserves the platform's displayed precision.
+    // changes: [{workId, title, from, to, checkedAt}], login: null | {taskSpaceId, pageLabel, account}.
+    if (pathname === '/api/sticker-sync') {
+      if (req.method === 'GET') return response(res, 200, stickerSync.state())
+      if (req.method === 'POST') {
+        if (!req.headers['content-type']?.startsWith('application/json')) return response(res, 415, { error: '请提交 JSON 表单。' })
+        const body = await input(req)
+        if (!['start', 'resume'].includes(body?.action)) return response(res, 400, { error: '请选择开始或继续核对。' })
+        const result = stickerSync.request(body.action)
+        return response(res, result.error ? 409 : 200, result)
+      }
+    }
     if (req.method === 'GET' && pathname === '/api/agent/models') {
       try { return response(res, 200, await listAgentModels(workspace)) } catch {
         return response(res, 503, { error: '无法读取本机 Pi 的模型列表，请检查 Pi 后重试。' })
@@ -636,13 +657,14 @@ const server = createServer(async (req, res) => {
       }
       const url = textField(body.url, 2000)
       if (url && !isWebLink(url)) return response(res, 400, { error: '作品链接须以 https:// 或 http:// 开头。' })
-      if (liveStates.includes(status) && !baseline?.publishedAt && !publishedAt) return response(res, 400, { error: '登记发布或上架时，请填写实际时间。' })
+      if (liveStates.includes(status) && baseline?.stickerSync?.status !== status && !baseline?.publishedAt && !publishedAt) return response(res, 400, { error: '登记发布或上架时，请填写实际时间。' })
       const plan = { workId: work.id, platform: platform.id, status, scheduledAt, url, account: textField(body.account, 100), note: textField(body.note, 1000) }
+      if (platform.id === 'stickers') plan.stickerRevision = randomUUID()
       if (publishedAt) plan.publishedAt = publishedAt.replace('T', ' ')
       const { finished } = transaction(() => {
         savePlan.run(work.id, platform.id, JSON.stringify(plan))
         const finished = []
-        if (liveStates.includes(status)) {
+        if (liveStates.includes(status) && (publishedAt || baseline?.publishedAt)) {
           const receipt = {
             status, submittedAt: publishedAt || baseline.publishedAt.replace(' ', 'T'),
             account: plan.account || baseline?.account || '', url: plan.url || baseline?.url || '',
@@ -666,7 +688,7 @@ const server = createServer(async (req, res) => {
     else res.destroy()
   }
 })
-process.on('exit', () => { runner.stop(); forgetControl() })
+process.on('exit', () => { stickerSync.stop(); runner.stop(); forgetControl() })
 server.listen(port, host, () => {
   const boundPort = server.address().port
   const record = controlPath(boundPort)
@@ -679,6 +701,7 @@ server.listen(port, host, () => {
   controlFile = record
   restoreLoginHandoffs()
   runner.start()
+  stickerSync.start()
   const address = `http://${host}:${server.address().port}`
   console.log(`自媒体工作台  ${address}`)
   if (process.argv.includes('--open') && process.platform === 'win32') {

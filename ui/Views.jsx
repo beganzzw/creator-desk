@@ -1,6 +1,6 @@
 import React from 'react'
-import { Cover, WorkChannelPills, WorkProgressTag, Logo, useDesk } from './shared'
-import { Action, FilterSelect, Kpi, MiniCover, PageHead } from './ViewParts'
+import { allChannelsAwaitReview, stickerCheckedTime, Cover, WorkChannelPills, WorkProgressTag, Logo, useDesk } from './shared'
+import { Action, FilterSelect, Kpi, MiniCover, PageHead, StickerSync } from './ViewParts'
 
 export { Calendar } from './Calendar'
 export { Review } from './Review'
@@ -11,13 +11,23 @@ function Search({ filter, setFilter, placeholder }) {
     value={filter.query ?? ''} onChange={event => setFilter({ ...filter, query: event.target.value })} />
 }
 
+function stickerListingDate(work) {
+  const sticker = work.channels.stickers
+  if (sticker?.status !== 'listed' || Object.keys(work.channels).length !== 1) return ''
+  if (!sticker.publishedAt) return '已上架 · 上架日期待确认'
+  const label = sticker.publishedAt.length === 10 ? '上架日期' : '上架时间'
+  return `${label} ${sticker.publishedAt.replace('T', ' ')}`
+}
+
 function DistributionRow({ work }) {
   const { channelEntries, publishBlocked, live, releasedAt, when, episodeLabel, videoTime } = useDesk()
   const entries = channelEntries(work)
   const ready = entries.filter(({ channel }) => !publishBlocked.has(channel.status))
   const planned = entries.find(({ channel }) => channel.scheduledAt && !live.has(channel.status))
   const release = releasedAt(work)
-  const latest = planned ? `计划 ${when(planned.channel.scheduledAt)}` : release ? when(release) : '待安排'
+  const sticker = work.channels.stickers
+  const checkedAt = stickerCheckedTime(sticker?.stickerSync?.checkedAt)
+  const latest = allChannelsAwaitReview(work) ? '等待平台审核' : planned ? `计划 ${when(planned.channel.scheduledAt)}` : release ? when(release) : '待安排'
 
   return <tr>
     <td><div className="work-cell">
@@ -28,7 +38,11 @@ function DistributionRow({ work }) {
       </div>
     </div></td>
     <td><WorkChannelPills work={work} /></td>
-    <td>{latest}{work.videoUpdatedAt ? <div className="work-sub">{videoTime(work)}</div> : null}</td>
+    <td>{stickerListingDate(work) || latest}
+      {sticker?.stickerSync?.lastUpdated && <div className="work-sub">平台最后更新 {sticker.stickerSync.lastUpdated}</div>}
+      {sticker && <div className="work-sub">{checkedAt ? `微信表情最近核对 ${checkedAt}` : '微信表情尚无核对记录'}</div>}
+      {work.videoUpdatedAt ? <div className="work-sub">{videoTime(work)}</div> : null}
+    </td>
     <td><div className="row-actions">
       {ready.length === 1 && <Action className="text-button launch-btn" data-launch={work.id} data-channel={ready[0].id}>发布</Action>}
       {ready.length > 1 && <Action className="text-button launch-btn" data-choose-publish={work.id}>选择发布</Action>}
@@ -39,7 +53,7 @@ function DistributionRow({ work }) {
   </tr>
 }
 
-export function Distribution({ filter = {}, setFilter }) {
+export function Distribution({ filter = {}, setFilter, request, refresh, preserveEditingFocus }) {
   const { catalog, descriptions, seriesNames, channelEntries, live, liveCount, platform,
     matchesWork, workPriority, byActivity } = useDesk()
   const all = catalog.works
@@ -79,6 +93,8 @@ export function Distribution({ filter = {}, setFilter }) {
           event.preventDefault()
           setFilter({})
         }}>清空筛选</Action> : null}
+      <StickerSync albumCount={all.filter(work => work.channels.stickers).length}
+        request={request} refresh={refresh} preserveEditingFocus={preserveEditingFocus} />
     </div>
     <div id="results">{works.length ? <section className="panel table-panel">
       <div className="table-wrap"><table>
@@ -108,7 +124,7 @@ function ArchiveCard({ work }) {
       }) : <span className="gpill">尚未登记平台</span>}</div>
       {work.videoUpdatedAt ? <div className="work-sub">{videoTime(work)}</div> : null}
       <div className="archive-foot">
-        <span className="archive-time">{release ? shortDate(release) : '未发布'}</span>
+        <span className="archive-time">{stickerListingDate(work) || (allChannelsAwaitReview(work) ? '已提交' : release ? shortDate(release) : '未发布')}</span>
         <div className="row-actions">
           {hasReady && <Action className="text-button launch-btn" data-choose-publish={work.id}>发布</Action>}
           {hasReady && <Action data-agent-pick={work.id}>交给 Agent</Action>}

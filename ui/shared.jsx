@@ -156,7 +156,18 @@ export function StatusChip({ status }) {
   return <span className={`st-chip ${status}`}><i>{statusMarks[status] ?? '•'}</i>{catalog.states[status] ?? status}</span>
 }
 
+export function stickerCheckedTime(value) {
+  const time = Date.parse(value)
+  return Number.isFinite(time) ? videoClock.format(time).slice(0, 16) : ''
+}
+
+export function allChannelsAwaitReview(work) {
+  const channels = Object.values(work.channels)
+  return channels.length > 0 && channels.every(({ status }) => status === 'queued' || status === 'review')
+}
+
 export function WorkProgressTag({ work }) {
+  if (allChannelsAwaitReview(work)) return <span className="work-progress">已提交</span>
   const entries = channelEntries(work)
   const done = liveCount(work)
   const hasTodo = entries.some(({ channel }) => !publishBlocked.has(channel.status))

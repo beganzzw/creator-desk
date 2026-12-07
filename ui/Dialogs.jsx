@@ -1,0 +1,165 @@
+import React, { useEffect, useLayoutEffect, useState } from 'react'
+import { Logo, StatusChip, WorkProgressTag, useDesk } from './shared'
+import { Cancel, DialogHeader, Modal, publishPlatforms } from './DialogParts'
+import { EnqueueDialog, ModelDialog } from './AgentDialogs'
+import { PlanDialog, WorkDialog } from './RecordDialogs'
+
+function usePublishFeedback(announceOnPublishClose) {
+  const [feedback, setFeedback] = useState('')
+  useLayoutEffect(() => {
+    let closing = false
+    // The extension dispatches feedback immediately after asking the shell to close the target.
+    function opened() { closing = true }
+    function receive(event) {
+      if (typeof event.detail !== 'string') return
+      if (closing) announceOnPublishClose(event.detail)
+      else setFeedback(event.detail)
+    }
+    if (announceOnPublishClose) document.addEventListener('desk:publish-opened', opened)
+    document.addEventListener('desk:publish-feedback', receive)
+    return () => {
+      document.removeEventListener('desk:publish-opened', opened)
+      document.removeEventListener('desk:publish-feedback', receive)
+    }
+  }, [announceOnPublishClose])
+  return feedback
+}
+
+function webLink(value) {
+  try {
+    const url = new URL(value)
+    return ['https:', 'http:'].includes(url.protocol) ? url.href : ''
+  } catch { return '' }
+}
+
+function AssetLinks({ assets }) {
+  return assets.filter(asset => asset?.href).map((asset, i) => <a key={`${asset.href}-${i}`} className="asset-link" href={asset.href} target="_blank" rel="noopener noreferrer">{asset.title}</a>)
+}
+
+function DetailRow({ work, id, channel }) {
+  const { platform, snapshotFor, formatMetric, when, shortDate, publishBlocked } = useDesk()
+  const snap = snapshotFor(work.id, id)
+  const metrics = Object.entries(snap?.metrics ?? {}).filter(([, value]) => value != null).slice(0, 3)
+  const time = channel.publishedAt ? when(channel.publishedAt) : channel.scheduledAt ? `计划 ${when(channel.scheduledAt)}` : ''
+  const link = webLink(channel.url)
+  const assets = [...(channel.evidence ?? []).slice(0, 2), channel.copyFile].filter(asset => asset?.href)
+  return <tr>
+    <td><div className="plat-cell"><Logo id={id} small /><span>{platform(id)?.name ?? id}</span></div></td>
+    <td><StatusChip status={channel.status} /></td>
+    <td><div>{[channel.account, time].filter(Boolean).join(' · ') || '—'}</div>{channel.note && <div className="work-sub">{channel.note}</div>}</td>
+    <td><div>{metrics.map(([name, value]) => `${name.replace(/人数|数|次数/, '')} ${formatMetric(name, value)}`).join(' · ') || '—'}</div>
+      {snap?.capturedAt && <div className="work-sub">采集 {shortDate(snap.capturedAt)}</div>}
+    </td>
+    <td><div className="row-actions">
+      {!publishBlocked.has(channel.status) && <button type="button" className="text-button launch-btn" data-launch={work.id} data-channel={id}>发布</button>}
+      {channel.copyText && <button type="button" className="text-button" data-copy={id} data-copy-work={work.id}>复制文案</button>}
+      <button type="button" className="text-button" data-edit={work.id} data-channel={id}>登记</button>
+    </div>
+    {(link || assets.length > 0) && <div className="detail-snap-list">
+      {link && <a className="asset-link" href={link} target="_blank" rel="noopener noreferrer">公开页 ↗</a>}
+      <AssetLinks assets={assets} />
+    </div>}</td>
+  </tr>
+}
+
+function DetailDialog({ work, setDialog }) {
+  const { channelEntries, portraitCover, episodeLabel, videoTime } = useDesk()
+  const feedback = usePublishFeedback()
+  const entries = channelEntries(work)
+  const thumb = portraitCover(work)
+  return <Modal id="detail" titleId="detail-title" data-work-id={work.id} setDialog={setDialog}>
+    <div id="detail-content">
+      <DialogHeader id="detail" titleId="detail-title" title={work.title} closeLabel="关闭作品详情">
+        {work.series}{work.episode ? ` · ${episodeLabel(work.episode)}` : ''} <WorkProgressTag work={work} />
+      </DialogHeader>
+      <div className="dialog-body"><div className="detail-hero">
+        {thumb ? <img className="detail-thumb" src={thumb.href} alt="" decoding="async" /> : <div className="detail-thumb placeholder" aria-hidden="true">{work.episode ? episodeLabel(work.episode) : work.series}</div>}
+        <div className="detail-meta-col">
+          {Boolean(work.videoUpdatedAt) && <div>{videoTime(work)}<div className="work-sub">依据当前成片文件的最后写入时间，按北京时间显示。</div></div>}
+          <div className="assets"><AssetLinks assets={[work.source, work.video, work.cover, ...(work.covers ?? []), work.copy]} /></div>
+          <div className="row-actions">
+            <button type="button" className="btn btn-primary btn-sm" data-choose-publish={work.id}>选择平台发布</button>
+            <button type="button" className="btn btn-soft btn-sm" data-agent-pick={work.id}>交给 Agent 填好</button>
+            <button type="button" className="btn btn-pill btn-sm" data-edit={work.id}>添加平台记录</button>
+          </div>
+          <p className="publish-feedback" role="status" aria-live="polite">{feedback}</p>
+        </div>
+      </div>
+      {entries.length ? <div className="detail-table-wrap"><table className="detail-table">
+        <thead><tr><th>平台</th><th>状态</th><th>账号与时间</th><th>已归档数据</th><th>操作</th></tr></thead>
+        <tbody>{entries.map(({ id, channel }) => <DetailRow key={id} work={work} id={id} channel={channel} />)}</tbody>
+      </table></div> : <p className="empty-state">这件作品还没有关联平台，点击「添加平台记录」或「选择平台发布」开始。</p>}
+      </div>
+    </div>
+  </Modal>
+}
+
+function PublishTarget({ work, setDialog, announce }) {
+  const desk = useDesk()
+  const platforms = publishPlatforms(work, desk)
+  const [choice, setChoice] = useState('')
+  const selected = platforms.find(item => item.id === choice)?.id ?? platforms[0]?.id ?? ''
+  const feedback = usePublishFeedback(announce)
+  return <Modal id="publish-target" titleId="publish-target-title" className="dialog-sm" setDialog={setDialog}>
+    <DialogHeader id="publish-target" titleId="publish-target-title" title="选择发布平台">点击发布将打开对应平台发布页与 Chrome 侧栏助手</DialogHeader>
+    <div className="dialog-body fields">
+      <label className="wide">发布平台<select id="publish-platform" value={selected} onChange={event => setChoice(event.target.value)}>
+        {platforms.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+      </select></label>
+      <p id="publish-target-feedback" className="publish-feedback wide" role="status">{feedback || (!selected && '这件作品暂无可发布的平台。')}</p>
+    </div>
+    <footer className="dialog-footer"><Cancel id="publish-target" />
+      <button type="button" className="btn btn-primary" id="launch-platform" data-launch={work.id} data-channel={selected} disabled={!selected}>发布</button>
+    </footer>
+  </Modal>
+}
+
+function PublishHelp({ dialog: { workId, platformId }, request, setDialog }) {
+  const { catalog } = useDesk()
+  const [message, setMessage] = useState('如已加载扩展，请刷新工作台再点发布。也可以直接打开平台，手动填写素材。')
+  const [platform, setPlatform] = useState(null)
+  useEffect(() => {
+    let current = true
+    const query = new URLSearchParams({ workId, platform: platformId })
+    request(`/api/publish?${query}`).then(draft => {
+      if (!current) return
+      if (draft.blocked) setMessage(draft.blocked)
+      else setPlatform(draft.platform)
+    }).catch(error => { if (current) setMessage(error.message) })
+    return () => { current = false }
+  }, [workId, platformId, request])
+  return <Modal id="publish-help" titleId="publish-help-title" className="dialog-sm" setDialog={setDialog}>
+    <DialogHeader id="publish-help" titleId="publish-help-title" title="使用 Chrome 发布助手" closeLabel="关闭发布窗口">连接扩展后可一键打开发布页并带入文案与成片</DialogHeader>
+    <div className="dialog-body">
+      <p className="dialog-lead">在 Chrome 打开扩展程序页（<code>chrome://extensions</code>），开启开发者模式。点击「加载已解压的扩展程序」，选择 <code>{catalog.extensionDirectory ?? 'chrome-extension'}</code>。</p>
+      <p id="publish-message" className="publish-feedback" role="status">{message}</p>
+    </div>
+    <footer className="dialog-footer"><Cancel id="publish-help">关闭</Cancel>
+      <a id="publish-link" className="btn btn-primary" target="_blank" rel="noopener noreferrer" hidden={!platform} href={platform?.upload}>{platform ? `打开${platform.name}发布页` : '打开平台发布页'}</a>
+    </footer>
+  </Modal>
+}
+
+export default function Dialogs({ dialog, setDialog, refresh, announce, request }) {
+  const { catalog, workById } = useDesk()
+  const props = { dialog, setDialog, refresh, announce, request }
+  const work = catalog && dialog?.workId ? workById(dialog.workId) : null
+  const task = dialog?.type === 'model' && catalog?.agentTasks?.find(item => item.id === dialog.id)
+  let content = null
+  switch (dialog?.type) {
+    case 'detail': content = work && <DetailDialog work={work} setDialog={setDialog} />; break
+    case 'plan': content = !!catalog?.works.length && <PlanDialog {...props} />; break
+    case 'work': content = catalog && <WorkDialog {...props} />; break
+    case 'enqueue': content = work && <EnqueueDialog work={work} {...props} />; break
+    case 'model':
+      if (task && (task.status === 'awaiting_login' || (task.status === 'queued' && task.autoStart !== true))) {
+        content = <ModelDialog task={task} {...props} />
+      }
+      break
+    case 'publish': content = work && <PublishTarget work={work} setDialog={setDialog} announce={announce} />; break
+    case 'help': content = <PublishHelp {...props} />; break
+  }
+  const unavailable = Boolean(dialog && catalog && !content)
+  useLayoutEffect(() => { if (unavailable) setDialog(null) }, [unavailable, setDialog])
+  return content ? <React.Fragment key={JSON.stringify([dialog.type, dialog.workId, dialog.platformId, dialog.id])}>{content}</React.Fragment> : null
+}

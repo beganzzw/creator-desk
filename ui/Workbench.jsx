@@ -1,0 +1,248 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { CatalogContext, todayBeijing } from './shared'
+import Overview from './Overview'
+import { Distribution, Archive, Calendar, Review, AgentQueue } from './Views'
+import Dialogs from './Dialogs'
+
+const views = { overview: '总览', distribution: '发布计划', calendar: '日历', archive: '档案', review: '复盘', agent: 'Agent 队列' }
+const sections = { overview: Overview, distribution: Distribution, calendar: Calendar, archive: Archive, review: Review, agent: AgentQueue }
+const activeStatuses = new Set(['queued', 'running', 'awaiting_login', 'awaiting_user'])
+const clockFormat = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+
+async function request(path, body) {
+  const res = await fetch(path, body === undefined ? { cache: 'no-store' } : {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  })
+  const payload = await res.json()
+  if (!res.ok) throw new Error(payload.error || '工作台暂时无法读取资料。')
+  return payload
+}
+
+function Clock() {
+  const [parts, setParts] = useState({})
+  useEffect(() => {
+    function tick() { setParts(Object.fromEntries(clockFormat.formatToParts(new Date()).map(p => [p.type, p.value]))) }
+    tick()
+    const timer = setInterval(tick, 15000)
+    return () => clearInterval(timer)
+  }, [])
+  return <time id="clock" className="clock" aria-label="当前时间"><small>{parts.month || '--'}/{parts.day || '--'} {parts.weekday}</small>{parts.hour || '--'}:{parts.minute || '--'}</time>
+}
+
+export default function Workbench() {
+  const [catalog, setCatalog] = useState(null)
+  const [view, setView] = useState('overview')
+  const [filter, setFilter] = useState({})
+  const [dialog, updateDialog] = useState(null)
+  // Closing a nested form returns to the work that opened it.
+  const setDialog = useCallback(next => updateDialog(previous => {
+    const target = typeof next === 'function' ? next(previous) : next
+    if (!target) return previous?.parent ?? null
+    if (target === previous || target.type === 'detail') return target
+    if (previous?.type === 'detail' || previous?.type === 'publish') return { ...target, parent: previous }
+    return target
+  }), [])
+  const [heroWorkId, setHero] = useState('')
+  const [pulseMode, setPulse] = useState('xhs')
+  const [calendarMonth, setCalendarMonth] = useState(todayBeijing)
+  const [notice, setNotice] = useState('')
+  const [error, setError] = useState('')
+  const [syncing, setSyncing] = useState(false)
+  const noticeTimer = useRef(null)
+  const current = useRef(null)
+  const generation = useRef(0)
+  const nextFilter = useRef(null)
+  const pending = useRef(new Set())
+  const [pendingAgentActions, setPendingActions] = useState(new Set())
+  const announce = useCallback(message => {
+    clearTimeout(noticeTimer.current)
+    setNotice(message)
+    noticeTimer.current = setTimeout(() => setNotice(''), 4200)
+  }, [])
+
+  const refresh = useCallback(async ({ manual = false, quiet = false, saved } = {}) => {
+    const serial = ++generation.current
+    const previous = current.current
+    try {
+      const updated = saved ?? await request('/api/catalog')
+      if (serial !== generation.current) return
+      setError('')
+      if (JSON.stringify(current.current) !== JSON.stringify(updated)) {
+        current.current = updated
+        setCatalog(updated)
+      }
+      if (manual) {
+        const known = new Set(previous?.works.map(w => w.id))
+        const added = updated.works.filter(w => !known.has(w.id))
+        const summary = !previous ? '已读取作品目录' : added.length ? `新增 ${added.length} 件作品：${added.map(w => `《${w.title}》`).join('、')}` : '无新增作品'
+        announce(`${summary}。共 ${updated.works.length} 件作品。`)
+      }
+    } catch (e) {
+      if (serial !== generation.current) return
+      if (!current.current) setError(e.message)
+      if (!quiet) announce(`同步失败：${e.message}`)
+    }
+  }, [announce])
+
+  useEffect(() => {
+    function navigate() {
+      const name = location.hash.slice(1)
+      setView(Object.hasOwn(views, name) ? name : 'overview')
+      setFilter(nextFilter.current || {})
+      nextFilter.current = null
+      window.scrollTo(0, 0)
+    }
+    navigate()
+    const linked = new URLSearchParams(location.search).get('work')
+    if (linked) setDialog({ type: 'detail', workId: linked })
+    void refresh()
+    if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {})
+    window.addEventListener('hashchange', navigate)
+    return () => { window.removeEventListener('hashchange', navigate); clearTimeout(noticeTimer.current); generation.current++ }
+  }, [refresh])
+
+  useEffect(() => {
+    if (dialog || syncing) return
+    let disposed = false, busy = false
+    const idle = () => !document.hidden && !document.activeElement?.matches('input,select,textarea,[contenteditable=true]') && window.getSelection()?.isCollapsed !== false
+    async function poll(checkVersion) {
+      if (busy || !idle()) return
+      busy = true
+      try {
+        if (checkVersion && (await request('/api/agent/status')).version === current.current?.agentVersion) return
+        if (!disposed && idle()) await refresh({ quiet: true })
+      } catch { /* Retry on the next visible poll. */ }
+      finally { busy = false }
+    }
+    const check = () => poll(view === 'agent')
+    const show = () => poll(false)
+    const onPageShow = event => { if (event.persisted) show() }
+    const timer = setInterval(check, view === 'agent' ? 3000 : 60000)
+    if (view === 'agent') check()
+    window.addEventListener('focus', show)
+    window.addEventListener('pageshow', onPageShow)
+    document.addEventListener('visibilitychange', show)
+    return () => { disposed = true; clearInterval(timer); window.removeEventListener('focus', show); window.removeEventListener('pageshow', onPageShow); document.removeEventListener('visibilitychange', show) }
+  }, [view, dialog, syncing, refresh])
+
+  useEffect(() => {
+    const opened = () => setDialog(previous => previous?.type === 'publish' ? null : previous)
+    const saved = () => refresh()
+    const feedback = event => { if (!['detail','publish'].includes(dialog?.type) && typeof event.detail === 'string') announce(event.detail) }
+    document.addEventListener('desk:publish-opened', opened)
+    document.addEventListener('desk:receipt-saved', saved)
+    document.addEventListener('desk:publish-feedback', feedback)
+    return () => { document.removeEventListener('desk:publish-opened', opened); document.removeEventListener('desk:receipt-saved', saved); document.removeEventListener('desk:publish-feedback', feedback) }
+  }, [refresh, dialog, announce])
+
+  function go(name, filters) {
+    if (location.hash === `#${name}`) setFilter(filters)
+    else { nextFilter.current = filters; location.hash = name }
+  }
+  async function act(id, path, params, message) {
+    if (pending.current.has(id)) return
+    pending.current.add(id)
+    setPendingActions(new Set(pending.current))
+    try {
+      const result = await request(path, { id, ...params })
+      await refresh({ saved: result.catalog })
+      announce(message)
+    }
+    catch (e) { announce(e.message) }
+    finally { pending.current.delete(id); setPendingActions(new Set(pending.current)) }
+  }
+  async function click(event) {
+    const button = event.target.closest?.('button')
+    if (!button || event.defaultPrevented || button.disabled || !catalog) return
+    const data = button.dataset
+    if (data.close) setDialog(null)
+    else if (data.work) setDialog({ type: 'detail', workId: data.work })
+    else if (data.edit || 'openPlan' in data) setDialog({ type: 'plan', workId: data.edit, platformId: data.channel, returnDetail: dialog?.type === 'detail' })
+    else if ('create' in data) setDialog({ type: 'work' })
+    else if (data.choosePublish) setDialog({ type: 'publish', workId: data.choosePublish })
+    else if (data.launch) setDialog({ type: 'help', workId: data.launch, platformId: data.channel })
+    else if (data.agentPick) setDialog({ type: 'enqueue', workId: data.agentPick })
+    else if (data.agentModel) setDialog({ type: 'model', id: data.agentModel })
+    else if (data.agentStart) await act(data.agentStart, '/api/agent/start', {}, '已请求启动 Agent')
+    else if (data.agentResume) await act(data.agentResume, '/api/agent/resume', {}, '已请求 Agent 继续填写')
+    else if (data.agentCancel) await act(data.agentCancel, '/api/agent/tasks/update', { status: 'cancelled', message: '用户在工作台取消任务' }, '已取消该 Agent 任务')
+    else if (data.agentRemove) await act(data.agentRemove, '/api/agent/tasks/remove', {}, '已移出任务记录')
+    else if (data.hero) setHero(data.hero)
+    else if (data.pulse) setPulse(data.pulse)
+    else if (data.goto) go(data.goto, data.gotoStatus ? { status: data.gotoStatus } : {})
+    else if (data.platform) go('distribution', { platform: data.platform })
+    else if ('copyAgentPrompt' in data || data.copy) {
+      const text = data.copy ? catalog.works.find(w => w.id === data.copyWork)?.channels[data.copy]?.copyText : document.getElementById('agent-prompt-code')?.textContent
+      try { await navigator.clipboard.writeText(text || ''); announce(data.copy ? '文案已复制' : '已复制手动处理的备用指令') }
+      catch { announce('无法访问剪贴板，请手动复制') }
+    }
+  }
+  function preserveEditingFocus(event) {
+    if (document.activeElement?.matches('input, textarea, select, [contenteditable=true]') || window.getSelection()?.isCollapsed === false) {
+      event.preventDefault()
+    }
+  }
+  async function syncManually() {
+    setSyncing(true)
+    try { await refresh({ manual: true }) }
+    finally { setSyncing(false) }
+  }
+  const count = catalog?.agentTasks?.filter(t => activeStatuses.has(t.status)).length || 0
+  const Section = sections[view]
+  return (
+    <CatalogContext.Provider value={catalog}>
+      <div onClick={click}>
+        <div className="bgfx" aria-hidden="true" />
+        <a className="skip" href="#main">跳到主要内容</a>
+        <div className="shell">
+          <header className="topbar">
+            <div className="top-left">
+              <a className="brand" href="#overview">
+                <span className="brand-mark" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+                    <path d="M4 19V9 M10 19V5 M16 19v-7 M21 19v-4" />
+                  </svg>
+                </span>
+                <span className="brand-name">自媒体工作台</span>
+              </a>
+              <span className="brand-tag">内容与多平台分发</span>
+            </div>
+            <nav className="nav-pills" aria-label="工作台导航">
+              {Object.entries(views).map(([name, label]) => (
+                <a key={name} href={`#${name}`} data-view={name} aria-current={view === name ? 'page' : undefined}>
+                  {label}{name === 'agent' && <span className="nav-badge" id="agent-badge" hidden={!count}>{count}</span>}
+                </a>
+              ))}
+            </nav>
+            <div className="top-right">
+              <div className="lights" id="top-lights" aria-label="工作区状态">
+                <span className="light ok">本地服务 运行中</span>
+                <span className={'light' + (catalog ? ' ok' : '')} id="light-works">
+                  {catalog ? `${catalog.works.length} 件作品 · ${new Set(catalog.works.map(w => w.series)).size} 系列` : '读取中'}
+                </span>
+              </div>
+              <div className="top-actions">
+                <button id="refresh" className="btn btn-pill" disabled={syncing} onMouseDown={preserveEditingFocus} onClick={syncManually}>
+                  {syncing ? '同步中…' : '同步作品'}
+                </button>
+                <button id="new-plan" className="btn btn-primary" data-open-plan="" disabled={!catalog}>＋ 登记计划</button>
+              </div>
+              <Clock />
+            </div>
+          </header>
+          <main id="main" tabIndex={-1}>
+            <div id="content" className="content">
+              {catalog ? (
+                <Section catalog={catalog} filter={filter} setFilter={setFilter} calendarMonth={calendarMonth}
+                  setCalendarMonth={setCalendarMonth} heroWorkId={heroWorkId} pulseMode={pulseMode}
+                  pendingAgentActions={pendingAgentActions} />
+              ) : <p className="empty-state">{error || '正在读取工作区记录…'}</p>}
+            </div>
+          </main>
+        </div>
+        {catalog && <Dialogs dialog={dialog} setDialog={setDialog} refresh={refresh} announce={announce} request={request} />}
+        <div id="notice" className="toast" role="status" aria-live="polite" hidden={!notice}>{notice}</div>
+      </div>
+    </CatalogContext.Provider>
+  )
+}

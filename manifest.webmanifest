@@ -1,0 +1,15 @@
+{
+  "id": "/",
+  "name": "自媒体工作台",
+  "short_name": "自媒体工作台",
+  "lang": "zh-CN",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#f5f5f7",
+  "background_color": "#f5f5f7",
+  "icons": [
+    { "src": "/icons/workbench-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icons/workbench-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "自媒体工作台发布助手",
+  "version": "1.1.0",
+  "description": "从本地工作台打开平台发布页，一键自动上传成片并填写标题、正文、话题与封面，核对后由你点发布并回写回执。",
+  "minimum_chrome_version": "116",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2D90JanVLUAlUWxtj3ilFrYzeNQDAXKfUgtkp8OVQDyfyJeXHdwUQRknqmwF73tWD/CSi1iZPzZ2u65TUF5D+DUCBNsFaUly+reuxiZ9Q45V2zFZ4SxaOKDiP+8g9E8ET/+SeQa2cau4K6K4kcDPWF0tM1/oeAnfXcmRzQD9cpPHqECte91Bd9iJw8isST4DCEd8AcF56yABxrDFPpl/hoe/2HiVfR3lDB3qluKXZMUQj3LUrX0GzIT6g5Bq8qgt+GE29Pv7k05aqOCxJHguBHkvxbGQODYUa4e7MWCGO2xYmWD7Jv1PV+E4Wk9So7ZVskShnITVhX2ZXgRlu25qDQIDAQAB",
+  "permissions": ["sidePanel", "storage", "clipboardWrite", "scripting"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "optional_host_permissions": [
+    "https://creator.douyin.com/*",
+    "https://creator.xiaohongshu.com/*",
+    "https://channels.weixin.qq.com/*",
+    "https://member.bilibili.com/*",
+    "https://cp.kuaishou.com/*",
+    "https://www.zhihu.com/*",
+    "https://studio.youtube.com/*"
+  ],
+  "background": { "service_worker": "worker.js", "type": "module" },
+  "action": { "default_title": "打开自媒体工作台发布助手" },
+  "side_panel": { "default_path": "panel.html" },
+  "content_scripts": [{
+    "matches": ["http://127.0.0.1/*", "http://localhost/*"],
+    "js": ["workbench.js"],
+    "run_at": "document_start"
+  }],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'; connect-src http://127.0.0.1:8789 http://localhost:8789; img-src 'self' http://127.0.0.1:8789 http://localhost:8789"
+  }
+}

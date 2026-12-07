@@ -1,0 +1,6 @@
+*
+!creator-desk-agent/
+!creator-desk-agent/SKILL.md
+!creator-desk-agent/scripts/
+!creator-desk-agent/scripts/desk_queue.mjs
+!creator-desk-agent/scripts/channels_receipt.mjs

@@ -1,0 +1,69 @@
+// Run inside ego-browser nodejs. Read only the account and matching entries in a new tab.
+const params = new URL(import.meta.url).searchParams
+const id = params.get('task')
+const desk = new URL(params.get('desk'))
+if (!/^task-[\da-f]+$/.test(id || '') || !['localhost', '127.0.0.1'].includes(desk.hostname)) throw Error('缺少本机任务上下文')
+const response = await fetch(new URL(`/api/agent/tasks/${id}`, desk))
+if (!response.ok) throw Error('任务已不可用')
+const { task } = await response.json()
+if (task.platform !== 'channels' || task.status !== 'awaiting_user') throw Error('当前任务无需核对视频号回执')
+const signature = (task.details.materials.body || '').replace(/\s+/g, '').slice(0, 36)
+if (signature.length < 12) throw Error('缺少可用于核对的作品正文')
+
+// The first awaiting_user entry after the last running phase is the current handoff.
+const result = task.result || {}
+const log = Array.isArray(result.log) ? result.log : []
+const handoff = log[log.findLastIndex(entry => entry.status !== 'awaiting_user') + 1]
+const names = new Set([result.message, handoff?.text].flatMap(text => {
+  const name = text?.trim().match(/^微信视频号\s+([^\r\n]+?)\s+的发布页已填好(?=[。.!！\s]|$)/u)?.[1]
+  return name ? [name] : []
+}))
+const account = task.details.channel.account?.trim() || [...names][0]
+if (!account || [...names].some(name => name !== account)) throw Error('视频号交还记录无法确认唯一目标账号')
+
+const homeUrl = 'https://channels.weixin.qq.com/platform'
+const listUrl = homeUrl + '/post/list'
+const space = await taskSpace(`视频号回执 ${id} ${Date.now()}`)
+const page = space.page('p1')
+async function confirmProfile() {
+  await page.goto(homeUrl)
+  for (let i = 0; i < 16; i++) {
+    const profileId = await page.evaluate(({ account, homeUrl }) => {
+      if (location.origin + location.pathname.replace(/\/$/, '') !== homeUrl) return null
+      const headings = [...document.querySelectorAll('.finder-info-container h2.finder-nickname')]
+        .filter(el => el.checkVisibility({ visibilityProperty: true }))
+      if (headings.length !== 1 || headings[0].innerText.trim() !== account) return null
+      const card = headings[0].closest('.finder-info-container')
+      return card.querySelector('.finder-uniq-id-wrap')?.innerText.match(/^\s*视频号\s*ID\s*[:：]\s*(\S+)/u)?.[1] || null
+    }, { account, homeUrl })
+    if (profileId) return profileId
+    await new Promise(resolve => setTimeout(resolve, 700))
+  }
+  throw Error('视频号助手首页尚未显示目标账号的身份信息')
+}
+try {
+  const profileId = await confirmProfile()
+  await page.goto(listUrl)
+  let records = []
+  for (let i = 0; i < 16; i++) {
+    const lines = (await page.snapshot({ scope: 'full_page' })).split('\n')
+    records = []
+    for (const [index, line] of lines.entries()) {
+      if (!line.trimStart().startsWith('text ') || !line.replace(/\s+/g, '').includes(signature)) continue
+      // A record contains its thumbnail, text/time and management actions. Stop at its next sibling.
+      const parentIndent = line.search(/\S/) - 4
+      let end = index + 1
+      while (end < lines.length && lines[end].search(/\S/) > parentIndent) end++
+      records.push(lines.slice(index, end).filter(item => item.trimStart().startsWith('text ')).map(item => item.trim()).join('\n').slice(0, 2600))
+    }
+    if (records.length) break
+    await new Promise(resolve => setTimeout(resolve, 700))
+  }
+  if (records.length) {
+    const url = new URL(await page.url())
+    if (url.origin + url.pathname !== listUrl || (await confirmProfile()) !== profileId) throw Error('作品列表所属的视频号账号尚未确认')
+  }
+  console.log(JSON.stringify({ source: '微信视频号助手 → 内容管理 → 视频', account, matchingRecords: records }))
+} finally {
+  await space.finish({ keep: [] })
+}

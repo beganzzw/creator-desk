@@ -1,0 +1,28 @@
+const desks = new Set(['http://127.0.0.1:8789', 'http://localhost:8789'])
+
+if (desks.has(location.origin) && location.pathname === '/') {
+  chrome.runtime.onMessage.addListener((message, sender) => {
+    if (sender.id === chrome.runtime.id && message?.type === 'receiptSaved') {
+      document.dispatchEvent(new Event('desk:receipt-saved'))
+    }
+  })
+  document.addEventListener('click', async event => {
+    const button = event.target.closest?.('button[data-launch][data-channel]')
+    if (!button || !event.isTrusted || button.disabled) return
+    event.preventDefault()
+    const label = button.textContent
+    button.disabled = true
+    button.textContent = '正在打开…'
+    try {
+      const result = await chrome.runtime.sendMessage({ type: 'startPublish', workId: button.dataset.launch, platform: button.dataset.channel })
+      if (!result?.ok) throw new Error(result?.error ?? '发布助手没有响应，请刷新工作台后重试。')
+      document.dispatchEvent(new Event('desk:publish-opened'))
+      document.dispatchEvent(new CustomEvent('desk:publish-feedback', { detail: result.message }))
+    } catch (error) {
+      document.dispatchEvent(new CustomEvent('desk:publish-feedback', { detail: error.message }))
+    } finally {
+      button.disabled = false
+      button.textContent = label
+    }
+  }, { capture: true })
+}

@@ -1,0 +1,36 @@
+---
+name: creator-desk-agent
+description: 处理本机自媒体工作台的待发任务。用 ego-browser 填好发布页，交还给用户提交，随后在独立页面核对平台回执。
+---
+
+# 自媒体工作台 Agent
+
+使用本技能同目录的 `scripts/desk_queue.mjs` 读写任务。工作台启动的会话会设置 `CREATOR_DESK_SKILL_DIR` 和 `CREATOR_DESK_URL`。手动会话中按实际加载的 `SKILL.md` 所在目录定位脚本，在作品工作区运行 `creator-desk start --no-open` 可启动服务。
+
+```powershell
+$skillDir = $env:CREATOR_DESK_SKILL_DIR
+if (!$skillDir) { $skillDir = Read-Host '输入当前 SKILL.md 所在目录的完整路径' }
+$cli = Join-Path $skillDir 'scripts/desk_queue.mjs'
+```
+
+## 读取任务
+
+- 自动会话执行 `node $cli show $env:CREATOR_DESK_TASK`。只处理分配的任务。`CREATOR_DESK_PHASE=receipt` 时直接进入回执核对。
+- 手动会话执行 `node $cli list --active`，用 `node $cli show <taskId>` 核对指定任务。根据用户要求可用 `enqueue --work <workId> --platforms <p1,p2>` 入队，对准备处理的 `queued` 任务执行 `claim <taskId>`。
+- 准备表单前确认任务为 `running`。读取 `details.blocked`、平台账号和作品管理页，已有发布或审核记录时停止。读取 `details.platform.upload`、`details.assets[].path`、`details.materials` 以及任务备注，确认素材齐全。
+
+## 填写与交还
+
+1. 阅读当前安装的 `ego-browser` 技能。首次执行时打开任务给出的上传入口。若 `result.resumeAfterLogin=true`，先用 `result.taskSpaceId` 取回原空间，定位 `result.pageLabel`，核对平台、账号、作品、已填字段和上传进度。
+2. 遇到登录、扫码或验证码时记录当前空间 ID 和原标签，执行 `await task.handOff()`。交还成功后用 `await-login <taskId> --space <spaceId> --page <label> --message "请在原页面完成验证，然后回工作台继续"` 回写并退出。
+3. 确认目标账号后，按平台要求补齐成片、封面、标题、正文、话题，以及用户指定的合集、可见范围和 AI 声明。等待已有上传或转码完成，逐项回读核对。无法确认账号、原页、素材或填写结果时，用 `fail <taskId> --message "具体原因"` 回写并退出。
+4. 保留页面并执行 `await task.handOff()`，用 `await-user <taskId> --space <spaceId> --page <label> --message "已核对的内容和待用户确认事项"` 回写。最终的发布、投稿、发表或预约发布均由用户操作。
+
+视频号任务的 `await-user --message` 以 `微信视频号 <账号名> 的发布页已填好。` 开头，账号名取自本次填写时已核对的账号。回执核对会将它与视频号助手的身份信息比对，草稿中没有预填账号时也能定位。
+
+## 核对回执
+
+1. 用 `show <taskId>` 确认状态仍是 `awaiting_user`。在同一登录配置中新开独立核对页，只读查看作品管理列表或公开作品页。保留用户已有标签与编辑内容。
+2. 核对平台、账号、唯一匹配的作品内容、平台状态及实际提交或发布时间。视频号可使用 `scripts/channels_receipt.mjs`，按任务提示在独立页读取账号及作品行。比对该行的独有正文、话题、管理动作与平台时间，区分审核、草稿、定时和已发表作品。
+3. 证据齐全时使用 `complete <taskId> --status <published|listed|queued> --time "YYYY-MM-DDTHH:mm" --account "平台显示的账号" --message "核对页、作品匹配依据、平台状态和实际时间"`。时间换算为北京时间。有可见的公开作品链接时加 `--url`。
+4. 证据不足、需登录或任务状态已变化时退出，交由工作台稍后调度。只关闭本次新开的核对页。所有写回均使用本技能 CLI。

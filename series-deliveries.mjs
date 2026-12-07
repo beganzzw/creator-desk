@@ -92,9 +92,33 @@ function dayExport(root, directory, dir, ledgerRow) {
   return null
 }
 
-function vlogCopy(ctx, dir, stem) {
+function embeddedVlogCopy(ctx, dir) {
+  const path = join(dir, '脚本', '脚本.md')
+  const sections = ctx.read(path).replace(/\r\n/g, '\n').split(/^#{1,2}[ \t]+/m).slice(1)
+  const section = only(sections.filter(text => /^(?:[一二三四五六七八九十\d]+[、.．][ \t]*)?抖音发布文案[ \t]*\n/.test(text)))
+  if (!section) return
+
+  // The episode script uses one public caption block alongside alternative titles and production notes.
+  const title = only([...section.matchAll(/^\*\*主推标题\*\*[ \t　]*(?:[（(]\d+[ \t]*字[）)][ \t　]*)?[：:]?[ \t　]*(\S[^\n]*)$/gm)])?.[1].trim()
+  const block = only([...section.matchAll(/^```(?:text|txt)?[ \t]*\n([\s\S]*?)\n```[ \t]*$/gm)])
+  if (!title || !block) return
+  const before = section.slice(0, block.index).trimEnd()
+  const lastField = [...before.matchAll(/^\*\*([^*\n]+)\*\*/gm)].at(-1)?.[1]
+  if (!/^(?:正文(?:（.*）)?|主推标题|备选标题)$/.test(lastField ?? '')) return
+  const body = block[1].trim()
+  const prose = body.split('\n').map(line => line.trim()).filter(line => line && !/^[#＃]/u.test(line))
+  if (/^.{0,40}\bday\s*\d+[\s\p{Emoji_Presentation}\uFE0F]*$/iu.test(prose[0] || '')) prose.shift()
+  const placeholder = /^(?:待定|待完善|待确认|占位符)[。.…\s]*$/u
+  if (!usableCopy(title) || placeholder.test(title) || !prose.length || prose.some(line => !usableCopy(line) || placeholder.test(line))) return
+  return { status: 'prepared', copyText: `标题：${title}\n\n正文：\n${body}`, copyFile: ctx.link(path, '抖音发布文案（分期脚本）') }
+}
+
+function vlogCopy(ctx, dir, file, allowScript) {
+  const stem = basename(file, '.mp4')
+  let hasDedicatedCopy = false
   for (const folder of ['发布', 'out', '脚本']) {
     const names = files(ctx.root, join(dir, folder)).filter(name => /^抖音发布文案(?:_.+)?\.(?:md|txt)$/i.test(name))
+    if (names.length) hasDedicatedCopy = true
     const name = only(names.filter(name => {
       const variant = name.match(/^抖音发布文案_(.+?)(?:版)?\.(?:txt|md)$/)?.[1]
       return variant ? stem.includes(variant) : true
@@ -106,6 +130,9 @@ function vlogCopy(ctx, dir, stem) {
     const body = text.match(/【正文描述】\s*([\s\S]*?)(?=【|$)/)?.[1] ?? description?.split(/\r?\n---/)[0].replace(/```(?:text)?/g, '')
     const copyText = body?.trim() || (!/^# /m.test(text) || /^# (标题|正文)/.test(text) ? text : '')
     if (usableCopy(copyText)) return { status: 'prepared', copyText, copyFile: ctx.link(path, '抖音发布文案') }
+  }
+  if (allowScript && !hasDedicatedCopy && only(files(ctx.root, dirname(file)).filter(name => /\.mp4$/i.test(name)))) {
+    return embeddedVlogCopy(ctx, dir)
   }
 }
 
@@ -241,7 +268,7 @@ export function discoverVlogs(ctx, config) {
       const stem = basename(file, '.mp4')
       const historicalId = historicalExports[relative(directory, file).replaceAll('\\', '/')]
       const entry = published.get(historicalId)
-      const copy = vlogCopy(ctx, dir, stem)
+      const copy = vlogCopy(ctx, dir, file, Boolean(day && !entry))
       const channel = entry ? { ...copy, status: 'published', account: entry.author.nickname, publishedAt: new Date((entry.create_time + 8 * 3600) * 1000).toISOString().slice(0, 16).replace('T', ' '), url: `https://www.douyin.com/video/${entry.aweme_id}`, copyText: entry.desc } : copy
       save({ id: vlogId(historicalId, slot), title: entry?.item_title || stem, episode: day ?? slot, series,
         video: link(file, '视频成片'), ...coversFor(ctx, dir, stem), copy: copy?.copyFile, source: entry ? link(config.reviewSource, '抖音作品复盘') : row ? link(ledgerFile, '分期制作台账') : copy?.copyFile,

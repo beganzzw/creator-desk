@@ -63,9 +63,13 @@ function DetailRow({ work, id, channel }) {
 }
 
 function DetailDialog({ work, setDialog }) {
-  const { channelEntries, portraitCover, episodeLabel, videoTime } = useDesk()
+  const desk = useDesk()
+  const { channelEntries, portraitCover, episodeLabel, videoTime, publishBlocked } = desk
   const feedback = usePublishFeedback()
   const entries = channelEntries(work)
+  const hasReady = entries.some(({ channel }) => !publishBlocked.has(channel.status))
+  const showPrimaryPublish = hasReady || !entries.length
+  const hasOtherPlatforms = publishPlatforms(work, desk).length > 0
   const thumb = portraitCover(work)
   return <Modal id="detail" titleId="detail-title" data-work-id={work.id} setDialog={setDialog}>
     <div id="detail-content">
@@ -78,8 +82,10 @@ function DetailDialog({ work, setDialog }) {
           {Boolean(work.videoUpdatedAt) && <div>{videoTime(work)}<div className="work-sub">依据当前成片文件的最后写入时间，按北京时间显示。</div></div>}
           <div className="assets"><AssetLinks assets={[work.source, work.video, work.cover, ...(work.covers ?? []), work.copy]} /></div>
           <div className="row-actions">
-            <button type="button" className="btn btn-primary btn-sm" data-choose-publish={work.id}>选择平台发布</button>
-            <button type="button" className="btn btn-soft btn-sm" data-agent-pick={work.id}>交给 Agent 填好</button>
+            {showPrimaryPublish ? <>
+              <button type="button" className="btn btn-primary btn-sm" data-choose-publish={work.id}>选择平台发布</button>
+              <button type="button" className="btn btn-soft btn-sm" data-agent-pick={work.id}>交给 Agent 填好</button>
+            </> : hasOtherPlatforms && <button type="button" className="btn btn-pill btn-sm" data-agent-pick={work.id}>分发到其他平台</button>}
             <button type="button" className="btn btn-pill btn-sm" data-edit={work.id}>添加平台记录</button>
           </div>
           <p className="publish-feedback" role="status" aria-live="polite">{feedback}</p>

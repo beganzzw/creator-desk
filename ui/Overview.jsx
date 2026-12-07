@@ -124,7 +124,7 @@ function HeroCard({ catalog, heroWorkId }) {
             <div className="prog-wrap"><div className="prog-label">分发进度 {Math.round(ratio * 100)}%</div><BarSvg ratio={ratio} fill="#0071e3" className="prog-svg" /></div>
             <div className="hero-btns">
               <HeroPublishButton work={work} ready={ready} />
-              <button type="button" className="btn btn-soft btn-sm" data-agent-pick={work.id}>交给 Agent</button>
+              {ready.length > 0 && <button type="button" className="btn btn-soft btn-sm" data-agent-pick={work.id}>交给 Agent</button>}
               {!reviewing && <button type="button" className="btn btn-pill btn-sm" data-work={work.id}>查看档案</button>}
             </div>
           </div>

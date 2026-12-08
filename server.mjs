@@ -14,6 +14,7 @@ import { listAgentModels } from './agent-models.mjs'
 import { checkUpdate, getUpdateInfo } from './auto-update.mjs'
 import { createStickerSync } from './sticker-sync.mjs'
 import { createTrafficSync } from './traffic-sync.mjs'
+import { createWorkComments } from './work-comments.mjs'
 
 checkStorage()
 const currentVersion = JSON.parse(readFileSync(join(app, 'package.json'), 'utf8')).version
@@ -87,6 +88,14 @@ const listStickerPlans = db.prepare("SELECT payload FROM plans WHERE platform = 
 const stickerSync = createStickerSync({ db, catalog, hasTask: id => findActiveTask.get(id, 'stickers'),
   stickerPlans: () => listStickerPlans.all().map(row => JSON.parse(row.payload)) })
 const trafficSync = createTrafficSync({ db, catalog })
+// Include account conflicts here. The metrics view filters snapshots to the selected account.
+const commentSnapshots = db.prepare(`SELECT DISTINCT work AS workId,platform,account,
+  json_extract(payload,'$.platformWorkId') AS platformWorkId,json_extract(payload,'$.match') AS match
+  FROM traffic_snapshots WHERE platform='douyin' AND json_extract(payload,'$.platformWorkId') IS NOT NULL`)
+const workComments = createWorkComments({ db, catalog() {
+  const { data } = catalog()
+  return { works: data.works, snapshots: [...data.snapshots, ...commentSnapshots.all()] }
+} })
 const baselineCatalog = () => loadCatalog([], listWorks.all(), stickerSync.applySources)
 let catalogAssets
 function catalog() {
@@ -189,11 +198,11 @@ function assetPath(candidate) {
   }
 }
 
-function nowBeijing() {
+function nowBeijing(date = new Date()) {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
-  }).formatToParts(new Date())
+  }).formatToParts(date)
   const get = type => parts.find(p => p.type === type)?.value ?? ''
   return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')}:${get('second')}`
 }
@@ -255,7 +264,7 @@ function catalogPayload() {
   const agentTasks = listTaskRows.all()
     .map(row => hydrateTask(row, snap))
     .sort((a, b) => (taskOrder[a.status] ?? 9) - (taskOrder[b.status] ?? 9) || b.updatedAt.localeCompare(a.updatedAt))
-  return { ...snap.data, snapshots: trafficSync.mergeSnapshots(snap.data), workspace, extensionDirectory: join(app, 'chrome-extension'), agentTasks, agentTaskStates, agentVersion: queueVersion() }
+  return { ...snap.data, snapshots: trafficSync.mergeSnapshots(snap.data), followerSnapshots: trafficSync.followerSnapshots(), workspace, extensionDirectory: join(app, 'chrome-extension'), agentTasks, agentTaskStates, agentVersion: queueVersion() }
 }
 
 function publishDetails(workId, platformId, preloaded) {
@@ -292,6 +301,46 @@ function transaction(operation) {
   }
 }
 
+function watchPublication(workId, platform, model) {
+  const snap = catalog()
+  const work = snap.data.works.find(item => item.id === workId)
+  if (!work || !snap.data.platforms.some(item => item.id === platform)) {
+    return { errorStatus: 404, error: '找不到该作品或发布平台。' }
+  }
+  const channel = work.channels[platform] ?? {}
+  if (Object.hasOwn(blockedPublish, channel.status)) {
+    return { taskId: null, status: channel.status, watching: false, message: blockedPublish[channel.status] }
+  }
+  const [existing] = activeTasksForChannel.all(workId, platform)
+  if (existing) {
+    const watching = existing.status === 'awaiting_user' && JSON.parse(existing.result_json).autoStart === true
+    return { taskId: existing.id, status: existing.status, watching,
+      message: watching ? '已在自动核对发布回执。' : `已有活动任务（${agentTaskStates[existing.status]}），尚未启动自动核对。` }
+  }
+
+  const accounts = new Set()
+  function collectAccounts(source) {
+    for (const value of [source.account, source.configuredAccount]) {
+      if (typeof value === 'string' && value.trim()) accounts.add(value.trim())
+    }
+  }
+  collectAccounts(channel)
+  if (!accounts.size) {
+    for (const item of snap.data.works) {
+      const previous = item.channels[platform]
+      if (item.series === work.series && liveStates.includes(previous?.status)) collectAccounts(previous)
+    }
+  }
+  const expectedAccount = accounts.size === 1 ? [...accounts][0] : ''
+  const taskId = `task-${randomUUID().replaceAll('-', '')}`
+  const now = nowBeijing()
+  const status = 'awaiting_user'
+  const message = '已安排自动核对发布回执，请在平台完成发布。'
+  const result = { autoStart: true, model: model ?? null, expectedAccount, handedOffAt: now, message, log: [{ at: now, status, text: message }] }
+  insertTaskRow.run(taskId, workId, platform, 'receipt', status, '', JSON.stringify(result), now, now)
+  return { taskId, status, watching: true, message }
+}
+
 function saveTaskUpdate(row, status, body, receipt, verified = false) {
   const prev = JSON.parse(row.result_json)
   const now = nowBeijing()
@@ -316,6 +365,11 @@ function handoffMinute(task) {
   // Older tasks recorded the transition in the log. Later notes can advance updated_at.
   const handoffLog = Array.isArray(log) ? log[log.findLastIndex(entry => entry.status !== 'awaiting_user') + 1] : null
   const at = handedOffAt || handoffLog?.at || task.updated_at
+  // Opening the publisher and registering a manual watch can straddle a minute boundary.
+  if (task.mode === 'receipt') {
+    const opened = Date.parse(`${at.replace(' ', 'T')}+08:00`)
+    if (Number.isFinite(opened)) return nowBeijing(new Date(opened - 5_000)).slice(0, 16).replace(' ', 'T')
+  }
   return at.slice(0, 16).replace(' ', 'T')
 }
 
@@ -345,6 +399,11 @@ function recordReceipt(workId, platformId, receiptBody, task, update = {}, verif
   if (verified) {
     if (!account || account !== receiptBody.account.trim() || !evidence || submittedAt > nowBeijing().slice(0, 16).replace(' ', 'T')) {
       return { errorStatus: 409, error: '核对回执需要平台实际时间、账号和证据说明。' }
+    }
+    const { expectedAccount } = JSON.parse(task.result_json)
+    if ((expectedAccount && account !== expectedAccount) ||
+        (task.mode === 'receipt' && channel.configuredAccount && account !== channel.configuredAccount.trim())) {
+      return { errorStatus: 409, error: '平台账号与任务的目标账号不一致。' }
     }
     const handedOff = handoffMinute(task)
     if (validDate(handedOff) && submittedAt < handedOff) {
@@ -416,7 +475,8 @@ function updateAgentTask(id, body, token) {
       return { errorStatus: 400, error: '请记录登录页所在的浏览器空间和页签标签。' }
     }
   }
-  if ((row.status === 'awaiting_login' && (nextStatus !== 'cancelled' || body.receipt)) ||
+  if ((row.mode === 'receipt' && ['queued', 'running', 'awaiting_login'].includes(nextStatus)) ||
+      (row.status === 'awaiting_login' && (nextStatus !== 'cancelled' || body.receipt)) ||
       (nextStatus === 'running' && (row.status !== 'queued' || automatic)) ||
       (automatic && row.status === 'running' && !token && nextStatus !== 'cancelled') ||
       (!activeTaskStatuses.has(row.status) && nextStatus !== row.status)) {
@@ -452,7 +512,7 @@ const controlToken = randomUUID()
 let controlId
 const executingTasks = db.prepare(`SELECT COUNT(*) AS count FROM agent_tasks WHERE status = 'running'
   OR (status = 'queued' AND json_extract(result_json, '$.autoStart') = 1) OR id = ?`)
-const activeTasks = () => executingTasks.get(runner.activeTaskId()).count + Number(stickerSync.active()) + Number(trafficSync.active())
+const activeTasks = () => executingTasks.get(runner.activeTaskId()).count + Number(stickerSync.active()) + Number(trafficSync.active()) + Number(workComments.active())
 let controlFile
 let stopping = false
 let pendingWrites = 0
@@ -474,7 +534,7 @@ const server = createServer(async (req, res) => {
   if (!hosts.has(req.headers.host)) return response(res, 403, { error: '请使用本机地址访问。' })
   try {
     const { pathname, searchParams } = new URL(req.url, `http://${req.headers.host}`)
-    const extensionRoute = pathname === '/api/publish' || pathname === '/api/publish-receipt' || pathname.startsWith('/asset/')
+    const extensionRoute = pathname === '/api/publish' || pathname === '/api/publish-watch' || pathname === '/api/publish-receipt' || pathname.startsWith('/asset/')
     if (req.headers.origin === extensionOrigin && extensionRoute) {
       res.setHeader('Access-Control-Allow-Origin', extensionOrigin)
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
@@ -519,6 +579,24 @@ const server = createServer(async (req, res) => {
         if ((await input(req))?.action !== 'check') return response(res, 400, { error: '请选择检查更新。' })
         return response(res, 200, await updateStatus(true))
       }
+    }
+    if (pathname === '/api/work-comments') {
+      if (req.headers['sec-fetch-site'] && !['same-origin', 'none'].includes(req.headers['sec-fetch-site'])) {
+        return response(res, 403, { error: '请从本地工作台读取评论。' })
+      }
+      if (!['GET', 'POST'].includes(req.method)) {
+        res.setHeader('Allow', 'GET, POST')
+        return response(res, 405, { error: '请选择读取或刷新评论。' })
+      }
+      if (req.method === 'POST' && req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+        return response(res, 415, { error: '请提交 JSON 表单。' })
+      }
+      if (req.method === 'GET' && [...searchParams.keys()].some(key => searchParams.getAll(key).length !== 1)) {
+        return response(res, 400, { error: '评论查询参数重复。' })
+      }
+      const body = req.method === 'GET' ? Object.fromEntries(searchParams) : await input(req)
+      const result = await workComments.request(req.method, body)
+      return response(res, result.code, result.body)
     }
     if (req.method === 'GET' && pathname === '/api/catalog') return response(res, 200, catalogPayload())
     // Both routes return {status, mode, lastCheckedAt, message, changes, login, version, report}.
@@ -651,6 +729,17 @@ const server = createServer(async (req, res) => {
       const draft = publishDetails(searchParams.get('workId'), searchParams.get('platform'))
       return draft ? response(res, 200, draft) : response(res, 404, { error: '找不到该作品或发布平台。' })
     }
+    if (req.method === 'POST' && pathname === '/api/publish-watch') {
+      const body = await dispatchBody(req, res)
+      if (!body) return
+      const workId = textField(body.workId, 120)
+      const platform = textField(body.platform, 40)
+      if (!workId || !platform) return response(res, 400, { error: '请选择要核对的作品和平台。' })
+      const result = transaction(() => watchPublication(workId, platform, body.model))
+      if (result.error) return response(res, result.errorStatus, { error: result.error })
+      if (result.watching) runner.schedule()
+      return response(res, 200, result)
+    }
     if (req.method === 'POST' && pathname === '/api/publish-receipt') {
       if (!req.headers['content-type']?.startsWith('application/json')) return response(res, 415, { error: '请提交 JSON 表单。' })
       const body = await input(req)
@@ -748,7 +837,7 @@ server.listen(port, host, () => {
   stickerSync.start()
   trafficSync.start()
   const address = `http://${host}:${server.address().port}`
-  console.log(`自媒体工作台  ${address}`)
+  console.log(`洞察  ${address}`)
   if (process.argv.includes('--open') && process.platform === 'win32') {
     execFile('rundll32.exe', ['url.dll,FileProtocolHandler', address], error => {
       if (error) console.error(`请在浏览器中打开 ${address}`)

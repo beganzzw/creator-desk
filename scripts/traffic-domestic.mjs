@@ -4,6 +4,9 @@
  * for the caller's independent title check. Honor skipped[].workId during that check.
  * Account mode throws if any page, row, identity or terminal condition cannot be verified.
  */
+import { readXhsDetails } from './traffic-xhs-details.mjs'
+import { readDouyinDetails } from './traffic-douyin-details.mjs'
+
 const creators = {
   bilibili: 'https://member.bilibili.com/platform/upload-manager/article',
   douyin: 'https://creator.douyin.com/creator-micro/content/manage',
@@ -39,14 +42,15 @@ function routeState({ entry, platform }) {
   return location.pathname.replace(/\/$/, '') === expected.pathname ? 'ready' : 'creator_page_unverified'
 }
 
-async function readApi({ platform, entry, pageNumber }) {
+async function readApi({ platform, entry, pageNumber, timeout = 10000 }) {
   const expected = new URL(entry)
-  if (location.origin !== expected.origin || location.pathname.replace(/\/$/, '') !== expected.pathname) return { error: 'creator_page_unverified' }
+  if (location.origin !== expected.origin || location.pathname.replace(/\/$/, '') !== expected.pathname ||
+      (expected.search && location.href !== entry)) return { error: 'creator_page_unverified' }
   const identityUrl = { bilibili: 'https://api.bilibili.com/x/web-interface/nav', douyin: '/web/api/media/user/info/', xhs: '/api/galaxy/user/info' }
   const url = pageNumber ? `/x/web/archives?status=pubed&pn=${pageNumber}&ps=50&coop=1` : identityUrl[platform]
   const invalid = pageNumber ? 'list_unverified' : 'account_unverified'
   try {
-    const response = await fetch(url, { credentials: 'include', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(10000) })
+    const response = await fetch(url, { credentials: 'include', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(timeout) })
     if (response.status === 401) return { error: 'login_required' }
     if (!response.ok) return { error: invalid }
     const x = await response.json()
@@ -71,7 +75,9 @@ async function readApi({ platform, entry, pageNumber }) {
     if (typeof id !== 'string' && !Number.isSafeInteger(id)) return { error: invalid }
     if (!(platform === 'xhs' ? /^[a-f\d]{24}$/i : /^[1-9]\d{0,19}$/).test(String(id)) ||
         typeof name !== 'string' || !name.trim() || name.length > 128 || /[\r\n]/.test(name)) return { error: invalid }
-    return { id: String(id), name: name.trim() }
+    const follower = platform === 'douyin' && Number.isSafeInteger(user.follower_count) && user.follower_count >= 0
+      ? { total: user.follower_count, capturedAt: new Date().toISOString(), source: '抖音创作者中心 · 账号信息 follower_count' } : null
+    return { id: String(id), name: name.trim(), ...(follower && { follower }) }
   } catch { return { error: invalid } }
 }
 
@@ -259,6 +265,38 @@ async function inventory(page, ctx, identity, wantedIds) {
   fail('page_limit')
 }
 
+export async function readDomesticFollowers(page, { platform, account }) {
+  const entry = { douyin: 'https://creator.douyin.com/creator-micro/home', xhs: 'https://creator.xiaohongshu.com/statistics/fans-data' }[platform]
+  if (!entry) fail('unsupported_platform')
+  const ctx = { platform, entry }
+  await page.goto(entry)
+  const identity = await checked(page, ctx, readApi, ctx)
+  if (identity.name !== account) fail('account_mismatch')
+  let observation = identity.follower
+  if (platform === 'xhs') {
+    observation = await page.evaluate(async entry => {
+      if (location.origin + location.pathname !== entry) return null
+      const response = await fetch('/api/galaxy/creator/data/fans/overall_new', { credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(8000) })
+      if (!response.ok) return null
+      const body = await response.json(), capturedAt = new Date().toISOString()
+      const data = body.data?.thirty
+      if (body.code !== 0 || data?.set_fans_count === false || !Number.isSafeInteger(data?.fans_count) || data.fans_count < 0) return null
+      const source = '小红书创作服务平台 · 粉丝分析 thirty.'
+      const history = []
+      for (const row of Array.isArray(data.fans_list) ? data.fans_list : []) {
+        if (row?.set_count === false || row?.set_date === false || !Number.isSafeInteger(row?.count) || row.count < 0 ||
+            !Number.isSafeInteger(row.date) || row.date < 1e12 || row.date > Date.parse(capturedAt)) continue
+        history.push({ date: new Date(row.date + 28800000).toISOString().slice(0, 10), total: row.count, source: source + 'fans_list' })
+      }
+      return { capturedAt, total: data.fans_count, source: source + 'fans_count', history }
+    }, entry)
+    const last = await checked(page, ctx, readApi, ctx)
+    if (last.id !== identity.id || last.name !== account) fail('account_changed')
+  }
+  if (!observation) fail('followers_unavailable')
+  return { account, accountId: identity.id, ...observation }
+}
+
 export async function readDomestic(page, { platform, mode, works = [], account } = {}) {
   if (!Object.hasOwn(creators, platform)) fail('unsupported_platform')
   if (!['account', 'works'].includes(mode) || !Array.isArray(works) || (mode === 'works' && !works.length) ||
@@ -286,13 +324,22 @@ export async function readDomestic(page, { platform, mode, works = [], account }
         byTitle.get(title).push(row)
       }
     }
+    const detailUses = new Map()
     for (const [index, t] of targets.entries()) {
       const matches = t?.id ? [byId.get(t.id)].filter(Boolean) : byTitle.get(t?.title) ?? []
       // Retain all homonyms so the caller sees the same ambiguity when it checks titles.
       for (const row of matches) rows.set(row.id, row)
+      if (matches.length === 1 && platform !== 'bilibili') {
+        const row = matches[0]
+        detailUses.set(row, (detailUses.get(row) || 0) + 1)
+      }
       if (matches.length !== 1) skipped.push({ workId: works[index]?.workId,
         reason: !t ? 'invalid_work_reference' : matches.length > 1 ? 'ambiguous_title' : 'work_not_found' })
     }
+    const matched = [...detailUses].filter(([, uses]) => uses === 1).map(([row]) => row)
+    matched.sort((a, b) => (Date.parse(b.publishedAt) || 0) - (Date.parse(a.publishedAt) || 0))
+    if (platform === 'xhs') await readXhsDetails(page, matched, identity, readApi)
+    if (platform === 'douyin') await readDouyinDetails(page, matched, identity, (p, context) => p.evaluate(readApi, context))
     return { account: identity.name, accountId: identity.id, complete: full, rows: [...rows.values()], skipped }
   } catch (e) {
     if (e instanceof ReadError) throw e

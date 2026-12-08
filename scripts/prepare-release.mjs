@@ -36,7 +36,7 @@ export async function ensureFrontend(app) {
 
   const manifest = JSON.parse(await readFile(join(app, 'package.json'), 'utf8'))
   const require = createRequire(join(app, 'package.json'))
-  const inputs = manifest.files.filter(file => /^(pages\/|ui\/|style\.css$)/.test(file))
+  const inputs = manifest.files.filter(file => /^(pages\/|ui\/|style\.css$)/.test(file) || file === 'chrome-extension/desk-api.js' || file === 'traffic-metrics.mjs')
   const files = await Promise.all(inputs.map(async file => [file, await readFile(join(app, file))]))
   const packages = Object.keys(manifest.dependencies).map(name => [name, dirname(require.resolve(`${name}/package.json`))])
   const hash = createHash('sha256').update(JSON.stringify([app, process.version, process.platform, process.arch, manifest.version, packages]))

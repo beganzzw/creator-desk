@@ -1,11 +1,12 @@
 /* Server protocol • ego-browser nodejs -e "await import(<module file URL>)".
  * URL.searchParams.set('job', absolutePrivateTempJsonPath). Runner owns/deletes file.
- * JSON {platform,account,mode:'works'|'account',interactive:boolean,works:[{workId,id?:platformNativeId,title,platformTitle?,body?,url?}],taskSpaceId?:number,pageLabel?:'p1'}.
+ * JSON {platform,account,mode:'works'|'account'|'followers',collectFollowers?:boolean,interactive:boolean,works:[{workId,id?:platformNativeId,title,platformTitle?,body?,url?}],taskSpaceId?:number,pageLabel?:'p1'}.
  * interactive:false is unattended. Resume interactively with the same job and both space fields.
  * Read TRAFFIC_PLATFORM_JSON=<one JSON object> on stdout or stderr.
  * ok {status:'ok',platform,platformName,account,complete,rows:[{id:string|null,title,url?,metrics:{中文指标:number|null},units:{中文指标:string},source:string}],skipped:[{workId,reason}]}.
  * id is native only (null when unavailable). Server owns final catalog matching. complete indicates verified source coverage.
  * Account-wide discovery: bilibili, douyin, xhs. Works mode reports observed matches and explicit skips separately.
+ * Optional follower {account,accountId?,total,source,capturedAt,history?:[{date,total,source?,approximate?}]} is independent of work rows.
  * Other results {status:'awaiting_login',taskSpaceId,pageLabel}, {status:'login_required'}, {status:'error',reason}.
  * Never infer zeros, dates or removals from missing rows/metrics. Unsupported platform: error unsupported_platform.
  * WeChat /s/<slug> and /s?__biz=...&mid=...&idx=... are public article URLs in distinct namespaces.
@@ -16,6 +17,7 @@
  * null vs measured zero, official-article query allowlisting, and dedicated reader source labels.
  */
 import { open, lstat } from 'node:fs/promises'
+import { metricUnits as units } from '../traffic-metrics.mjs'
 import { isAbsolute } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 
@@ -42,7 +44,7 @@ async function jobInput() {
     try { job = JSON.parse((await file.readFile('utf8')).replace(/^\uFEFF/,'')) } finally { await file.close() }
   } catch { fail('invalid_job_file') }
   if (!job || !Object.hasOwn(platforms, job.platform)) fail('unsupported_platform')
-  if (!['works','account'].includes(job.mode) || typeof job.interactive !== 'boolean' || !safeText(job.account,128) || !job.account.trim() ||
+  if (!['works','account','followers'].includes(job.mode) || typeof job.interactive !== 'boolean' || !safeText(job.account,128) || !job.account.trim() ||
       /[\r\n]/.test(job.account) || !Array.isArray(job.works) || job.works.length > 20000 || (job.mode === 'works' && !job.works.length)) fail('invalid_job')
   if (job.mode === 'account' && !domestic.has(job.platform)) fail('unsupported_account_mode')
   const ids = new Set()
@@ -88,9 +90,6 @@ function publicLink(platform, raw) {
   return null
 }
 
-const units = { 阅读人数:'人',点赞人数:'人',分享人数:'人',推荐人数:'人',划线人数:'人',转发人数:'人',留言条数:'条',弹幕数:'条',
-  评论数:'条',累计下载:'次',累计发送:'次',播放次数:'次',播放量:'次',观看次数:'次',观看数:'次',点赞数:'次',分享数:'次',收藏数:'次',
-  阅读量:'次',赞同:'次',赞同数:'次',喜欢数:'次',推荐数:'次',投币数:'枚',播放总量:'次',赞同总数:'次',评论总量:'条',收藏总量:'次',转发总数:'次',喜欢总量:'次',分享总量:'次' }
 function sanitizeRow(r,platform) {
   if (!r || !safeText(r.title,20000) || !normalized(r.title)) fail('unreadable_row')
   const url = publicLink(platform,r.url), id = r.id ?? null
@@ -101,8 +100,22 @@ function sanitizeRow(r,platform) {
     if (v !== null && (!Number.isFinite(v) || v < 0)) fail('unreadable_metrics')
     metrics[k]=v; rowUnits[k]=units[k]
   }
-  const source = platform === 'zhihu' && r.source === '知乎创作中心 · 想法作品分析 · 数据总览' ? r.source : platforms[platform][1]
+  const detailSources = { xhs: '小红书创作服务平台 · 笔记管理 + 笔记数据详情', zhihu: '知乎创作中心 · 想法作品分析 · 数据总览' }
+  const source = r.source && r.source === detailSources[platform] ? r.source : platforms[platform][1]
   const row = {id,title:normalized(r.title),...(url && {url}),metrics,units:rowUnits,source}
+  if (Array.isArray(r.metricGroups)) {
+    row.metricGroups = r.metricGroups.flatMap(group => {
+      if (!safeText(group?.source, 160) || !safeText(group.window, 160)) return []
+      const fields = Object.entries(group.metrics ?? {}).filter(([name, value]) => Object.hasOwn(units, name) &&
+        group.units?.[name] === units[name] && (value === null || (Number.isFinite(value) && value >= 0 && (units[name] !== '%' || value <= 100))))
+      if (!fields.length) return []
+      const metrics = Object.fromEntries(fields)
+      return [{ source: group.source, window: group.window, metrics,
+        units: Object.fromEntries(fields.map(([name]) => [name, units[name]])),
+        approximateMetrics: fields.map(([name]) => name).filter(name => group.approximateMetrics?.includes(name)),
+        ...(safeText(group.reason, 80) && { reason: group.reason }) }]
+    })
+  }
   if (platform === 'channels' && safeText(r.body,20000)) row.body = normalized(r.body)
   if (typeof r.publishedAt === 'string' && /^\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d(?:\.\d{3})?)?(?:Z|[+-]\d\d:\d\d)?)?$/.test(r.publishedAt) && Number.isFinite(Date.parse(r.publishedAt))) row.publishedAt=r.publishedAt
   if (Array.isArray(r.approximateMetrics)) row.approximateMetrics=r.approximateMetrics.filter(k=>Object.hasOwn(metrics,k))
@@ -147,12 +160,26 @@ async function run() {
     if (!entry?.name.startsWith(prefix) || entry.ownership !== 'agentDelegatedToUser') fail('invalid_resume')
     space = await takeOverTaskSpace(taskSpaceId)
   } else space = await taskSpace(prefix + randomUUID())
-  let handedOff=false
+  let handedOff=false, follower, followerError
   try {
     if (taskSpaceId && !(await space.pages()).some(p=>p.label==='p1')) fail('resume_page_missing')
     const page = space.page('p1')
     let reply
-    if (domestic.has(platform)) reply = await (await import('./traffic-domestic.mjs')).readDomestic(page,{platform,mode,works,account})
+    if (mode === 'followers' || job.collectFollowers === true) {
+      try {
+        const read = ['douyin','xhs'].includes(platform) ? (await import('./traffic-domestic.mjs')).readDomesticFollowers :
+          (await import('./traffic-followers-other.mjs')).readOtherFollowers
+        follower = await read(page, { platform, account })
+        if (!follower) fail('followers_unavailable')
+        if (follower.account !== account) fail('account_mismatch')
+      } catch (e) {
+        if (mode === 'followers') throw e
+        follower = null
+        followerError = safeReason(e.message)
+      }
+    }
+    if (mode === 'followers') reply = { account: follower.account, accountId: follower.accountId, rows: [], complete: true }
+    else if (domestic.has(platform)) reply = await (await import('./traffic-domestic.mjs')).readDomestic(page,{platform,mode,works,account})
     else if (platform==='stickers') reply = await (await import('./sticker-albums.mjs')).readStickerTraffic(page,{account})
     else reply = await (await import('./traffic-other.mjs')).readOther(page,{platform,account,works})
     if (reply.account !== account) fail('account_mismatch')
@@ -167,16 +194,26 @@ async function run() {
         let reason
         if (!matches.length) reason=nativeSkips.get(works[i].workId) || reply.reason || (reply.complete?'work_missing':'list_incomplete')
         else if (matches.length!==1 || uses.get(r)!==1) reason='ambiguous_work'
-        else if (!Object.values(r.metrics).some(Number.isFinite)) reason='metrics_unavailable'
+        else if (![r, ...(r.metricGroups ?? [])].some(group => Object.values(group.metrics).some(Number.isFinite))) reason='metrics_unavailable'
         else selected.add(r)
         if (reason) skipped.push({workId:works[i].workId,reason:safeReason(reason)})
       }
     }
     if (reply.accountId != null && (!safeText(reply.accountId, 256) || !reply.accountId.trim() || /[\r\n]/.test(reply.accountId))) fail('account_unverified')
+    if (follower && follower.accountId && reply.accountId && follower.accountId !== reply.accountId) {
+      follower = null
+      followerError = 'account_changed'
+    }
     return {status:'ok',platform,platformName:platforms[platform][0],account,...(reply.accountId && {accountId:reply.accountId}),complete:reply.complete,
+      ...(follower && { follower }), ...(followerError && { followerError }),
       rows:mode==='account'?all:[...selected],skipped,...(reply.reason && {reason:safeReason(reply.reason)})}
   } catch(e) {
-    if (e.message !== 'login_required') throw e
+    if (e.message !== 'login_required') {
+      const reason = safeReason(e.message)
+      // A work-list or detail failure can follow a separately verified account read.
+      if (follower && !/account|owner|identity/.test(reason)) return {status:'error',reason,platform,account,follower}
+      throw e
+    }
     if (!interactive) return {status:'login_required'}
     await space.handOff(); handedOff=true
     return {status:'awaiting_login',taskSpaceId:space.spaceId,pageLabel:'p1'}

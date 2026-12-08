@@ -15,7 +15,7 @@ export function Modal({ id, titleId, className, setDialog, children, ...attribut
 
 export function DialogHeader({ id, titleId, title, subtitleId, children, closeLabel = '关闭窗口' }) {
   return <header className="dialog-header">
-    <div><h2 id={titleId}>{title}</h2><small id={subtitleId}>{children}</small></div>
+    <div><h2 id={titleId}>{title}</h2>{children && <small id={subtitleId}>{children}</small>}</div>
     <button type="button" className="close-button" data-close={id} aria-label={closeLabel}>×</button>
   </header>
 }
@@ -29,7 +29,7 @@ export function FormError({ id, message }) {
 }
 
 // Refresh after every successful write, even if the user has since opened another dialog.
-export function useDialogSave({ refresh, announce, setDialog }) {
+export function useDialogSave({ refresh, reportError, setDialog }) {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const pending = useRef(false)
@@ -45,19 +45,18 @@ export function useDialogSave({ refresh, announce, setDialog }) {
     setBusy(true)
     setError('')
     try {
-      const { message, next = null, catalog } = await write()
+      const { next = null, catalog } = await write()
       try {
         await refresh({ saved: catalog })
       } catch (reason) {
         if (mounted.current) setDialog(null)
-        announce(`${message}。同步失败：${reason.message}`)
+        reportError(`已保存，但同步失败：${reason.message}`)
         return
       }
       if (mounted.current) setDialog(next)
-      announce(message)
     } catch (reason) {
       if (mounted.current) setError(reason.message)
-      else announce(reason.message)
+      else reportError(reason.message)
     } finally {
       pending.current = false
       if (mounted.current) setBusy(false)

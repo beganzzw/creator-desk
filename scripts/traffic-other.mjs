@@ -18,7 +18,7 @@ async function loginVisible(page, platform) {
     if (platform === 'kuaishou' && ['https://passport.kuaishou.com','https://id.kuaishou.com'].includes(location.origin)) return true
     if (location.origin !== origin) return false
     return /\/(?:signin|login|passport)(?:\/|$)/i.test(location.pathname) ||
-      /(?:^|\n)(?:立即登录|登录视频号助手|验证码登录密码登录|账号登录|帐号登录|扫码登录|微信公众平台登录|使用微信扫码登录)(?:\s|$)/u.test(document.body?.innerText || '') ||
+      /(?:^|\n)(?:立即登录|登录视频号助手|验证码登录密码登录|账号登录|帐号登录|扫码登录|微信公众平台登录|微信扫一扫，选择公众平台账号登录|使用微信扫码登录)(?:\s|$)/u.test(document.body?.innerText || '') ||
       [...document.querySelectorAll('iframe')].some(el => el.getClientRects().length && /^https:\/\/open\.weixin\.qq\.com\/connect\/qrconnect\b/.test(el.src))
   }, { origin: sites[platform][0], platform })
 }
@@ -85,6 +85,13 @@ function count(value) {
   return Number.isSafeInteger(n) ? n : null
 }
 
+// A percentage is already in percentage points on the creator surface.
+function percent(value) {
+  const match = /^(\d+(?:\.\d+)?)\s*[%％]$/u.exec(String(value ?? '').trim())
+  const n = match && Number(match[1])
+  return n !== null && n <= 100 ? n : null
+}
+
 function readList({ platform, origin, path, after, expectedNumber }) {
   if (location.origin !== origin || location.pathname !== path) return null
   const visible = e => e?.getClientRects().length && e.ownerDocument.defaultView.getComputedStyle(e).visibility !== 'hidden'
@@ -133,7 +140,9 @@ function readList({ platform, origin, path, after, expectedNumber }) {
         const titleNode = titles[0], metrics = {}
         for (const item of nodes(row, '.weui-desktop-mass-media__data-list .weui-desktop-tooltip__wrp')) {
           const label = item.querySelector('.weui-desktop-tooltip')?.textContent?.trim()
-          if (metricNames.test(label)) metrics[label] = text(item.querySelector('.weui-desktop-mass-media__data__inner'))
+          if (metricNames.test(label)) {
+            metrics[label] = Object.hasOwn(metrics, label) ? null : text(item.querySelector('.weui-desktop-mass-media__data__inner'))
+          }
         }
         rows.push({ title: text(titleNode.querySelector(':scope > span:first-child') || titleNode), url:titleNode.href, metrics })
       }
@@ -149,9 +158,14 @@ function readList({ platform, origin, path, after, expectedNumber }) {
       if (ids.size !== 1 || !text(title)) { unreadable = true; continue }
       if (/草稿|定时发布|Draft|Scheduled/i.test(text(row.querySelector('.tablecell-visibility')))) continue
       const [id] = ids
-      const likeText = text(row.querySelector('.tablecell-likes'))
-      const likes = likeText.match(/(?:^|\n)([\d,]+)\s*(?:次赞|个赞|likes?)\s*$/i)?.[1]
-      rows.push({ id, title:text(title), url:`https://www.youtube.com/watch?v=${id}`, metrics:{ 观看次数:text(row.querySelector('.tablecell-views')), 评论数:text(row.querySelector('.tablecell-comments')), 点赞数:likes } })
+      const likeCell = nodes(row, '.tablecell-likes')
+      const lines = likeCell.length === 1 ? text(likeCell[0]).split(/\r?\n/).map(s => s.trim()) : []
+      const likes = lines.map(s => s.match(/^([\d,]+)\s*(?:次赞|个赞|likes?)$/i)?.[1]).filter(Boolean)
+      const ratios = lines.filter(s => /^\d+(?:\.\d+)?\s*[%％]$/u.test(s))
+      const metrics = { 观看次数: text(row.querySelector('.tablecell-views')), 评论数: text(row.querySelector('.tablecell-comments')),
+        点赞数: likes.length === 1 ? likes[0] : null }
+      if (likeCell.length === 1) metrics.点赞比 = ratios.length === 1 ? ratios[0] : null
+      rows.push({ id, title:text(title), url:`https://www.youtube.com/watch?v=${id}`, metrics })
     }
     const empty = !rows.length && /^(没有可显示的内容|你的直播会显示在此处|No content available|No videos found|Your live streams will appear here)\.?$/i.test(text(section.querySelector('.no-content-header')))
     if (!rows.length && !empty) return null
@@ -265,7 +279,11 @@ export async function readOther(page, {platform,account,works}) {
       if (current.name !== first.name || current.key !== first.key) fail('account_changed')
     }
     const result = await readPages(page,platform,path)
-    for (const row of result.rows) rows.push({...row,metrics:Object.fromEntries(Object.entries(row.metrics).map(([k,v])=>[k,count(v)]))})
+    for (const row of result.rows) {
+      const metrics = Object.fromEntries(Object.entries(row.metrics).map(([label, raw]) =>
+        [label, platform === 'youtube' && label === '点赞比' ? percent(raw) : count(raw)]))
+      rows.push({ ...row, metrics })
+    }
     complete &&= result.complete
     reason ||= result.reason
   }

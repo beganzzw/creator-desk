@@ -14,9 +14,10 @@ if (desks.has(location.origin) && location.pathname === '/') {
     button.disabled = true
     button.textContent = '正在打开…'
     try {
-      const result = await chrome.runtime.sendMessage({ type: 'startPublish', workId: button.dataset.launch, platform: button.dataset.channel })
+      const target = { workId: button.dataset.launch, platform: button.dataset.channel }
+      const result = await chrome.runtime.sendMessage({ type: 'startPublish', ...target })
       if (!result?.ok) throw new Error(result?.error ?? '发布助手没有响应，请刷新工作台后重试。')
-      document.dispatchEvent(new Event('desk:publish-opened'))
+      document.dispatchEvent(new CustomEvent('desk:publish-opened', { detail: { ...target, watch: result.watch } }))
       document.dispatchEvent(new CustomEvent('desk:publish-feedback', { detail: result.message }))
     } catch (error) {
       document.dispatchEvent(new CustomEvent('desk:publish-feedback', { detail: error.message }))

@@ -2,13 +2,6 @@ import React from 'react'
 
 export const CatalogContext = React.createContext(null)
 
-const descriptions = {
-  distribution: '以作品为维度管理多平台分发进度，一行对应一件作品；点击待发平台可用插件，或点「交给 Agent」入队自动填好。',
-  calendar: '按日期查看每件作品的发布、上架与排期安排。',
-  archive: '以作品为维度集中管理成片、封面、分平台文案与原始发布回执。',
-  review: '按作品对照各平台已归档的后台数据快照与采集时间。',
-  agent: 'Agent 会逐平台填写表单。你在平台点发布后，工作台会后台核对自动任务的发布结果并登记回执。',
-}
 const platformShortNames = {
   douyin: '抖音', xhs: '小红书', channels: '视频号', wechat: '公众号', stickers: '微信表情',
   bilibili: 'B站', kuaishou: '快手', youtube: 'YouTube', zhihu: '知乎',
@@ -130,7 +123,7 @@ export function useDesk() {
     return {
       catalog, platform, workById, worksFor, seriesNames, channelEntries, liveCount, byRecent, byActivity,
       videoTime, workPriority, workActivity, portraitCover, workHeadlineMetric, snapshotFor, live, publishBlocked,
-      episodeLabel, when, shortDate, formatMetric, parseTime, todayBeijing, descriptions, platformShortNames, matchesWork, releasedAt,
+      episodeLabel, when, shortDate, formatMetric, parseTime, todayBeijing, platformShortNames, matchesWork, releasedAt,
     }
   }, [catalog])
 }
@@ -205,23 +198,23 @@ export function WorkChannelPills({ work }) {
     const label = <><Logo id={id} small/><span>{platformShortNames[id] ?? p.name}</span></>
     const { status } = channel
     if (status === 'planned') {
-      return <button key={id} type="button" className="ch-pill is-planned" data-launch={work.id} data-channel={id} title={`计划 ${when(channel.scheduledAt)}，点击立即打开发布页`}>
+      return <button key={id} type="button" className="ch-pill is-planned" data-launch={work.id} data-channel={id} aria-label={`${p.name}发布 · 计划 ${when(channel.scheduledAt)}`}>
         {label}<small>{shortDate(channel.scheduledAt) || '已排期'}</small>
       </button>
     }
     if (!publishBlocked.has(status)) {
-      return <button key={id} type="button" className="ch-pill is-ready" data-launch={work.id} data-channel={id} title={`点击打开${p.name}发布页与侧栏`}>
+      return <button key={id} type="button" className="ch-pill is-ready" data-launch={work.id} data-channel={id}>
         {label}<span className="ch-act">发布</span>
       </button>
     }
     const state = catalog.states[status]
     if (live.has(status)) {
-      return <button key={id} type="button" className="ch-pill is-live" data-work={work.id} title={`${p.name} · ${state} ${when(channel.publishedAt)}`}>
-        {label}<small>✓</small>
+      return <button key={id} type="button" className="ch-pill is-live" data-work={work.id} aria-label={`${p.name} · ${state} ${when(channel.publishedAt)} · 作品详情`}>
+        {label}<small>{state}{channel.publishedAt && ` · ${shortDate(channel.publishedAt)}`}</small>
       </button>
     }
     if (status === 'queued' || status === 'review') {
-      return <button key={id} type="button" className="ch-pill is-queued" data-work={work.id} title={`${p.name} · ${state}`}>
+      return <button key={id} type="button" className="ch-pill is-queued" data-work={work.id}>
         {label}<small>{state}</small>
       </button>
     }

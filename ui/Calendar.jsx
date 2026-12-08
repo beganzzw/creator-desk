@@ -7,11 +7,11 @@ function CalendarEvent({ event }) {
   const { work, platforms, status, time } = event
   const thumb = portraitCover(work)
   const label = platforms.map(id => platformShortNames[id] ?? platform(id).name).join(' / ')
-  return <Action className="cal-e" data-work={work.id} title={`${work.title} · ${label} · ${catalog.states[status]}`}>
+  return <Action className="cal-e" data-work={work.id}>
     {thumb ? <img src={thumb.href} alt="" decoding="async" /> : <Logo id={platforms[0]} />}
     <div className="cal-e-body">
       <b>{work.title}</b>
-      <div className="cal-e-meta"><i className={`cal-dot ${status}`} />{[time, label].filter(Boolean).join(' · ')}</div>
+      <div className="cal-e-meta"><i className={`cal-dot ${status}`} />{[time, label, catalog.states[status] ?? status].filter(Boolean).join(' · ')}</div>
     </div>
   </Action>
 }
@@ -69,9 +69,8 @@ export function Calendar({ calendarMonth, setCalendarMonth }) {
     <Action className="btn btn-primary btn-sm" data-open-plan="">＋ 登记排期</Action>
   </>
   return <>
-    <PageHead title={`日历 · ${year} 年 ${month} 月`} actions={actions}>
-      本月共有 {monthEvents} 条已发布或已排期记录。{unscheduledReady ? `另有 ${unscheduledReady} 条备稿尚未设置排期日期。` : ''}
-    </PageHead>
+    <PageHead title={`日历 · ${year} 年 ${month} 月`} actions={actions} />
+    <div className="cal-lg"><span>本月记录 {monthEvents}</span><span>未排期备稿 {unscheduledReady}</span></div>
     <section className="panel cal" aria-label="分发日历">
       <div className="cal-h">{['周一', '周二', '周三', '周四', '周五', '周六', '周日'].map(label => <div key={label}>{label}</div>)}</div>
       <div className="cal-g">{Array.from({ length: cellCount }, (_, index) => {
@@ -87,10 +86,5 @@ export function Calendar({ calendarMonth, setCalendarMonth }) {
         </div>
       })}</div>
     </section>
-    <div className="cal-lg">
-      <span><i className="cal-dot published" />已发布 / 已上架</span>
-      <span><i className="cal-dot planned" />已排期</span>
-      <span><i className="cal-dot queued" />待审核 / 审核中</span>
-    </div>
   </>
 }

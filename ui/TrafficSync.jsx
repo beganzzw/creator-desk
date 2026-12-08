@@ -3,7 +3,9 @@ import { useDesk } from './shared'
 
 const endpoint = '/api/traffic-sync'
 const sweepPlatforms = ['bilibili', 'douyin', 'xhs']
-const statusNames = { idle: '就绪', running: '采集中', awaiting_login: '等待登录', done: '已完成', failed: '采集失败', cancelled: '已取消' }
+const statusNames = { idle: '就绪', queued: '排队中', running: '采集中', awaiting_login: '待登录', done: '已完成', partial: '部分完成', failed: '失败', skipped: '已跳过', cancelled: '已取消' }
+const modeNames = { works: '已发作品', account: '账号清单', followers: '账号粉丝' }
+const isActive = status => status === 'running' || status === 'awaiting_login'
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 
 function metricUnit(row, name) {
@@ -50,10 +52,14 @@ function useTrafficSync(request, refresh) {
       if (controller.signal.aborted) return
       setState(next)
       setReadError('')
-      const terminal = ['done', 'failed', 'cancelled'].includes(next.status)
-      if (terminal && version.current !== next.version) void refresh({ quiet: true })
-      version.current = next.version
-      delay = next.status === 'running' || next.status === 'awaiting_login' ? 2000 : 15000
+      const status = next.batch?.status ?? next.status
+      const revision = JSON.stringify([next.version, next.batch?.id, status, next.task?.id, next.status])
+      const finishedRound = next.lastAutomaticBatch?.id
+      if ((finishedRound && finishedRound !== version.current?.finishedRound) ||
+          (['done', 'partial', 'failed', 'cancelled'].includes(status) && version.current?.revision !== revision)) void refresh({ quiet: true })
+      version.current = { revision, finishedRound }
+      delay = isActive(status) || isActive(next.status) ? 2000 : 15000
+      return next
     } catch (error) {
       if (controller.signal.aborted) return
       if (body) { setActionError(error.message); delay = 0 }
@@ -82,17 +88,18 @@ const skipLabels = {
   work_missing: '后台清单中未找到', ambiguous_work: '多个候选作品，无法唯一匹配',
   work_unmatched_or_ambiguous: '未找到唯一匹配', list_incomplete: '未读到完整清单',
   metrics_unavailable: '平台未显示可读取的指标', unsupported_list_layout: '后台页面结构未识别',
+  followers_unavailable: '后台未提供可核实的账号粉丝总数', invalid_follower_observation: '粉丝记录缺少有效日期、总数或来源',
   pagination_stalled: '翻页未完成', invalid_reference: '作品标识无效',
-  account_mismatch: '当前登录账号与所选账号不同，请核对账号后重试。',
-  account_changed: '采集期间账号发生变化，请重新采集。', account_unverified: '无法核实登录账号，请在创作者后台检查登录状态。',
-  invalid_resume: '原登录页面已失效，请取消后重新采集。', creator_page_unverified: '无法核实创作者后台页面。',
-  list_changed: '读取期间作品清单发生变化，请重新采集。', list_unverified: '无法核实平台作品清单。',
+  account_mismatch: '当前登录账号与所选账号不同。',
+  account_changed: '采集期间账号发生变化。', account_unverified: '无法核实登录账号。',
+  invalid_resume: '原登录页面已失效。', creator_page_unverified: '无法核实创作者后台页面。',
+  list_changed: '读取期间作品清单发生变化。', list_unverified: '无法核实平台作品清单。',
 }
 
 function AccountResults({ record, historical = false }) {
   const { when } = useDesk()
   const items = record.items ?? []
-  return <details className="traffic-account" open={!historical}>
+  return <details className="traffic-account">
     <summary>{historical ? '上次完整列表 · ' : ''}{record.account} · {items.length} 件作品（未登记 {items.filter(item => !item.workId).length} 件）</summary>
     <p className="work-sub">{record.complete ? '完整列表' : '部分列表'} · 采集于 {when(record.capturedAt)}</p>
     {record.metrics && <p><InlineMetrics row={record} /></p>}
@@ -106,92 +113,137 @@ function AccountResults({ record, historical = false }) {
   </details>
 }
 
-function CaptureForm({ mode, platformId, eligible, records, schedule, autoTrack, disabled, update }) {
-  const { catalog, when, parseTime } = useDesk()
-  const [workId, chooseWork] = useState('')
-  const [typed, setTyped] = useState(null)
-  const registered = mode === 'works'
-  const selected = registered && eligible.find(row => row.workId === workId)
-  const accounts = [...new Set([...eligible, ...records].map(row => row.account).filter(Boolean))]
-  const needsAccount = registered && (selected ? !selected.account : eligible.some(row => !row.account))
-  const account = selected?.account || (typed ?? (!needsAccount && accounts.length === 1 ? accounts[0] : ''))
-  const match = account.trim()
-  const targets = eligible.filter(row => (!selected || row.workId === selected.workId) && (!match || !row.account || row.account === match))
-  const targetIds = new Set(targets.map(row => row.workId))
-  const accountRecords = records.filter(record => !match || record.account === match)
-  const last = (registered ? catalog.snapshots.filter(s => s.platform === platformId && targetIds.has(s.workId)) : accountRecords.map(r => r.partial ?? r))
-    .map(row => row.capturedAt).filter(Boolean).sort((a, b) => parseTime(b) - parseTime(a))[0]
-  const scheduled = registered ? schedule.filter(row => row.platform === platformId && targetIds.has(row.workId)) : accountRecords.map(row => row.schedule).filter(Boolean)
-  const nextAt = autoTrack && scheduled.map(row => row.nextAt).filter(Boolean).sort()[0]
-  const needsLogin = scheduled.some(row => row.needsLogin)
-  const valid = platformId && match && (!registered || ((!workId || selected) && targets.length > 0))
-  function submit(event) {
-    event.preventDefault()
-    if (!valid || disabled) return
-    void update({ action: 'start', mode, platform: platformId, account: match, ...(selected ? { workIds: [selected.workId] } : {}) })
-  }
-  return <>
-    <form className="traffic-form" onSubmit={submit}>
-      {registered && <label>作品<select className="filter-select" value={workId} onChange={e => chooseWork(e.target.value)}>
-        {workId && !selected && <option value={workId}>作品已不在采集范围</option>}
-        <option value="">全部已发作品</option>{eligible.map(row => <option key={row.workId} value={row.workId}>{row.title}</option>)}
-      </select></label>}
-      <label>平台账号<input className="filter-input" list="traffic-accounts" required maxLength={128} value={account} readOnly={!!selected?.account}
-        placeholder="输入账号" onChange={e => setTyped(e.target.value)} /></label>
-      <datalist id="traffic-accounts">{accounts.map(name => <option key={name} value={name} />)}</datalist>
-      <button className="btn btn-primary" type="submit" disabled={disabled || !valid}>{registered ? '手动采集已发作品' : '采集账号作品'}</button>
-    </form>
-    <p className="work-sub">{registered ? `${targets.length} 件已发作品` : '含未登记作品'} · 最近采集 {last ? when(last) : '暂无记录'}{nextAt && ` · 下次自动采集 ${when(nextAt)}`}{needsLogin && ' · 需要登录'}</p>
-    {!registered && accountRecords.map(record => <React.Fragment key={record.account}>
+function AccountHistory({ records }) {
+  const { platform } = useDesk()
+  const [open, setOpen] = useState(false)
+  return <details className="traffic-history traffic-options" onToggle={event => {
+    if (event.target === event.currentTarget) setOpen(event.currentTarget.open)
+  }}><summary>账号盘点记录（{records.length} 个账号）</summary>
+    {open && records.map(record => <div className="traffic-detail" key={`${record.platform}/${record.account}`}>
+      <strong>{platform(record.platform)?.name ?? record.platform} · {record.account}</strong>
       <AccountResults record={record.partial ?? record} />
       {record.partial && <AccountResults record={record} historical />}
-      {record.history?.length > 0 && <details className="traffic-account"><summary>{record.account} · 每日记录（{record.history.length}）</summary>
+      {record.history?.length > 0 && <details className="traffic-account"><summary>每日记录（{record.history.length}）</summary>
         <ul>{record.history.map(day => <li key={day.date}><time>{day.date}</time> · {day.workCount} 件作品 <InlineMetrics row={day} /></li>)}</ul>
       </details>}
-    </React.Fragment>)}
+    </div>)}
+  </details>
+}
+
+function TaskDetail({ entry, eligible, disabled, update, folded = false }) {
+  const { platform } = useDesk()
+  const { id, status, message, report, login } = entry
+  const coverage = report?.snapshots > 0 ? Object.entries(report.metricCoverage ?? {}).filter(([, count]) => Number.isInteger(count) && count > 0) : []
+  const account = login?.account || entry.account || '账号未知'
+  const content = <>
+    {status !== 'awaiting_login' && message && <p>{skipLabels[message] ?? message}</p>}
+    {report && entry.mode !== 'followers' && <p className="work-sub">{[['observed', '读取记录'], ['matched', '匹配作品'], ['snapshots', '新增快照']]
+      .filter(([key]) => Number.isFinite(report[key])).map(([key, label]) => `${label} ${report[key]}`).join(' · ')}</p>}
+    {entry.mode !== 'followers' && Number.isInteger(report?.followerSnapshots) && <p className="work-sub">已核对账号粉丝 · 写入 {report.followerSnapshots} 份每日记录</p>}
+    {report?.followerError && <p className="work-sub">账号粉丝读取失败 · {skipLabels[report.followerError] ?? report.followerError}</p>}
+    {coverage.length > 0 && <p className="work-sub">新快照指标覆盖 · {coverage.map(([name, count]) => `${name} ${count}/${report.snapshots}`).join(' · ')}</p>}
+    {report?.skipped?.length > 0 && <details><summary>跳过 {report.skipped.length} 件作品</summary>
+      <ul>{report.skipped.map(row => <li key={row.workId}>{eligible.find(work => work.workId === row.workId && work.platform === entry.platform)?.title || row.workId} · {skipLabels[row.reason] || row.reason}</li>)}</ul>
+    </details>}
+    {status === 'awaiting_login' && <div className="traffic-controls">
+      {login?.taskSpaceId && <span className="work-sub">登录窗口 {login.taskSpaceId} {login.pageLabel}</span>}
+      <button type="button" className="btn btn-soft btn-sm" disabled={disabled} onClick={() => void update({ action: 'resume', taskId: id })}>登录后继续</button>
+      <button type="button" className="text-button" disabled={disabled} onClick={() => void update({ action: 'cancel', taskId: id })}>取消此项</button>
+    </div>}
+  </>
+  const label = `${modeNames[entry.mode]} · ${statusNames[status] ?? status}`
+  return folded ? <details className="traffic-detail"><summary>{account} · {label}</summary>{content}</details> :
+    <div className="traffic-detail"><strong>{platform(entry.platform)?.name ?? entry.platform} · {account}</strong><span className="work-sub">{label}</span>{content}</div>
+}
+
+function BatchStatus({ batch, eligible, disabled, update }) {
+  const { platform } = useDesk()
+  const entries = batch.entries ?? []
+  const platforms = [...new Set(entries.map(entry => entry.platform))]
+  const counts = new Map()
+  for (const entry of entries) counts.set(entry.status, (counts.get(entry.status) ?? 0) + 1)
+  return <div>
+    <div className="traffic-status" role="status">
+      <strong>{batch.automatic ? '自动' : '手动'}采集 · {statusNames[batch.status] ?? batch.status}</strong>
+      <span>{platforms.length} 个平台 · {entries.length} 项</span>
+      {[...counts].map(([status, count]) => <span key={status}>{statusNames[status] ?? status} {count}</span>)}
+    </div>
+    {platforms.map(id => {
+      const items = entries.filter(entry => entry.platform === id)
+      const waiting = items.filter(entry => entry.status === 'awaiting_login').length
+      return <details className={`traffic-history${waiting ? '' : ' traffic-options'}`} key={id}><summary>{platform(id)?.name ?? id}（{items.length} 项）{waiting > 0 && ` · 处理待登录（${waiting}）`}</summary>
+        {items.map(entry => <TaskDetail key={entry.id} entry={entry} eligible={eligible} update={update}
+          folded={items.length > 1} disabled={disabled || batch.status === 'running'} />)}
+      </details>
+    })}
+  </div>
+}
+
+function CaptureForm({ disabled, update }) {
+  const { platform } = useDesk()
+  const [mode, setMode] = useState('works')
+  const [rows, setRows] = useState([])
+  const nextKey = useRef(0)
+  const accounts = mode === 'account' ? rows.map(row => ({ platform: row.platform, account: row.account.trim() })) : []
+  const incomplete = accounts.some(row => !row.platform || !row.account)
+  function change(id, patch) {
+    setRows(current => current.map(row => row.id === id ? { ...row, ...patch } : row))
+  }
+  async function start() {
+    const targets = [...new Map(accounts.map(row => [JSON.stringify(row), row])).values()]
+    const result = await update({ action: 'start', scope: 'all', mode, ...(targets.length ? { accounts: targets } : {}) })
+    if (result && targets.length) setRows([])
+  }
+  return <>
+    <div className="traffic-controls">
+      <div className="filter-pills traffic-options" role="group" aria-label="采集范围">{['works', 'account'].map(id =>
+        <button type="button" key={id} className={`filter-pill${mode === id ? ' on' : ''}`} aria-pressed={mode === id} disabled={disabled} onClick={() => setMode(id)}>{modeNames[id]}</button>)}</div>
+      <button type="button" className="btn btn-primary" disabled={disabled || incomplete} onClick={start}>全平台采集{modeNames[mode]}</button>
+    </div>
+    {mode === 'account' && <div className="traffic-registration">
+      {rows.map(row => <div className="traffic-fields" key={row.id}>
+        <label>新账号平台<select className="filter-select" value={row.platform} disabled={disabled} onChange={e => change(row.id, { platform: e.target.value })}>
+          <option value="">选择平台</option>{sweepPlatforms.map(id => <option key={id} value={id}>{platform(id)?.name ?? id}</option>)}
+        </select></label>
+        <label>账号名称<input className="filter-input" maxLength={128} value={row.account} disabled={disabled} onChange={e => change(row.id, { account: e.target.value })} /></label>
+        <button type="button" className="text-button" disabled={disabled} onClick={() => setRows(current => current.filter(item => item.id !== row.id))}>移除</button>
+      </div>)}
+      <button type="button" className="text-button" disabled={disabled} onClick={() => {
+        const row = { id: nextKey.current++, platform: '', account: '' }
+        setRows(current => [...current, row])
+      }}>添加首次盘点的账号</button>
+    </div>}
   </>
 }
 
 export default function TrafficSync({ request, refresh }) {
-  const { platform } = useDesk()
   const { state, pending, error, readError, update } = useTrafficSync(request, refresh)
-  const [mode, setMode] = useState('works')
-  const [choice, selectPlatform] = useState('')
-  const eligible = state?.eligible ?? []
-  const ids = mode === 'account' ? sweepPlatforms : [...new Set(eligible.map(row => row.platform))]
-  const platformId = ids.includes(choice) ? choice : ids[0] || ''
-  const running = state?.status === 'running', login = state?.status === 'awaiting_login'
-  const task = state?.task
-  const disabled = !state || !!readError || pending || running || login
+  const { batch, task, eligible = [], accounts = [], waitingBatch, waitingTask, lastAutomaticBatch } = state ?? {}
+  const { when } = useDesk()
+  const nextAt = state?.autoTrack && [...(state.schedule ?? []), ...accounts.map(row => row.schedule)]
+    .map(row => row?.nextAt).filter(Boolean).sort()[0]
+  const disabled = !state || pending || !!readError
+  const busy = isActive(batch?.status) || isActive(state?.status)
+  const legacy = task && !batch
   return <section className="panel traffic-sync" aria-labelledby="traffic-heading">
     <div className="traffic-heading"><h2 id="traffic-heading">流量采集</h2>
-      <label className="traffic-auto"><input type="checkbox" role="switch" aria-describedby="traffic-cadence" checked={state?.autoTrack ?? false} disabled={!state || pending || !!readError}
-        onChange={e => void update({ action: 'settings', autoTrack: e.target.checked })} />自动采集</label></div>
-    <div className="traffic-controls"><div className="filter-pills" role="group" aria-label="采集范围">
-      {[['works', '已发作品'], ['account', '账号作品']].map(([id, text]) => <button key={id} type="button" aria-pressed={mode === id}
-        className={`filter-pill${mode === id ? ' on' : ''}`} onClick={() => setMode(id)}>{text}</button>)}
-    </div><span id="traffic-cadence" className="work-sub">发布后 3 天内每 6 小时采集，第 4 至 30 天每天采集。手动完整采集过的账号每天刷新作品列表。</span></div>
-    <div className="traffic-fields"><label>平台<select className="filter-select" value={platformId} onChange={e => selectPlatform(e.target.value)}>
-      {!ids.length && <option value="">{state ? '暂无已发作品' : '读取中…'}</option>}
-      {ids.map(id => <option key={id} value={id}>{platform(id)?.name ?? id}</option>)}
-    </select></label>
-    <CaptureForm key={`${mode}/${platformId}`} mode={mode} platformId={platformId} eligible={eligible.filter(row => row.platform === platformId)}
-      records={(state?.accounts ?? []).filter(row => row.platform === platformId)} schedule={state?.schedule ?? []} autoTrack={state?.autoTrack} disabled={disabled} update={update} />
-    </div>
-    <div className="traffic-status" role="status">
-      <strong>{statusNames[state?.status] || '读取状态中…'}</strong>
-      {task && <span>{platform(task.platform)?.name} · {state.login?.account || task.account}</span>}
-      {running && <progress aria-label="采集进度" />}
-      {state?.message && <span>{Object.hasOwn(skipLabels, state.message) ? skipLabels[state.message] : state.message}</span>}
-    </div>
-    {task?.report?.skipped?.length > 0 && <details className="traffic-history">
-      <summary>跳过 {task.report.skipped.length} 件作品</summary>
-      <ul>{task.report.skipped.map(row => <li key={row.workId}>{eligible.find(work => work.workId === row.workId && work.platform === task.platform)?.title || row.workId} · {skipLabels[row.reason] || '平台数据未能核实'}</li>)}</ul>
-    </details>}
-    {login && task && <div className="traffic-controls">
-      <button type="button" className="btn btn-soft btn-sm" disabled={pending} onClick={() => void update({ action: 'resume', taskId: task.id })}>登录后继续采集</button>
-      <button type="button" className="text-button" disabled={pending} onClick={() => void update({ action: 'cancel', taskId: task.id })}>取消采集</button>
+      <label className="traffic-auto"><input type="checkbox" role="switch" checked={state?.autoTrack ?? false} disabled={disabled}
+        onChange={e => void update({ action: 'settings', autoTrack: e.target.checked })} />全平台自动采集到期项</label></div>
+    <CaptureForm disabled={disabled || busy} update={update} />
+    {nextAt && <p className="work-sub traffic-options">下次到期 {when(nextAt)}</p>}
+    {batch && <BatchStatus key={batch.id} {...{ batch, eligible, disabled, update }} />}
+    {!batch && <div className="traffic-status" role="status"><strong>{state ? statusNames[state.status] ?? state.status : '读取状态中…'}</strong>
+      {task ? <span>{modeNames[task.mode]} · {task.account}</span> : <span>{new Set(eligible.map(row => row.workId)).size} 件已发作品 · {accounts.length} 个已盘点账号</span>}
+      {!task && state?.message && <span>{state.message}</span>}
     </div>}
+    {legacy && <details className="traffic-history" key={task.id}><summary>单任务记录 · {statusNames[state.status]}{state.status === 'awaiting_login' && ' · 处理登录'}</summary>
+      <TaskDetail entry={{ ...task, status: state.status, login: state.login, message: state.message }} {...{ eligible, disabled, update }} />
+    </details>}
+    {(waitingBatch || waitingTask) && <p className="work-sub">手动采集 · 待登录</p>}
+    {lastAutomaticBatch && lastAutomaticBatch.id !== batch?.id && <details className="traffic-history traffic-options"><summary>上次自动采集 · {statusNames[lastAutomaticBatch.status]}</summary>
+      <BatchStatus batch={lastAutomaticBatch} eligible={eligible} disabled update={update} />
+    </details>}
+    {accounts.length > 0 && <AccountHistory records={accounts} />}
     {error && <p role="alert" className="traffic-error">{error} {readError && <button type="button" className="text-button" onClick={() => void update()}>重读状态</button>}</p>}
   </section>
 }

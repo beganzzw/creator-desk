@@ -4,7 +4,7 @@ const offlinePage = `<!doctype html>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f5f5f7">
-  <title>自媒体工作台 · 离线</title>
+  <title>洞察 · 离线</title>
   <style>
     body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f5f5f7; color: #1d1d1f; font: 1rem/1.6 system-ui, sans-serif; }
     main { max-width: 28rem; padding: 2rem; }
@@ -14,7 +14,7 @@ const offlinePage = `<!doctype html>
 </head>
 <body>
   <main>
-    <h1>无法连接自媒体工作台</h1>
+    <h1>无法连接洞察</h1>
     <p>请确认本机工作台服务正在运行，然后重新打开工作台。</p>
     <a href="/">重新打开工作台</a>
   </main>

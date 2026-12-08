@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react'
 import { stickerCheckedTime, useDesk } from './shared'
 
-export function PageHead({ title, children, actions }) {
+export function PageHead({ title, actions }) {
   return <header className="page-head">
-    <div><h1>{title}</h1><p>{children}</p></div>
+    <h1>{title}</h1>
     {actions && <div className="page-head-actions">{actions}</div>}
   </header>
 }
@@ -12,7 +12,7 @@ export function Kpi({ label, value, children }) {
   return <div className="kpi-card">
     <span className="kpi-label">{label}</span>
     <strong className="kpi-val">{value}</strong>
-    <span className="kpi-sub">{children}</span>
+    {children && <span className="kpi-sub">{children}</span>}
   </div>
 }
 
@@ -57,7 +57,6 @@ export function StickerSync({ albumCount, request, refresh, preserveEditingFocus
             timer = setTimeout(() => update(), 2000)
             return
           }
-          setReadError('任务仍在运行，可手动查看进度。')
         } else if (command.userInitiated || sawRunning) {
           await refresh()
         }
@@ -77,10 +76,10 @@ export function StickerSync({ albumCount, request, refresh, preserveEditingFocus
   const changedCount = job?.report?.changed
   const changes = (job?.changes ?? []).slice(0, changedCount ?? 3)
   const checkedAt = stickerCheckedTime(job?.lastCheckedAt)
-  const label = readError ? '查看同步状态' : login ? '登录后继续同步' : running ? '正在同步…' : '同步平台状态'
+  const label = readError || (running && !busy) ? '查看同步状态' : login ? '登录后继续同步' : running ? '正在同步…' : '同步平台状态'
   function activate() {
     if (busy) return
-    const action = readError ? undefined : login ? 'resume' : 'start'
+    const action = readError || running ? undefined : login ? 'resume' : 'start'
     setBusy(true)
     setCommand({ action, userInitiated: true })
     setReadError('')
@@ -88,10 +87,10 @@ export function StickerSync({ albumCount, request, refresh, preserveEditingFocus
   return <section className="sticker-sync" aria-label="微信表情状态同步">
     <div className="sticker-sync-controls">
       <Action className="btn btn-soft btn-sm" aria-disabled={busy} onMouseDown={preserveEditingFocus} onClick={activate}>{label}</Action>
-      <span>核对微信表情账号全部专辑（已登记 {albumCount} 张）。工作台运行期间，每 6 小时自动跟踪已上传待核实、待审核和审核中的专辑。</span>
+      <span>已登记 {albumCount} 张专辑</span>
     </div>
     <div className="sticker-sync-result" role="status">
-      {readError || <>{job?.message}{login && job.login?.account && `（账号：${job.login.account}）`}
+      {readError || <>{login ? ['待登录', job.login?.account, job.login?.taskSpaceId && `浏览器空间 #${job.login.taskSpaceId}`, job.login?.pageLabel].filter(Boolean).join(' · ') : job?.message}
         {checkedAt && <span> · 最近核对 {checkedAt}</span>}
         {terminal && changes.length > 0 && <StickerChanges changes={changes} currentRun={changedCount === changes.length} />}
       </>}

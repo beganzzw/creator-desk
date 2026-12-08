@@ -8,7 +8,6 @@ export const adaptable = {
     body: '[contenteditable="true"]',
     topicsInBody: true,
     coverPreference: '3:4',
-    publicHosts: ['douyin.com', 'iesdouyin.com'],
   },
   xhs: {
     id: 'xhs',
@@ -19,7 +18,6 @@ export const adaptable = {
     body: '#post-textarea[contenteditable="true"], [contenteditable="true"].tiptap, [contenteditable="true"].ProseMirror, [contenteditable="true"]',
     topicsInBody: true,
     coverPreference: '3:4',
-    publicHosts: ['xiaohongshu.com', 'xhslink.com'],
   },
   channels: {
     id: 'channels',
@@ -30,7 +28,6 @@ export const adaptable = {
     body: '.input-editor[contenteditable="true"], [contenteditable="true"]',
     topicsInBody: true,
     coverPreference: '3:4',
-    publicHosts: ['weixin.qq.com'],
   },
   bilibili: {
     id: 'bilibili',
@@ -42,7 +39,6 @@ export const adaptable = {
     tagInput: 'input[placeholder*="回车键Enter创建标签"], input[placeholder*="按回车键Enter创建标签"], input[placeholder*="标签"]',
     topicsInBody: false,
     coverPreference: '16:9',
-    publicHosts: ['bilibili.com', 'b23.tv'],
   },
   kuaishou: {
     id: 'kuaishou',
@@ -54,7 +50,6 @@ export const adaptable = {
     topicsInBody: true,
     mergeTitleIntoBody: true,
     coverPreference: '3:4',
-    publicHosts: ['kuaishou.com', 'gifshow.com'],
   },
   zhihu: {
     id: 'zhihu',
@@ -65,7 +60,6 @@ export const adaptable = {
     body: 'textarea[placeholder*="简介"], textarea[placeholder*="描述"], [contenteditable="true"]',
     topicsInBody: false,
     coverPreference: '16:9',
-    publicHosts: ['zhihu.com'],
   },
   youtube: {
     id: 'youtube',
@@ -76,7 +70,6 @@ export const adaptable = {
     body: '#textbox[aria-label*="向观看者介绍"], #textbox[aria-label*="Tell viewers" i], #textbox[aria-label*="说明"], #textbox[aria-label*="description" i]',
     topicsInBody: true,
     coverPreference: '16:9',
-    publicHosts: ['youtube.com', 'youtu.be'],
   },
 }
 
@@ -418,27 +411,4 @@ export async function autoPreparePublish({ tabId, site, draft, origin, includeTo
   // Step 4: Deliberately stop right before final human publish click
   report('confirm', 'ready', `已准备就绪：请在左侧核对无误后，手动点击「发布」`)
   return { ok: true, fillResult, warnings }
-}
-
-export async function readActiveReceipt(tabId, site) {
-  const now = new Date()
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
-  }).formatToParts(now)
-  const get = type => parts.find(p => p.type === type)?.value ?? ''
-  const beijingNow = `${get('year')}-${get('month')}-${get('day')}T${get('hour')}:${get('minute')}`
-
-  let detectedUrl = ''
-  try {
-    const res = await chrome.scripting.executeScript({ target: { tabId }, func: () => location.href })
-    const href = res[0]?.result ?? ''
-    if (href && site?.publicHosts) {
-      const parsed = new URL(href)
-      const isUploadPage = /upload|publish|create|edit/i.test(parsed.pathname)
-      const matchesHost = site.publicHosts.some(h => parsed.hostname === h || parsed.hostname.endsWith(`.${h}`))
-      if (matchesHost && !isUploadPage) detectedUrl = href
-    }
-  } catch { /* ignore if permission not granted */ }
-
-  return { submittedAt: beijingNow, url: detectedUrl }
 }

@@ -1,9 +1,9 @@
 ---
 name: creator-desk-agent
-description: 处理本机自媒体工作台的待发任务。用 ego-browser 填好发布页，交还给用户提交，随后在独立页面核对平台回执。
+description: 处理本机「洞察」工作台的待发任务。用 ego-browser 填好发布页，交还给用户提交，随后在独立页面核对平台回执。
 ---
 
-# 自媒体工作台 Agent
+# 洞察工作台 Agent
 
 使用本技能同目录的 `scripts/desk_queue.mjs` 读写任务。工作台启动的会话会设置 `CREATOR_DESK_SKILL_DIR` 和 `CREATOR_DESK_URL`。手动会话中按实际加载的 `SKILL.md` 所在目录定位脚本，在作品工作区运行 `creator-desk start --no-open` 可启动服务。
 
@@ -29,6 +29,8 @@ $cli = Join-Path $skillDir 'scripts/desk_queue.mjs'
 视频号任务的 `await-user --message` 以 `微信视频号 <账号名> 的发布页已填好。` 开头，账号名取自本次填写时已核对的账号。回执核对会将它与视频号助手的身份信息比对，草稿中没有预填账号时也能定位。
 
 ## 核对回执
+
+手动打开平台发布页也会创建只读回执任务（`mode=receipt`）。直接核对作品管理列表；若任务提供 `result.expectedAccount`，应与平台当前账号及作品所属账号一致。当前仍在编辑、尚无唯一作品记录时，保留任务供下次自动核对。
 
 1. 用 `show <taskId>` 确认状态仍是 `awaiting_user`。在同一登录配置中新开独立核对页，只读查看作品管理列表或公开作品页（新建空间名须包含 `receipt <taskId>`，并在 `try { ... } finally { await space.finish({ keep: [] }) }` 中关闭）。保留用户已有标签与编辑内容。
 2. 核对平台、账号、唯一匹配的作品内容、平台状态及实际提交或发布时间。视频号可使用 `scripts/channels_receipt.mjs`，按任务提示在独立页读取账号及作品行。比对该行的独有正文、话题、管理动作与平台时间，区分审核、草稿、定时和已发表作品。

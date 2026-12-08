@@ -3,16 +3,28 @@
  * POST {action:'start', mode:'works'|'account', platform, account?, workIds?:string[]}.
  * Omit workIds for all eligible works of this platform/account. Explicit [] is invalid.
  * POST {action:'resume'|'cancel', taskId} or {action:'settings', autoTrack:boolean}.
+ * POST {action:'start',scope:'all',mode:'works'|'account',accounts?:[{platform,account}]}.
+ * Omitting platform also selects all. accounts initializes additional manual account inventories.
+ * State.batch is null for a legacy single task, otherwise {id,automatic,status,entries,...}.
+ * Each entry exposes task fields, status, message and login. Resume/cancel a waiting entry by its id.
+ * An automatic round can temporarily park a waiting manual batch (state.waitingBatch) or single
+ * task (state.waitingTask). Its original state is restored after the round (state.lastAutomaticBatch).
  * State {status, task, login, message, version, autoTrack, eligible, accounts, schedule}.
- * status: idle|running|awaiting_login|done|failed|cancelled. task: null or
+ * status: idle|running|awaiting_login|done|partial|failed|cancelled. task: null or
  * {id,mode,platform,account,workIds,automatic,report,startedAt,updatedAt}.
  * login: null or {taskSpaceId,pageLabel,platform,account}. eligible: [{workId,title,platformTitle,platform,account,publishedAt}].
  * accounts: [{platform,account,capturedAt,complete,lastFullAt,items:[{id,url,title,workId|null,metrics,publishedAt}]}].
  * schedule: [{workId,platform,account,nextAt,lastAttemptAt,needsLogin}]. Timestamps are Beijing local time.
+ * Full rounds also read account follower totals. An entry with mode:'followers' has no work targets.
+ * report.followerSnapshots counts inserted/updated daily account observations. report.followerError is a reader reason.
+ * catalog.followerSnapshots contains {platform,account,date,total,capturedAt,source,approximate?}; date is the Beijing
+ * statistical day and capturedAt is the actual UTC ISO observation time, including for historical chart points.
  * Account mode supports bilibili/douyin/xhs. Empty eligible.account requires operator input.
  * Registered observations are in catalog.snapshots, newest first. Account-only items stay in accounts.
  * Reader success may include accountId. A verified native account ID is pinned per (platform,account).
- * report is null until completion, then {observed,matched,snapshots,unmatched,complete,skipped}.
+ * report is null until completion, then {observed,matched,snapshots,unmatched,complete,skipped,metricCoverage}.
+ * metricCoverage counts inserted work snapshots with a finite value per metric across all windows, including zero.
+ * Snapshots and inventory items preserve row.metricGroups with separate source, window, metrics and units.
  * accounts[].items carry original metrics and units. A partial read after a full read is in accounts[].partial.
  * accounts[].schedule is null until a manual full inventory enrolls that account, then {lastAttemptAt,nextAt,needsLogin}.
  * accounts[].history contains newest-first Beijing daily summaries {date,capturedAt,workCount,metrics?,units?} from full lists.
@@ -30,16 +42,19 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { liveStates, platforms } from './catalog.mjs'
+import { beijingDay, createFollowerStore } from './follower-store.mjs'
 import { publishMaterial } from './publish-material.mjs'
 import { app } from './runtime-paths.mjs'
 
 const executeFile = promisify(execFile)
 const sweepPlatforms = new Set(['bilibili', 'douyin', 'xhs'])
+const followerPlatforms = new Set(['douyin', 'xhs', 'bilibili', 'channels', 'wechat', 'youtube'])
 const platformIds = new Set(platforms.map(p => p.id))
 const hour = 3_600_000
 const day = 24 * hour
 const leaseMs = 10 * 60_000
 const text = value => typeof value === 'string' ? value.trim() : ''
+const validAccount = value => typeof value === 'string' && value.length <= 128 && text(value) && !/[\u0000-\u001f\u007f]/u.test(value)
 const composite = (...fields) => JSON.stringify(fields)
 const digest = fields => createHash('sha256').update(JSON.stringify(fields)).digest('hex')
 const payload = row => row && JSON.parse(row.payload)
@@ -53,6 +68,10 @@ function instant(value) {
   const utc = Date.parse(wall + 'Z')
   if (!Number.isFinite(utc) || new Date(utc).toISOString().slice(0, 19) !== wall) return NaN
   return Date.parse(wall + (match[4] || '') + (match[5] || '+08:00'))
+}
+function trackingWindow(item) {
+  const start = instant(item.publishedAt)
+  return { start, end: start + (item.platform === 'stickers' ? 30 : 7) * day }
 }
 function beijing(ms) { return new Date(ms + 8 * hour).toISOString().replace('T', ' ').slice(0, 23) }
 function displayTime(value) {
@@ -120,13 +139,40 @@ function articleKey(value) {
 const identifier = value => typeof value === 'string' && value.length <= 256 ? value.trim() : Number.isSafeInteger(value) ? String(value) : ''
 const signature = body => text(body).replace(/\s+/gu, '').slice(0, 36)
 
-function metricFields(row) {
-  if (!row.metrics || typeof row.metrics !== 'object' || Array.isArray(row.metrics)) return null
-  const entries = Object.entries(row.metrics)
-  if (!entries.length || entries.some(([k, v]) => !k.trim() || (v !== null && !Number.isFinite(v)))) return null
-  const units = Object.fromEntries(Object.entries(row.units || {}).filter(([k, v]) => Object.hasOwn(row.metrics, k) && typeof v === 'string'))
-  const approximateMetrics = Array.isArray(row.approximateMetrics) ? row.approximateMetrics.filter(k => Object.hasOwn(row.metrics, k)) : []
-  return { metrics: Object.fromEntries(entries), units, ...(approximateMetrics.length && { approximateMetrics }) }
+const record = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+const label = (value, limit) => typeof value === 'string' && value.length <= limit && text(value) && !/[\u0000-\u001f\u007f]/u.test(value)
+
+function detailGroups(groups) {
+  if (!Array.isArray(groups) || groups.length > 64) return []
+  return groups.flatMap(g => {
+    if (!label(g?.source, 160) || !label(g.window, 160) || !record(g.metrics) || !record(g.units)) return []
+    const fields = Object.entries(g.metrics)
+    if (fields.length > 128) return []
+    const valid = fields.filter(([name, value]) => label(name, 128) && Object.hasOwn(g.units, name) && label(g.units[name], 32) &&
+      (value === null || (Number.isFinite(value) && value >= 0 && (g.units[name] !== '%' || value <= 100))))
+    if (!valid.length) return []
+    const keys = valid.map(([name]) => name)
+    return [{ source: g.source, window: g.window, metrics: Object.fromEntries(valid), units: Object.fromEntries(keys.map(k => [k, g.units[k]])),
+      approximateMetrics: keys.filter(k => Array.isArray(g.approximateMetrics) && g.approximateMetrics.includes(k)), ...(label(g.reason, 80) && { reason: g.reason }) }]
+  })
+}
+function metricFields(row, includeGroups = false) {
+  if (row.metrics != null && !record(row.metrics)) return null
+  const entries = Object.entries(row.metrics ?? {})
+  if (entries.some(([k, v]) => !k.trim() || (v !== null && !Number.isFinite(v)))) return null
+  const metricGroups = includeGroups ? detailGroups(row.metricGroups) : []
+  if (!entries.length && !metricGroups.length) return null
+  const metrics = Object.fromEntries(entries)
+  const units = Object.fromEntries(Object.entries(row.units || {}).filter(([k, v]) => Object.hasOwn(metrics, k) && typeof v === 'string'))
+  const approximateMetrics = Array.isArray(row.approximateMetrics) ? row.approximateMetrics.filter(k => Object.hasOwn(metrics, k)) : []
+  return { metrics, units, ...(approximateMetrics.length && { approximateMetrics }), ...(metricGroups.length && { metricGroups }) }
+}
+function measuredNames(fields) {
+  const names = new Set()
+  if (fields) for (const group of [fields, ...(fields.metricGroups ?? [])]) {
+    for (const [name, value] of Object.entries(group.metrics)) if (Number.isFinite(value)) names.add(name)
+  }
+  return names
 }
 
 const accountCounts = new Set(['观看数', '播放次数', '观看次数', '点赞数', '评论数', '收藏数', '分享数', '投币数', '弹幕数'])
@@ -198,7 +244,10 @@ function matchRows(all, rows, task, complete, skippedIds) {
 }
 
 export function createTrafficSync({ db, catalog, probe = readPlatform, now = Date.now }) {
-  db.exec(`CREATE TABLE IF NOT EXISTS traffic_state(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT NOT NULL);
+  const followerStore = createFollowerStore(db)
+  db.exec(`CREATE TABLE IF NOT EXISTS traffic_follower_attempts(platform TEXT,account TEXT,day TEXT NOT NULL,PRIMARY KEY(platform,account));
+    CREATE TABLE IF NOT EXISTS traffic_follower_ids(platform TEXT,account TEXT,native_id TEXT NOT NULL,PRIMARY KEY(platform,account));
+    CREATE TABLE IF NOT EXISTS traffic_state(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS traffic_bindings(work TEXT,platform TEXT,account TEXT,payload TEXT NOT NULL,PRIMARY KEY(work,platform));
     CREATE TABLE IF NOT EXISTS traffic_snapshots(work TEXT,platform TEXT,account TEXT,captured INTEGER,payload TEXT NOT NULL,PRIMARY KEY(work,platform,account,captured));
     CREATE TABLE IF NOT EXISTS traffic_account_ids(platform TEXT,account TEXT,native_id TEXT NOT NULL,PRIMARY KEY(platform,account));
@@ -209,6 +258,11 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
     CREATE TABLE IF NOT EXISTS traffic_account_days(platform TEXT,account TEXT,day TEXT,captured INTEGER,summary TEXT NOT NULL,items TEXT NOT NULL,
       PRIMARY KEY(platform,account,day));
     CREATE TABLE IF NOT EXISTS traffic_login_blocks(platform TEXT,account TEXT,PRIMARY KEY(platform,account));`)
+  const followerId = db.prepare('SELECT native_id FROM traffic_follower_ids WHERE platform=? AND account=?')
+  const pinFollowerId = db.prepare('INSERT OR IGNORE INTO traffic_follower_ids VALUES(?,?,?)')
+  const followerAccounts = db.prepare('SELECT DISTINCT platform,account FROM traffic_follower_days ORDER BY platform,account')
+  const followerAttempt = db.prepare('SELECT day FROM traffic_follower_attempts WHERE platform=? AND account=?')
+  const markFollowerAttempt = db.prepare('INSERT OR REPLACE INTO traffic_follower_attempts VALUES(?,?,?)')
   const stateRow = db.prepare('SELECT payload FROM traffic_state WHERE id=1')
   const writeState = db.prepare('INSERT OR REPLACE INTO traffic_state VALUES(1,?)')
   const bindings = db.prepare('SELECT payload FROM traffic_bindings')
@@ -216,6 +270,8 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
   const observations = db.prepare('SELECT payload FROM traffic_snapshots ORDER BY captured DESC')
   const saveObservation = db.prepare('INSERT OR IGNORE INTO traffic_snapshots VALUES(?,?,?,?,?)')
   const accounts = db.prepare('SELECT payload FROM traffic_accounts ORDER BY platform,account')
+  const knownAccounts = db.prepare(`SELECT platform,account FROM traffic_accounts UNION SELECT platform,account FROM traffic_account_ids
+    UNION SELECT platform,account FROM traffic_bindings UNION SELECT platform,account FROM traffic_account_schedule ORDER BY platform,account`)
   const accountIdRow = db.prepare('SELECT native_id FROM traffic_account_ids WHERE platform=? AND account=?')
   const pinAccountId = db.prepare('INSERT OR IGNORE INTO traffic_account_ids VALUES(?,?,?)')
   const accountRow = db.prepare('SELECT payload FROM traffic_accounts WHERE platform=? AND account=?')
@@ -229,10 +285,15 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
   const saveDay = db.prepare(`INSERT INTO traffic_account_days VALUES(?,?,?,?,?,?) ON CONFLICT(platform,account,day)
     DO UPDATE SET captured=excluded.captured,summary=excluded.summary,items=excluded.items WHERE excluded.captured>=traffic_account_days.captured`)
   const blocks = db.prepare('SELECT * FROM traffic_login_blocks')
+  const blockedAccount = db.prepare('SELECT 1 FROM traffic_login_blocks WHERE platform=? AND account=?')
   const block = db.prepare('INSERT OR IGNORE INTO traffic_login_blocks VALUES(?,?)')
   const unblock = db.prepare('DELETE FROM traffic_login_blocks WHERE platform=? AND account=?')
   let stopped = false, inFlight = false, timer
-  function read() { return payload(stateRow.get()) || { status: 'idle', task: null, login: null, message: '', version: '0', autoTrack: false } }
+  function read() {
+    const s = payload(stateRow.get()) || { status: 'idle', task: null, login: null, message: '', version: '0', autoTrack: false }
+    if (!s.batch && s.task) Object.assign(s.task, { status: s.status, message: s.message, login: s.login })
+    return s
+  }
   function save(s) { s.version = randomUUID(); writeState.run(JSON.stringify(s)) }
   function atomic(fn) {
     db.exec('BEGIN IMMEDIATE')
@@ -250,24 +311,44 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
       const revision = digest([title, platformTitle, work.series, id, url, publishedAt, material.body])
       const b = known.get(composite(work.id, platform))
       const bound = b?.revision === revision && (!account || account === b.account) ? b : null
-      return [{ workId: work.id, platform, title, platformTitle, publishedAt, account: account || bound?.account || '',
-        conflict: Boolean((account && c.configuredAccount && account !== c.configuredAccount) || (id && linkId(platform, url) && id !== linkId(platform, url))),
+      return [{ workId: work.id, series: work.series, platform, title, platformTitle, publishedAt, account: account || bound?.account || '',
+        boundAccount: bound?.account, conflict: Boolean((account && c.configuredAccount && account !== c.configuredAccount) || (id && linkId(platform, url) && id !== linkId(platform, url))),
         body: material.body, signature: platform === 'channels' ? signature(material.body) : '',
         id: id || bound?.id || '', url: url || bound?.url || '', revision,
         articles: platform === 'wechat' ? [articleKey(url), articleKey(bound?.url)].filter(Boolean) : [] }]
     }))
   }
+  // A candidate only selects the account to query. Keep the catalog account and revision on the
+  // target so applyReply still has to verify the reader identity and match the original work.
+  function candidates(items, accountHints = []) {
+    const bySeries = new Map(), byPlatform = new Map()
+    function add(map, key, account) {
+      if (!map.has(key)) map.set(key, new Set())
+      map.get(key).add(account)
+    }
+    for (const { platform, account } of [...knownAccounts.all(), ...accountHints]) add(byPlatform, platform, account)
+    for (const i of items) if (!i.conflict && validAccount(i.account)) {
+      add(byPlatform, i.platform, i.account)
+      if (i.series) add(bySeries, composite(i.platform, i.series), i.account)
+    }
+    for (const i of items) {
+      const names = bySeries.get(composite(i.platform, i.series)) ?? byPlatform.get(i.platform)
+      i.candidate = i.account || (names?.size === 1 ? [...names][0] : '')
+    }
+    return items
+  }
   function schedule(items) {
     const previous = new Map(attempts.all().map(a => [composite(a.work, a.platform, a.account, a.release), a]))
     const blocked = new Set(blocks.all().map(b => composite(b.platform, b.account)))
     const current = now()
-    return items.filter(i => i.account && !i.conflict).flatMap(i => {
-      const start = instant(i.publishedAt)
-      if (!Number.isFinite(start) || current < start || current >= start + 30 * day) return []
-      const a = previous.get(composite(i.workId, i.platform, i.account, i.publishedAt))
+    return items.filter(i => validAccount(i.candidate) && !i.conflict).flatMap(i => {
+      const account = i.candidate
+      const { start, end } = trackingWindow(i)
+      if (!(start <= current && current < end)) return []
+      const a = previous.get(composite(i.workId, i.platform, account, i.publishedAt))
       const next = a ? a.attempt + (a.attempt < start + 72 * hour ? 6 * hour : day) : start
-      const needsLogin = blocked.has(composite(i.platform, i.account))
-      return [{ workId: i.workId, platform: i.platform, account: i.account, nextAt: needsLogin || next >= start + 30 * day ? null : beijing(next),
+      const needsLogin = blocked.has(composite(i.platform, account))
+      return [{ workId: i.workId, platform: i.platform, account, nextAt: needsLogin || next >= end ? null : beijing(next),
         lastAttemptAt: a ? beijing(a.attempt) : null, needsLogin }]
     }).sort((a, b) => (a.nextAt || '~').localeCompare(b.nextAt || '~'))
   }
@@ -291,11 +372,26 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
       return { ...a, schedule: scheduled.get(key) ?? null, history: histories.get(key) ?? [] }
     })
   }
+  function taskView(t) {
+    if (!t) return null
+    const { targets, lease, claim, ...view } = t
+    return { ...view, workIds: targets.map(i => i.workId) }
+  }
+  function batchView(batch) {
+    return batch ? { ...batch, entries: batch.entries.map(taskView) } : null
+  }
+  function focused(s) {
+    if (!s.batch) return s.task
+    const entries = s.batch.entries
+    return entries.find(t => t.status === 'running') ?? entries.find(t => t.status === 'awaiting_login') ??
+      entries.find(t => t.id === s.batch.focusId) ?? entries[0]
+  }
   function state() {
-    const { status, task, login, message, version, autoTrack } = read()
-    const items = inventory().filter(i => !i.conflict)
-    return { status, task: task && { id: task.id, mode: task.mode, platform: task.platform, account: task.account, workIds: task.targets.map(t => t.workId),
-      automatic: task.automatic, report: task.report, startedAt: task.startedAt, updatedAt: task.updatedAt }, login, message, version, autoTrack,
+    const s = read(), { status, message, version, autoTrack } = s
+    const t = focused(s), items = candidates(inventory()).filter(i => !i.conflict)
+    return { status, task: taskView(t), batch: batchView(s.batch), login: s.batch ? t?.login ?? null : s.login, message, version, autoTrack,
+      ...(s.waiting && { waitingBatch: batchView(s.waiting.batch), waitingTask: taskView(focused(s.waiting)) }),
+      ...(s.lastAutomaticBatch && { lastAutomaticBatch: batchView(s.lastAutomaticBatch) }),
       eligible: items.map(({ workId, title, platformTitle, platform, account, publishedAt }) => ({ workId, title, platformTitle, platform, account, publishedAt })),
       accounts: accountViews(), schedule: schedule(items) }
   }
@@ -317,22 +413,47 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
     return { mode, platform, account, targets }
   }
 
-  function applyReply(task, reply) {
+  function saveFollowers(task, reply) {
+    const { platform, account } = task, f = reply.follower
+    if (!f) return { followerError: reply.followerError || 'followers_unavailable' }
+    const pinned = [accountIdRow.get(platform, account), followerId.get(platform, account)].filter(Boolean)
+    const id = identifier(f.accountId)
+    if (f.account !== account || (f.accountId != null && !id) || pinned.some(p => p.native_id !== id) ||
+        (reply.accountId && f.accountId && reply.accountId !== f.accountId)) return { followerError: 'account_mismatch' }
+    try {
+      const date = beijingDay(Date.parse(f.capturedAt))
+      const point = (day, row) => ({ platform, account, date: day, total: row.total, capturedAt: f.capturedAt,
+        source: row.source ?? f.source, ...(row.approximate !== undefined && { approximate: row.approximate }) })
+      const history = (f.history ?? []).filter(row => row.date < date)
+      const changed = followerStore.save([...history.map(row => point(row.date, row)), point(date, f)])
+      if (id) pinFollowerId.run(platform, account, id)
+      return { followerSnapshots: changed }
+    } catch { return { followerError: 'invalid_follower_observation' } }
+  }
+
+  function applyReply(task, reply, accountHints) {
     if (reply.platform !== task.platform || reply.account !== task.account || !Array.isArray(reply.rows) || typeof reply.complete !== 'boolean') throw Error('平台或登录账号身份未核实。')
     const { platform, account } = task
     const accountId = identifier(reply.accountId)
     const pinned = accountIdRow.get(platform, account)
     if ((reply.accountId != null && !accountId) || (pinned && pinned.native_id !== accountId)) throw Error('平台账号 ID 与原绑定不一致，已保留原记录。')
+    if (task.mode === 'followers') {
+      const report = saveFollowers(task, reply)
+      if (report.followerError) throw Error(report.followerError)
+      return report
+    }
     if (accountId) pinAccountId.run(platform, account, accountId)
-    const captured = reply.capturedAt == null ? now() : instant(reply.capturedAt)
+    const completedAt = now()
+    const captured = reply.capturedAt == null ? completedAt : instant(reply.capturedAt)
     if (!Number.isFinite(captured)) throw Error('平台采集时间无效。')
     const capturedAt = beijing(captured)
-    const all = inventory().filter(i => i.platform === platform && (!i.account || i.account === account))
-    const selected = new Map(task.targets.map(t => [t.workId, t]))
+    const all = candidates(inventory(), accountHints).filter(i => i.platform === platform && (!i.account || i.account === account))
+    const currentCandidates = new Map(all.map(i => [i.workId, i.candidate]))
+    const selected = new Map(task.targets.filter(t => !task.batchId || currentCandidates.get(t.workId) === account).map(t => [t.workId, t]))
     const rows = reply.rows.map(raw => {
       if (!raw || (raw.account != null && raw.account !== account) || (raw.platform != null && raw.platform !== platform)) throw Error('平台列表包含未核实的账号记录。')
       const id = identifier(raw.id), url = text(raw.url), fromLink = linkId(platform, url)
-      const fields = metricFields(raw)
+      const fields = metricFields(raw, true)
       if (raw.metrics != null && !fields && Object.keys(raw.metrics).length) throw Error('平台指标格式有误。')
       const article = platform === 'wechat' ? articleKey(url) : ''
       return { raw, id: id || fromLink, article, url: article ? `https://mp.weixin.qq.com${article}` : fromLink ? url : '',
@@ -340,8 +461,8 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
     })
     const skipped = Array.isArray(reply.skipped) ? reply.skipped.filter(r => selected.has(r?.workId)).map(r => ({ workId: r.workId, reason: text(r.reason) })) : []
     const skippedIds = new Set(skipped.map(r => r.workId))
-    const proposals = matchRows(all, rows, task, reply.complete, skippedIds)
-    const report = { observed: rows.length, matched: 0, snapshots: 0, unmatched: 0, complete: reply.complete, skipped }
+    const proposals = matchRows(all, rows, { ...task, targets: [...selected.values()] }, reply.complete, skippedIds)
+    const report = { observed: rows.length, matched: 0, snapshots: 0, unmatched: 0, complete: reply.complete, skipped, metricCoverage: Object.create(null) }
     const items = rows.map(row => {
       const matched = proposals.get(row)
       const workId = matched?.item.workId || null
@@ -350,10 +471,16 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
         const binding = { workId, platform, account, revision: item.revision, id: row.id || item.id, url: row.url || item.url }
         saveBinding.run(workId, platform, account, JSON.stringify(binding))
         report.matched++
-        if (row.fields && Object.values(row.fields.metrics).some(v => v !== null)) {
+        const { start, end } = trackingWindow(item)
+        const track = !task.automatic || (start <= Math.min(captured, completedAt) && Math.max(captured, completedAt) < end)
+        const measured = measuredNames(row.fields)
+        if (track && measured.size) {
           const snapshot = { workId, platform, account, capturedAt, ...row.fields, match, platformWorkId: binding.id || null,
             source: { title: text(row.raw.source) || `${platforms.find(p => p.id === platform).name}创作者后台` } }
-          report.snapshots += Number(saveObservation.run(workId, platform, account, captured, JSON.stringify(snapshot)).changes)
+          if (saveObservation.run(workId, platform, account, captured, JSON.stringify(snapshot)).changes) {
+            report.snapshots++
+            for (const name of measured) report.metricCoverage[name] = (report.metricCoverage[name] || 0) + 1
+          }
         }
       }
       return { workId, id: row.id || null, url: row.url || null, title: row.title, publishedAt: displayTime(row.raw.publishedAt),
@@ -379,51 +506,226 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
         saveAccount.run(platform, account, JSON.stringify(view))
       }
     }
+    if (reply.follower || reply.followerError) Object.assign(report, saveFollowers(task, reply))
     return report
   }
 
-  function finish(s, status, message) {
-    s.status = status
-    s.message = message
-    s.login = null
-    s.task.updatedAt = beijing(now())
-    delete s.task.lease
+  function newTask(mode, platform, account, items, automatic, batchId) {
+    return { id: randomUUID(), ...(batchId && { batchId }), mode, platform, account, automatic,
+      targets: items.map(({ workId, revision, publishedAt, account }) => ({ workId, revision, publishedAt, account })),
+      startedAt: null, updatedAt: beijing(now()), status: 'queued', message: '等待采集。', report: null, login: null }
+  }
+  function setStatus(t, status, message) {
+    Object.assign(t, { status, message, updatedAt: beijing(now()) })
+    delete t.claim
+    delete t.lease
+    if (status !== 'awaiting_login') t.login = null
+  }
+  function plan(body, items, automatic, lastMode, works) {
+    const { mode, accounts: extra } = body
+    if (!automatic && (!['works', 'account'].includes(mode) || body.workIds !== undefined || body.account !== undefined)) return error('全平台同步请选择有效的采集方式，初始化账号请使用 accounts。')
+    if (extra !== undefined && (mode !== 'account' || !Array.isArray(extra) || extra.some(a => !sweepPlatforms.has(a?.platform) || !validAccount(a.account)))) return error('账号清单须包含支持盘点的平台和有效账号名。')
+    const batch = { id: randomUUID(), automatic, mode: automatic ? 'all' : mode, status: 'running', startedAt: beijing(now()), entries: [] }
+    const add = (mode, platform, account, targets, reason) => {
+      const t = newTask(mode, platform, account, targets, automatic, batch.id)
+      if (reason) setStatus(t, 'skipped', reason)
+      batch.entries.push(t)
+    }
+    if (extra?.length) {
+      const hints = extra.map(a => ({ platform: a.platform, account: text(a.account) }))
+      batch.accounts = [...new Map(hints.map(a => [composite(a.platform, a.account), a])).values()]
+      candidates(items, batch.accounts)
+    }
+    const groups = Map.groupBy(items, i => i.platform)
+    const accountTargets = (platform, account) => (groups.get(platform) ?? []).filter(i => !i.conflict && i.candidate === account)
+    const configured = works.flatMap(w => Object.entries(w.channels).flatMap(([platform, c]) => {
+      const account = text(c.account), setting = text(c.configuredAccount)
+      if ((account && setting && account !== setting) || !validAccount(account || setting)) return []
+      return [{ platform, account: account || setting }]
+    }))
+    const known = knownAccounts.all()
+    const addMissingFollowers = () => {
+      const planned = new Set(batch.entries.filter(e => e.status === 'queued').map(e => composite(e.platform, e.account)))
+      const today = beijingDay(now())
+      for (const { platform, account } of [...configured, ...known, ...followerAccounts.all()]) {
+        const key = composite(platform, account)
+        if (planned.has(key) || !followerPlatforms.has(platform)) continue
+        if (automatic && (blockedAccount.get(platform, account) || followerAttempt.get(platform, account)?.day === today)) continue
+        planned.add(key)
+        add('followers', platform, account, [])
+      }
+      const supplemental = batch.entries.filter(e => e.mode === 'followers')
+      batch.entries = batch.entries.filter(e => e.status !== 'skipped' || e.targets.length ||
+        !supplemental.some(f => f.platform === e.platform && (!e.account || e.account === f.account)))
+      return batch
+    }
+    if (automatic) {
+      const due = i => i.nextAt && instant(i.nextAt) <= now()
+      const jobs = Map.groupBy(schedule(items).filter(due), i => composite(i.platform, i.account))
+      const addWorks = () => {
+        for (const group of jobs.values()) {
+          const { platform, account } = group[0], ids = new Set(group.map(i => i.workId))
+          add('works', platform, account, accountTargets(platform, account).filter(i => ids.has(i.workId)))
+        }
+      }
+      if (lastMode !== 'works') addWorks()
+      for (const a of accountSchedule().filter(due)) add('account', a.platform, a.account, accountTargets(a.platform, a.account))
+      if (lastMode === 'works') addWorks()
+      return addMissingFollowers()
+    }
+    if (mode === 'account') {
+      const names = Map.groupBy([...known, ...configured, ...items.filter(i => !i.conflict), ...(batch.accounts ?? [])], i => i.platform)
+      for (const platform of sweepPlatforms) {
+        const accounts = new Set((names.get(platform) ?? []).map(i => text(i.account)).filter(validAccount))
+        for (const account of accounts) add(mode, platform, account, accountTargets(platform, account))
+        if (!accounts.size) add(mode, platform, '', [], '尚无已知账号，可在账号清单中添加账号后盘点。')
+      }
+      return addMissingFollowers()
+    }
+    const knownByPlatform = Map.groupBy(known, a => a.platform)
+    for (const platform of platformIds) {
+      const rows = groups.get(platform) ?? []
+      const byAccount = Map.groupBy(rows, i => !i.conflict && validAccount(i.candidate) ? i.candidate : '')
+      for (const { account } of knownByPlatform.get(platform) ?? []) if (!byAccount.has(account)) byAccount.set(account, [])
+      if (!byAccount.size) byAccount.set('', [])
+      for (const [account, group] of byAccount) {
+        const reason = !group.length ? '此账号或平台没有已发布或已上架的作品。' : !account ? '作品账号未知或发布记录有冲突，已跳过。' : ''
+        add(mode, platform, account, group, reason)
+      }
+    }
+    return addMissingFollowers()
+  }
+  function reconcile(s, changed) {
+    const b = s.batch
+    if (!b) {
+      if (s.task) Object.assign(s, { status: s.task.status, message: s.task.message, login: s.task.login })
+      return
+    }
+    if (changed) b.focusId = changed.id
+    const statuses = new Set(b.entries.map(t => t.status))
+    if (statuses.has('running') || statuses.has('queued')) b.status = 'running'
+    else if (statuses.has('awaiting_login')) b.status = 'awaiting_login'
+    else if (statuses.has('failed')) b.status = statuses.has('done') || statuses.has('cancelled') ? 'partial' : 'failed'
+    else if (statuses.has('cancelled')) b.status = statuses.has('done') ? 'partial' : 'cancelled'
+    else b.status = 'done'
+    b.updatedAt = beijing(now())
+    s.status = b.status
+    const active = focused(s)
+    s.message = active?.message || '批次已完成。'
+    if (!['running', 'awaiting_login'].includes(b.status) && s.waiting) {
+      s.lastAutomaticBatch = b
+      Object.assign(s, s.waiting)
+      delete s.waiting
+    }
+  }
+  function resolveTargets(t, items) {
+    const platform = new Map(items.filter(i => i.platform === t.platform).map(i => [i.workId, i]))
+    return t.targets.map(ref => {
+      const i = platform.get(ref.workId)
+      if (!i || i.revision !== ref.revision || i.conflict || (t.batchId && i.candidate !== t.account)) return null
+      // An earlier entry in this round may have verified the very account we planned to query.
+      if (t.status === 'queued' && !ref.account && i.boundAccount === t.account) ref.account = t.account
+      return i.account === ref.account ? i : null
+    })
+  }
+  function claim(s, t, targets) {
+    const works = targets.map(i => ({ workId: i.workId, title: i.title, platformTitle: i.platformTitle,
+      ...(i.body && t.platform === 'channels' ? { body: i.body } : {}), ...(i.id ? { id: i.id } : {}), ...(i.url ? { url: i.url } : {}) }))
+    const job = { platform: t.platform, mode: t.mode, account: t.account, interactive: !t.automatic, works,
+      ...(t.login && { taskSpaceId: t.login.taskSpaceId, pageLabel: t.login.pageLabel }) }
+    const day = beijingDay(now())
+    if (followerPlatforms.has(t.platform)) {
+      // Persist the decision on the task so a reclaimed lease retries the same read.
+      t.collectFollowers ??= !t.automatic || followerAttempt.get(t.platform, t.account)?.day !== day
+      if (t.collectFollowers) {
+        job.collectFollowers = true
+        markFollowerAttempt.run(t.platform, t.account, day)
+      }
+    }
+    t.startedAt ??= beijing(now())
+    Object.assign(t, { updatedAt: beijing(now()), status: 'running', message: '正在读取创作者后台。', lease: now() + leaseMs, claim: randomUUID() })
+    if (t.automatic && t.mode !== 'followers') s.lastAutomaticMode = t.mode
+    if (t.mode === 'account') attemptAccount.run(now(), t.platform, t.account)
+    else if (t.mode === 'works') for (const i of targets) if (i.publishedAt) saveAttempt.run(i.workId, t.platform, t.account, i.publishedAt, now())
+    reconcile(s, t)
+    save(s)
+    return { id: t.id, token: t.claim, job }
+  }
+  // Claim at most one reader under the SQLite write lock. Expired claims may be replayed,
+  // but a late reader cannot commit over its replacement, even with the same public task id.
+  function advance(s, items) {
+    if (stopped || inFlight || s.status !== 'running') return
+    const entries = s.batch?.entries ?? [s.task]
+    const active = entries.find(t => t.status === 'running')
+    if (active && active.lease > now()) return
+    items ??= candidates(inventory(), s.batch?.accounts)
+    const queued = entries.filter(t => t.status === 'queued')
+    if (active) queued.unshift(active)
+    for (const t of queued) {
+      let reason
+      if (t.automatic && !s.autoTrack) reason = '自动采集已关闭。'
+      if (t.automatic && blockedAccount.get(t.platform, t.account)) reason = '此账号需要登录，已暂停自动采集。'
+      let targets = resolveTargets(t, items)
+      if (targets.some(i => !i)) reason = '所选作品的发布记录或账号已变化，已跳过。'
+      if (!reason && t.automatic && t.mode === 'works') {
+        targets = targets.filter(i => { const { start, end } = trackingWindow(i); return start <= now() && now() < end })
+        if (!targets.length) reason = '所选作品已超出自动跟踪期限。'
+        const ids = new Set(targets.map(i => i.workId))
+        t.targets = t.targets.filter(i => ids.has(i.workId))
+      }
+      if (!reason) return claim(s, t, targets)
+      setStatus(t, s.batch ? 'skipped' : 'failed', reason)
+      reconcile(s, t)
+    }
     save(s)
   }
-  function expire(s) {
-    if (s.status === 'running' && s.task.lease <= now() && !inFlight) finish(s, 'failed', '上次同步已中断，可重新开始。')
+  function pump() {
+    if (stopped || inFlight) return
+    const launch = atomic(() => advance(read()))
+    if (launch) void run(launch)
   }
-  async function run(id, job) {
+  async function run({ id, token, job }) {
     inFlight = true
+    function update(fn) {
+      atomic(() => {
+        const s = read(), t = focused(s)
+        if (t?.id !== id || t.status !== 'running' || t.claim !== token) return
+        fn(t, s.batch?.accounts)
+        reconcile(s, t)
+        save(s)
+      })
+    }
     try {
       const reply = await probe(job)
-      atomic(() => {
-        const s = read(), t = s.task
-        if (t?.id !== id || s.status !== 'running') return
+      update((t, accountHints) => {
         if (reply?.status === 'awaiting_login' || reply?.status === 'login_required') {
-          block.run(t.platform, t.account)
+          if (t.mode !== 'followers') block.run(t.platform, t.account)
           if (!t.automatic && reply.status === 'awaiting_login' && Number.isSafeInteger(reply.taskSpaceId) && reply.taskSpaceId > 0 && reply.pageLabel === 'p1' &&
-              (!s.login || (reply.taskSpaceId === s.login.taskSpaceId && reply.pageLabel === s.login.pageLabel))) {
-            s.status = 'awaiting_login'
-            s.message = '请在保留的页面登录，再继续此任务。'
-            s.login = { taskSpaceId: reply.taskSpaceId, pageLabel: reply.pageLabel, platform: t.platform, account: t.account }
-            t.updatedAt = beijing(now())
-            delete t.lease
-            save(s)
-          } else finish(s, 'failed', '需要手动登录。此账号已暂停自动采集，请手动同步一次。')
+              (!t.login || (reply.taskSpaceId === t.login.taskSpaceId && reply.pageLabel === t.login.pageLabel))) {
+            setStatus(t, 'awaiting_login', '请在保留的页面登录，再继续此任务。')
+            t.login = { taskSpaceId: reply.taskSpaceId, pageLabel: reply.pageLabel, platform: t.platform, account: t.account }
+          } else setStatus(t, 'failed', t.mode === 'followers' ? '读取粉丝需要登录。' : '需要手动登录。此账号已暂停自动采集，请手动同步一次。')
           return
         }
-        if (reply?.status !== 'ok') throw Error(text(reply?.reason).slice(0, 200) || '平台未返回可核验的数据。')
-        t.report = applyReply(t, reply)
-        unblock.run(t.platform, t.account)
-        finish(s, 'done', `读取 ${t.report.observed} 条平台记录，匹配 ${t.report.matched} 件作品，新增 ${t.report.snapshots} 份快照。${reply.complete ? '' : '平台只返回了部分结果。'}`)
+        if (reply?.status !== 'ok') {
+          const message = text(reply?.reason).slice(0, 200) || '平台未返回可核验的数据。'
+          if (reply?.follower && reply.platform === t.platform && reply.account === t.account && !/account|owner|identity/.test(message)) {
+            t.report = saveFollowers(t, reply)
+            setStatus(t, 'failed', message)
+            return
+          }
+          throw Error(message)
+        }
+        t.report = applyReply(t, reply, accountHints)
+        if (t.mode !== 'followers') unblock.run(t.platform, t.account)
+        setStatus(t, 'done', t.mode === 'followers' ? `已核验账号粉丝，写入 ${t.report.followerSnapshots} 份每日快照。` : `读取 ${t.report.observed} 条平台记录，匹配 ${t.report.matched} 件作品，新增 ${t.report.snapshots} 份快照。${reply.complete ? '' : '平台只返回了部分结果。'}`)
       })
     } catch (e) {
-      atomic(() => {
-        const s = read()
-        if (s.task?.id === id && s.status === 'running') finish(s, 'failed', e.code || e.cmd ? '无法运行平台读取脚本，请检查本机浏览器。' : text(e.message).slice(0, 250) || '采集失败。')
-      })
-    } finally { inFlight = false }
+      update(t => setStatus(t, 'failed', e.code || e.cmd ? '无法运行平台读取脚本，请检查本机浏览器。' : text(e.message).slice(0, 250) || '采集失败。'))
+    } finally {
+      inFlight = false
+      pump()
+    }
   }
 
   function request(body, automatic = false) {
@@ -431,59 +733,57 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
     const result = atomic(() => {
       if (stopped) return error('工作台正在停止。', 409)
       const s = read()
-      expire(s)
       if (body?.action === 'settings' && typeof body.autoTrack === 'boolean') {
         s.autoTrack = body.autoTrack
         save(s)
         return
       }
       if (!['start', 'resume', 'cancel'].includes(body?.action)) return error('未知同步操作。')
-      if (s.status === 'running' || inFlight) return error('已有采集任务正在执行。', 409)
-      if (body.action !== 'start' && (s.status !== 'awaiting_login' || body.taskId !== s.task?.id)) return error('登录任务已变化，请刷新。', 409)
-      if (body.action === 'cancel') { finish(s, 'cancelled', '已取消等待登录的同步任务。'); return }
-      if (body.action === 'start' && s.status === 'awaiting_login') return error('请先继续或取消原登录任务。', 409)
-      if (automatic && !s.autoTrack) return
-      const items = inventory()
-      let targets
-      if (body.action === 'resume') {
-        targets = s.task.targets.map(t => items.find(i => i.platform === s.task.platform && i.workId === t.workId && i.revision === t.revision && i.account === t.account && !i.conflict))
-        if (targets.some(i => !i)) return error('所选作品已变化，请取消原任务并重新选择。', 409)
-      } else {
-        if (automatic) {
-          const isDue = i => i.nextAt && instant(i.nextAt) <= now()
-          const due = schedule(items).filter(isDue)
-          const accountDue = accountSchedule().find(isDue)
-          if (accountDue && (!due.length || s.lastAutomaticMode === 'works')) {
-            body = { mode: 'account', platform: accountDue.platform, account: accountDue.account }
-          } else if (due.length) {
-            const { platform, account } = due[0]
-            body = { mode: 'works', platform, account, workIds: due.filter(i => i.platform === platform && i.account === account).map(i => i.workId) }
-          } else return
-          s.lastAutomaticMode = body.mode
+      if (s.status === 'running' || inFlight) {
+        launch = advance(s)
+        return error('已有采集任务正在执行。', 409)
+      }
+      if (body.action !== 'start') {
+        const t = s.batch ? s.batch.entries.find(t => t.id === body.taskId) : s.task
+        if (t?.status !== 'awaiting_login' || t.id !== body.taskId) return error('登录任务已变化，请刷新。', 409)
+        if (body.action === 'cancel') {
+          setStatus(t, 'cancelled', '已取消等待登录的同步任务。')
+          reconcile(s, t)
+          save(s)
+          return
         }
+        const targets = resolveTargets(t, candidates(inventory(), s.batch?.accounts))
+        if (targets.some(i => !i)) return error('所选作品已变化，请取消原任务并重新选择。', 409)
+        launch = claim(s, t, targets)
+        return
+      }
+      if (automatic && !s.autoTrack) return
+      if (s.status === 'awaiting_login' && !automatic) return error('请先继续或取消原登录任务。', 409)
+      if (body.scope !== undefined && body.scope !== 'all') return error('未知同步范围。')
+      const works = catalog().data.works
+      const items = candidates(inventory(works))
+      if (automatic || body.scope === 'all' || body.platform === undefined) {
+        const batch = plan(body, items, automatic, s.lastAutomaticMode, works)
+        if (batch.error) return batch
+        if (!batch.entries.length) return
+        if (s.status === 'awaiting_login') s.waiting = { batch: s.batch ?? null, task: s.task, login: s.login, message: s.message, status: s.status }
+        if (s.batch?.automatic) s.lastAutomaticBatch = s.batch
+        Object.assign(s, { task: null, login: null, batch })
+      } else {
+        if (body.accounts !== undefined) return error('初始化账号清单仅用于全平台账号盘点。')
         const selection = select(body, items)
         if (selection.error) return selection
-        targets = selection.targets
-        s.task = { id: randomUUID(), platform: selection.platform, mode: selection.mode, account: selection.account, automatic,
-          targets: targets.map(({ workId, revision, publishedAt, account }) => ({ workId, revision, publishedAt, account })), startedAt: beijing(now()), report: null }
-        s.login = null
+        if (s.batch?.automatic) s.lastAutomaticBatch = s.batch
+        s.batch = null
+        s.task = newTask(selection.mode, selection.platform, selection.account, selection.targets, false)
+        launch = claim(s, s.task, selection.targets)
+        return
       }
-      const t = s.task
-      const works = targets.map(i => ({ workId: i.workId, title: i.title, platformTitle: i.platformTitle,
-        ...(i.body && t.platform === 'channels' ? { body: i.body } : {}), ...(i.id ? { id: i.id } : {}), ...(i.url ? { url: i.url } : {}) }))
-      launch = { id: t.id, job: { platform: t.platform, mode: t.mode, account: t.account, interactive: !t.automatic, works,
-        ...(s.login ? { taskSpaceId: s.login.taskSpaceId, pageLabel: s.login.pageLabel } : {}) } }
-      t.updatedAt = beijing(now())
-      t.lease = now() + leaseMs
-      s.status = 'running'
-      s.message = '正在读取创作者后台。'
-      if (t.mode === 'account') attemptAccount.run(now(), t.platform, t.account)
-      else for (const item of targets) {
-        if (item.publishedAt) saveAttempt.run(item.workId, t.platform, t.account, item.publishedAt, now())
-      }
+      reconcile(s)
       save(s)
+      launch = advance(s, items)
     })
-    if (launch) void run(launch.id, launch.job)
+    if (launch) void run(launch)
     return result || (automatic ? undefined : state())
   }
 
@@ -498,17 +798,15 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
     return [...old, ...fresh].sort((a, b) => instant(b.capturedAt) - instant(a.capturedAt))
   }
 
-  return { state, request, mergeSnapshots,
-    active() { const s = read(); return inFlight || (s.status === 'running' && s.task.lease > now()) },
+  return { state, request, mergeSnapshots, followerSnapshots: followerStore.list,
+    active() { return inFlight || read().status === 'running' },
     start() {
       if (timer || stopped) return
-      atomic(() => expire(read()))
-      // An unattended read must use the platform's non-interactive probe. Delay the first poll after startup.
+      pump()
       timer = setInterval(() => {
         try {
-          const s = read()
-          if (s.status === 'running' && s.task.lease <= now()) atomic(() => expire(read()))
-          if (s.autoTrack) request({ action: 'start' }, true)
+          if (read().status === 'running') pump()
+          else request({ action: 'start' }, true)
         } catch (e) { console.error('流量定时同步失败', e.message) }
       }, 60_000).unref()
     },

@@ -5,11 +5,10 @@ import {
   fillCreatorPage,
   hasCreatorPermission,
   pickCoverAsset,
-  readActiveReceipt,
   uploadCreatorFile,
   uploadCreatorVideo,
 } from './creator-page.js'
-import { deskRequest, fetchDraft, slot } from './desk-api.js'
+import { deskRequest, fetchDraft, registerPublishWatch, slot } from './desk-api.js'
 
 const find = id => document.getElementById(id)
 const receipt = find('receipt-form')
@@ -20,9 +19,10 @@ let current
 let draft
 let loading = 0
 let pendingAction = false
+let actionFinished = Promise.resolve()
 let abortController = null
 const uploaded = new Set()
-const autoRanForKey = new Set()
+const uploadKey = task => `${task.tabId}/${task.workId}/${task.platform}`
 
 function feedback(id, text, tone = '') {
   const node = find(id)
@@ -44,7 +44,7 @@ function resetSteps() {
   setStep('video', '', '待开始')
   setStep('copy', '', '待开始')
   setStep('cover', '', '待核对')
-  setStep('confirm', '', '绝不代点最终发布')
+  setStep('confirm', '', '')
 }
 
 function element(tag, text, className) {
@@ -109,7 +109,7 @@ function assetRows() {
     label.append(link(asset.title, href))
     row.append(label, copyButton('复制路径', asset.path))
     return row
-  }) : [element('p', '工作台暂未归档这件作品的成片或封面，请在发布页选择本地文件。', 'help')]
+  }) : [element('p', '工作台暂未归档这件作品的成片或封面。', 'help')]
 }
 
 function syncButtons() {
@@ -128,7 +128,7 @@ function syncButtons() {
   find('upload').hidden = !canPrepare || !video
   find('upload-cover').hidden = !canPrepare || !cover
 
-  const fileHandedOff = uploaded.has(`${current.tabId}/${draft.work.id}/${draft.platform.id}`)
+  const fileHandedOff = uploaded.has(uploadKey(current))
   find('upload').textContent = fileHandedOff ? '成片已传' : '仅传成片'
   find('upload').disabled = pendingAction || fileHandedOff
   find('autofill').disabled = pendingAction
@@ -162,7 +162,7 @@ async function switchToTargetTab() {
   const tab = await chrome.tabs.update(current.tabId, { active: true }).catch(() => null)
   if (!tab) {
     const replacement = await chrome.tabs.create({ url: draft.platform.upload, windowId, active: true })
-    current = { ...current, tabId: replacement.id }
+    current = { ...current, tabId: replacement.id, freshTab: false }
     await chrome.storage.session.set({ [slot(windowId)]: current })
   }
 }
@@ -170,6 +170,8 @@ async function switchToTargetTab() {
 async function runAction(action, starting) {
   if (pendingAction || draft.blocked) return
   pendingAction = true
+  let finish
+  actionFinished = new Promise(resolve => { finish = resolve })
   abortController = new AbortController()
   syncButtons()
   const task = current
@@ -181,6 +183,7 @@ async function runAction(action, starting) {
   } finally {
     abortController = null
     pendingAction = false
+    finish()
     if (draft) syncButtons()
   }
 }
@@ -188,16 +191,23 @@ async function runAction(action, starting) {
 async function runAutoFill({ fromAutoStart = false } = {}) {
   const site = adaptable[draft?.platform?.id]
   if (!site || draft.blocked) return
+  const selection = current
   if (fromAutoStart && !await hasCreatorPermission(site)) {
     feedback('feedback', `首次在${site.name}自动填写需授予页面权限，请点击「一键自动填好」。`)
     return
   }
+  if (current !== selection) return
   await runAction(async (task, details, signal) => {
     resetSteps()
-    if (!fromAutoStart) await allowCreatorPage(site)
-    await switchToTargetTab()
+    if (!fromAutoStart) {
+      await allowCreatorPage(site)
+      if (current !== task) return
+      await switchToTargetTab()
+    }
+    if (signal.aborted) return
+    const prepared = current
     const result = await autoPreparePublish({
-      tabId: current.tabId,
+      tabId: prepared.tabId,
       site,
       draft: details,
       origin: task.origin,
@@ -208,7 +218,7 @@ async function runAutoFill({ fromAutoStart = false } = {}) {
         if (current === task) setStep(step, state, text)
       },
     })
-    uploaded.add(`${current.tabId}/${details.work.id}/${details.platform.id}`)
+    uploaded.add(uploadKey(prepared))
     if (current === task) {
       const msg = result.warnings.length
         ? `文案与成片已准备好（${result.warnings.join('；')}）。请核对后在左侧点击「发布」。`
@@ -218,19 +228,62 @@ async function runAutoFill({ fromAutoStart = false } = {}) {
   }, `正在自动准备 ${site.name} 发布页…`)
 }
 
+function showWatch(watch) {
+  feedback('watch-feedback', watch ? `上次登记：${watch.message}` : '', watch?.watching ? '' : 'error')
+}
+
+async function resumeWatch(selection, details, seq) {
+  if (selection.watch || details.blocked) {
+    showWatch(details.blocked ? null : selection.watch)
+    return
+  }
+  // A pre-1.2 selection has no watch result. Remember its one attempt across panel opens.
+  const key = `publish-watch:${JSON.stringify([windowId, selection.tabId, selection.origin, selection.workId, selection.platform])}`
+  try {
+    const watch = await navigator.locks.request(key, async () => {
+      const cached = (await chrome.storage.session.get(key))[key]
+      if (cached) return cached
+      const tab = await chrome.tabs.get(selection.tabId).catch(() => null)
+      if (seq !== loading || !tab) return null
+      // Closing the panel mid-request must not create another watch on the next open.
+      await chrome.storage.session.set({ [key]: { watching: false, message: '请在 Agent 队列查看登记结果。' } })
+      const result = await registerPublishWatch(selection.origin, selection)
+      await chrome.storage.session.set({ [key]: result })
+      return result
+    })
+    if (seq === loading) showWatch(watch)
+  } catch (error) {
+    if (seq === loading) feedback('watch-feedback', `无法读取核对登记结果。${error.message}`, 'error')
+  }
+}
+
+async function claimFreshTab(selection, seq) {
+  if (!selection.freshTab) return false
+  const key = `publish-prepared:${selection.tabId}`
+  return navigator.locks.request(key, async () => {
+    if ((await chrome.storage.session.get(key))[key] || seq !== loading) return false
+    await chrome.storage.session.set({ [key]: true })
+    return true
+  })
+}
+
 async function load(selection) {
   const seq = ++loading
   if (!selection) {
+    abortController?.abort()
     current = draft = null
     find('draft').hidden = true
+    find('empty').textContent = '暂无发布任务。'
     find('empty').hidden = false
     return
   }
-  if (current?.workId === selection.workId && current.platform === selection.platform && current.origin === selection.origin && draft) {
+  if (current?.tabId === selection.tabId && current.workId === selection.workId && current.platform === selection.platform && current.origin === selection.origin && draft) {
     current = selection
+    if (selection.watch) showWatch(selection.watch)
     syncButtons()
     return
   }
+  abortController?.abort()
   find('draft').hidden = true
   find('empty').hidden = false
   find('empty').textContent = '正在读取发布素材…'
@@ -241,11 +294,13 @@ async function load(selection) {
     draft = details
     feedback('feedback', '')
     feedback('receipt-feedback', '')
+    feedback('watch-feedback', '')
     render()
+    void resumeWatch(selection, details, seq)
 
-    const runKey = `${selection.tabId}/${selection.workId}/${selection.platform}`
-    if (find('auto-start').checked && adaptable[details.platform.id] && !details.blocked && !autoRanForKey.has(runKey)) {
-      autoRanForKey.add(runKey)
+    await actionFinished
+    if (seq !== loading) return
+    if (await claimFreshTab(selection, seq) && seq === loading && find('auto-start').checked && adaptable[details.platform.id] && !details.blocked) {
       await runAutoFill({ fromAutoStart: true })
     }
   } catch (error) {
@@ -287,9 +342,10 @@ find('upload').addEventListener('click', () => runAction(async (task, details, s
       feedback('feedback', `正在向发布页传递成片 ${progress}%`)
     }
   }, signal)
-  uploaded.add(`${task.tabId}/${details.work.id}/${details.platform.id}`)
+  uploaded.add(uploadKey(task))
+  if (current !== task) return
   setStep('video', 'done', '成片已交给发布页上传')
-  if (current === task) feedback('feedback', '成片已交给平台，请查看上传进度。', 'good')
+  feedback('feedback', '成片已交给平台，请查看上传进度。', 'good')
 }, '正在准备成片…'))
 
 find('upload-cover').addEventListener('click', () => runAction(async (task, details, signal) => {
@@ -305,18 +361,6 @@ find('upload-cover').addEventListener('click', () => runAction(async (task, deta
     feedback('feedback', `已传入封面「${cover.title}」，请在平台页面确认构图。`, 'good')
   }
 }, '正在传递封面…'))
-
-find('fill-now').addEventListener('click', async () => {
-  if (!current || !draft) return
-  const site = adaptable[draft.platform.id]
-  const detected = await readActiveReceipt(current.tabId, site)
-  if (!receipt.elements.submittedAt.value) receipt.elements.submittedAt.value = detected.submittedAt
-  if (detected.url && !receipt.elements.url.value) receipt.elements.url.value = detected.url
-  if (!receipt.elements.status.value) {
-    receipt.elements.status.value = draft.platform.id === 'stickers' ? 'listed' : 'published'
-  }
-  feedback('receipt-feedback', detected.url ? '已自动填入当前北京时间与页面链接，核对后点保存。' : '已填入当前北京时间；如已打开公开作品页可粘贴链接后保存。')
-})
 
 receipt.addEventListener('submit', async event => {
   event.preventDefault()

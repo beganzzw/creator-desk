@@ -6,9 +6,9 @@ export { Calendar } from './Calendar'
 export { Review } from './Review'
 export { AgentQueue } from './AgentQueue'
 
-function Search({ filter, setFilter, placeholder }) {
-  return <input className="filter-input" type="search" placeholder={placeholder} data-filter="query"
-    value={filter.query ?? ''} onChange={event => setFilter({ ...filter, query: event.target.value })} />
+function Search({ filter, setFilter }) {
+  return <label>搜索作品 <input className="filter-input" type="search" data-filter="query"
+    value={filter.query ?? ''} onChange={event => setFilter({ ...filter, query: event.target.value })} /></label>
 }
 
 function stickerListingDate(work) {
@@ -54,7 +54,7 @@ function DistributionRow({ work }) {
 }
 
 export function Distribution({ filter = {}, setFilter, request, refresh, preserveEditingFocus }) {
-  const { catalog, descriptions, seriesNames, channelEntries, live, liveCount, platform,
+  const { catalog, seriesNames, channelEntries, live, liveCount, platform,
     matchesWork, workPriority, byActivity } = useDesk()
   const all = catalog.works
   const slots = all.flatMap(channelEntries)
@@ -73,15 +73,15 @@ export function Distribution({ filter = {}, setFilter, request, refresh, preserv
   }).sort((a, b) => workPriority(a) - workPriority(b) || byActivity(a, b))
 
   return <>
-    <PageHead title="发布计划">{descriptions.distribution}</PageHead>
+    <PageHead title="发布计划" />
     <section className="g4" aria-label="作品分发统计">
       <Kpi label="待发布作品" value={countWorks(ready)}>共 {slots.filter(({ channel }) => ready(channel.status)).length} 个待发平台槽位</Kpi>
-      <Kpi label="已排期作品" value={countWorks(status => status === 'planned')}>已登记计划发布时间</Kpi>
-      <Kpi label="待审核作品" value={countWorks(status => ['queued', 'review'].includes(status))}>已提交等待平台通过</Kpi>
+      <Kpi label="已排期作品" value={countWorks(status => status === 'planned')} />
+      <Kpi label="待审核作品" value={countWorks(status => ['queued', 'review'].includes(status))} />
       <Kpi label="已发布作品" value={all.filter(work => liveCount(work) > 0).length}>共 {slots.filter(({ channel }) => live.has(channel.status)).length} 条已发布/上架记录</Kpi>
     </section>
     <div className="filters">
-      <Search filter={filter} setFilter={setFilter} placeholder="搜索作品、期号、系列或账号…" />
+      <Search filter={filter} setFilter={setFilter} />
       <FilterSelect filter={filter} setFilter={setFilter} name="series" label="按系列筛选"
         choices={ [['', '全部系列'], ...seriesNames().map(name => [name, name])] } />
       <FilterSelect filter={filter} setFilter={setFilter} name="platform" label="按包含平台筛选"
@@ -136,12 +136,12 @@ function ArchiveCard({ work }) {
 }
 
 export function Archive({ filter = {}, setFilter }) {
-  const { catalog, descriptions, seriesNames, worksFor, matchesWork, byActivity } = useDesk()
+  const { catalog, seriesNames, worksFor, matchesWork, byActivity } = useDesk()
   const query = (filter.query ?? '').trim().toLowerCase()
   const list = worksFor(filter.series).filter(work => matchesWork(work, query)).sort(byActivity)
   const series = [['', '全部', catalog.works.length], ...seriesNames().map(name => [name, name, worksFor(name).length])]
   return <>
-    <PageHead title="作品档案" actions={<Action className="btn btn-primary" data-create="">＋ 新建作品</Action>}>{descriptions.archive}</PageHead>
+    <PageHead title="作品档案" actions={<Action className="btn btn-primary" data-create="">＋ 新建作品</Action>} />
     <div className="filters">
       <div className="filter-pills" role="group" aria-label="按系列筛选">
         {series.map(([name, label, count]) => <Action key={name} data-series-pill={name}
@@ -150,7 +150,7 @@ export function Archive({ filter = {}, setFilter }) {
             setFilter({ ...filter, series: name })
           }}>{label} ({count})</Action>)}
       </div>
-      <Search filter={filter} setFilter={setFilter} placeholder="搜索作品、期号或选题…" />
+      <Search filter={filter} setFilter={setFilter} />
     </div>
     <div id="results">{list.length ? <section className="archive-grid">
       {list.map(work => <ArchiveCard key={work.id} work={work} />)}

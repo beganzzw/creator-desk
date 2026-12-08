@@ -18,8 +18,11 @@ const names = new Set([result.message, handoff?.text].flatMap(text => {
   const name = text?.trim().match(/^微信视频号\s+([^\r\n]+?)\s+的发布页已填好(?=[。.!！\s]|$)/u)?.[1]
   return name ? [name] : []
 }))
-const account = task.details.channel.account?.trim() || [...names][0]
-if (!account || [...names].some(name => name !== account)) throw Error('视频号交还记录无法确认唯一目标账号')
+for (const value of [task.details.channel.account, task.details.channel.configuredAccount, result.expectedAccount]) {
+  if (value?.trim()) names.add(value.trim())
+}
+if (names.size !== 1) throw Error('当前作品无法确认唯一目标视频号账号')
+const [account] = names
 
 const homeUrl = 'https://channels.weixin.qq.com/platform'
 const listUrl = homeUrl + '/post/list'

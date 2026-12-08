@@ -3,25 +3,21 @@ import { Logo, StatusChip, WorkProgressTag, useDesk } from './shared'
 import { Cancel, DialogHeader, Modal, publishPlatforms } from './DialogParts'
 import { EnqueueDialog, ModelDialog } from './AgentDialogs'
 import { PlanDialog, WorkDialog } from './RecordDialogs'
+import { registerPublishWatch } from '../chrome-extension/desk-api'
 
-function usePublishFeedback(announceOnPublishClose) {
+function usePublishFeedback() {
   const [feedback, setFeedback] = useState('')
   useLayoutEffect(() => {
-    let closing = false
-    // The extension dispatches feedback immediately after asking the shell to close the target.
-    function opened() { closing = true }
     function receive(event) {
-      if (typeof event.detail !== 'string') return
-      if (closing) announceOnPublishClose(event.detail)
-      else setFeedback(event.detail)
+      if (typeof event.detail === 'string') setFeedback(event.detail)
     }
-    if (announceOnPublishClose) document.addEventListener('desk:publish-opened', opened)
     document.addEventListener('desk:publish-feedback', receive)
+    document.addEventListener('desk:watch-feedback', receive)
     return () => {
-      document.removeEventListener('desk:publish-opened', opened)
       document.removeEventListener('desk:publish-feedback', receive)
+      document.removeEventListener('desk:watch-feedback', receive)
     }
-  }, [announceOnPublishClose])
+  }, [])
   return feedback
 }
 
@@ -62,7 +58,7 @@ function DetailRow({ work, id, channel }) {
   </tr>
 }
 
-function DetailDialog({ work, setDialog }) {
+function DetailDialog({ work, setDialog, actionError }) {
   const desk = useDesk()
   const { channelEntries, portraitCover, episodeLabel, videoTime, publishBlocked } = desk
   const feedback = usePublishFeedback()
@@ -79,7 +75,7 @@ function DetailDialog({ work, setDialog }) {
       <div className="dialog-body"><div className="detail-hero">
         {thumb ? <img className="detail-thumb" src={thumb.href} alt="" decoding="async" /> : <div className="detail-thumb placeholder" aria-hidden="true">{work.episode ? episodeLabel(work.episode) : work.series}</div>}
         <div className="detail-meta-col">
-          {Boolean(work.videoUpdatedAt) && <div>{videoTime(work)}<div className="work-sub">依据当前成片文件的最后写入时间，按北京时间显示。</div></div>}
+          {Boolean(work.videoUpdatedAt) && <div>{videoTime(work)}</div>}
           <div className="assets"><AssetLinks assets={[work.source, work.video, work.cover, ...(work.covers ?? []), work.copy]} /></div>
           <div className="row-actions">
             {showPrimaryPublish ? <>
@@ -88,42 +84,55 @@ function DetailDialog({ work, setDialog }) {
             </> : hasOtherPlatforms && <button type="button" className="btn btn-pill btn-sm" data-agent-pick={work.id}>分发到其他平台</button>}
             <button type="button" className="btn btn-pill btn-sm" data-edit={work.id}>添加平台记录</button>
           </div>
-          <p className="publish-feedback" role="status" aria-live="polite">{feedback}</p>
+          <p className="publish-feedback" role="status" aria-live="polite">{actionError || feedback}</p>
         </div>
       </div>
       {entries.length ? <div className="detail-table-wrap"><table className="detail-table">
         <thead><tr><th>平台</th><th>状态</th><th>账号与时间</th><th>已归档数据</th><th>操作</th></tr></thead>
         <tbody>{entries.map(({ id, channel }) => <DetailRow key={id} work={work} id={id} channel={channel} />)}</tbody>
-      </table></div> : <p className="empty-state">这件作品还没有关联平台，点击「添加平台记录」或「选择平台发布」开始。</p>}
+      </table></div> : <p className="empty-state">这件作品还没有关联平台。</p>}
       </div>
     </div>
   </Modal>
 }
 
-function PublishTarget({ work, setDialog, announce }) {
+function PublishTarget({ work, setDialog, actionError }) {
   const desk = useDesk()
   const platforms = publishPlatforms(work, desk)
   const [choice, setChoice] = useState('')
   const selected = platforms.find(item => item.id === choice)?.id ?? platforms[0]?.id ?? ''
-  const feedback = usePublishFeedback(announce)
+  const feedback = usePublishFeedback()
   return <Modal id="publish-target" titleId="publish-target-title" className="dialog-sm" setDialog={setDialog}>
-    <DialogHeader id="publish-target" titleId="publish-target-title" title="选择发布平台">点击发布将打开对应平台发布页与 Chrome 侧栏助手</DialogHeader>
+    <DialogHeader id="publish-target" titleId="publish-target-title" title="选择发布平台" />
     <div className="dialog-body fields">
       <label className="wide">发布平台<select id="publish-platform" value={selected} onChange={event => setChoice(event.target.value)}>
         {platforms.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
       </select></label>
-      <p id="publish-target-feedback" className="publish-feedback wide" role="status">{feedback || (!selected && '这件作品暂无可发布的平台。')}</p>
+      <p id="publish-target-feedback" className="publish-feedback wide" role="status">{actionError || feedback || (!selected && '这件作品暂无可发布的平台。')}</p>
     </div>
     <footer className="dialog-footer"><Cancel id="publish-target" />
-      <button type="button" className="btn btn-primary" id="launch-platform" data-launch={work.id} data-channel={selected} disabled={!selected}>发布</button>
+      <button type="button" className="btn btn-primary" id="launch-platform" data-launch={work.id} data-channel={selected} disabled={!selected}>打开发布页</button>
     </footer>
   </Modal>
 }
 
 function PublishHelp({ dialog: { workId, platformId }, request, setDialog }) {
   const { catalog } = useDesk()
-  const [message, setMessage] = useState('如已加载扩展，请刷新工作台再点发布。也可以直接打开平台，手动填写素材。')
+  const [message, setMessage] = useState('如已加载扩展，请刷新工作台再点发布。')
   const [platform, setPlatform] = useState(null)
+  const [registering, setRegistering] = useState(false)
+  async function openPlatform() {
+    // A noopener window.open returns null even on success. Detach before navigating.
+    const tab = window.open('about:blank', '_blank')
+    if (!tab) { setMessage('浏览器阻止了发布页弹出。请允许弹窗后重试。'); return }
+    tab.opener = null
+    tab.location.replace(platform.upload)
+    setRegistering(true)
+    setMessage('已打开发布页，正在登记后台只读核对…')
+    const result = await registerPublishWatch('', { workId, platform: platformId })
+    setMessage(`已打开${platform.name}发布页。${result.message}`)
+    setRegistering(false)
+  }
   useEffect(() => {
     let current = true
     const query = new URLSearchParams({ workId, platform: platformId })
@@ -135,25 +144,25 @@ function PublishHelp({ dialog: { workId, platformId }, request, setDialog }) {
     return () => { current = false }
   }, [workId, platformId, request])
   return <Modal id="publish-help" titleId="publish-help-title" className="dialog-sm" setDialog={setDialog}>
-    <DialogHeader id="publish-help" titleId="publish-help-title" title="使用 Chrome 发布助手" closeLabel="关闭发布窗口">连接扩展后可一键打开发布页并带入文案与成片</DialogHeader>
+    <DialogHeader id="publish-help" titleId="publish-help-title" title="使用 Chrome 发布助手" closeLabel="关闭发布窗口" />
     <div className="dialog-body">
       <p className="dialog-lead">在 Chrome 打开扩展程序页（<code>chrome://extensions</code>），开启开发者模式。点击「加载已解压的扩展程序」，选择 <code>{catalog.extensionDirectory ?? 'chrome-extension'}</code>。</p>
       <p id="publish-message" className="publish-feedback" role="status">{message}</p>
     </div>
     <footer className="dialog-footer"><Cancel id="publish-help">关闭</Cancel>
-      <a id="publish-link" className="btn btn-primary" target="_blank" rel="noopener noreferrer" hidden={!platform} href={platform?.upload}>{platform ? `打开${platform.name}发布页` : '打开平台发布页'}</a>
+      <button id="publish-link" type="button" className="btn btn-primary" hidden={!platform} disabled={registering} onClick={openPlatform}>{platform ? `打开${platform.name}发布页` : '打开平台发布页'}</button>
     </footer>
   </Modal>
 }
 
-export default function Dialogs({ dialog, setDialog, refresh, announce, request }) {
+export default function Dialogs({ dialog, setDialog, refresh, reportError, actionError, request }) {
   const { catalog, workById } = useDesk()
-  const props = { dialog, setDialog, refresh, announce, request }
+  const props = { dialog, setDialog, refresh, reportError, request }
   const work = catalog && dialog?.workId ? workById(dialog.workId) : null
   const task = dialog?.type === 'model' && catalog?.agentTasks?.find(item => item.id === dialog.id)
   let content = null
   switch (dialog?.type) {
-    case 'detail': content = work && <DetailDialog work={work} setDialog={setDialog} />; break
+    case 'detail': content = work && <DetailDialog work={work} setDialog={setDialog} actionError={actionError} />; break
     case 'plan': content = !!catalog?.works.length && <PlanDialog {...props} />; break
     case 'work': content = catalog && <WorkDialog {...props} />; break
     case 'enqueue': content = work && <EnqueueDialog work={work} {...props} />; break
@@ -162,7 +171,7 @@ export default function Dialogs({ dialog, setDialog, refresh, announce, request 
         content = <ModelDialog task={task} {...props} />
       }
       break
-    case 'publish': content = work && <PublishTarget work={work} setDialog={setDialog} announce={announce} />; break
+    case 'publish': content = work && <PublishTarget work={work} setDialog={setDialog} />; break
     case 'help': content = <PublishHelp {...props} />; break
   }
   const unavailable = Boolean(dialog && catalog && !content)

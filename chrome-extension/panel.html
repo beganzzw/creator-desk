@@ -3,17 +3,17 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>工作台发布助手</title>
+  <title>洞察发布助手</title>
   <link rel="stylesheet" href="panel.css">
   <script type="module" src="panel.js"></script>
 </head>
 <body>
   <header class="header">
-    <strong>工作台发布助手</strong>
+    <strong>洞察发布助手</strong>
     <a href="http://127.0.0.1:8789/#distribution" target="_blank" rel="noopener noreferrer">返回工作台</a>
   </header>
   <main>
-    <p id="empty">在工作台的作品行里点击平台「发布」，自动打开平台发布页并准备素材。</p>
+    <p id="empty" role="status" hidden></p>
     <div id="draft" hidden>
       <header class="work">
         <div class="work-tags"><span id="platform"></span><span id="status"></span></div>
@@ -23,7 +23,7 @@
 
       <section id="auto-box" hidden>
         <div class="auto-head">
-          <h2>自动准备（停在发布前）</h2>
+          <h2>自动准备</h2>
           <label class="toggle"><input id="auto-start" type="checkbox"><span>打开即填</span></label>
         </div>
         <div class="actions" id="page-actions">
@@ -35,7 +35,7 @@
           <li data-step="video"><i class="dot"></i><div><b>1. 上传成片</b><span>待开始</span></div></li>
           <li data-step="copy"><i class="dot"></i><div><b>2. 填写标题、正文与话题</b><span>待开始</span></div></li>
           <li data-step="cover"><i class="dot"></i><div><b>3. 封面与平台声明</b><span>待核对</span></div></li>
-          <li data-step="confirm"><i class="dot"></i><div><b>4. 你确认并点击平台「发布」</b><span>绝不代点最终发布</span></div></li>
+          <li data-step="confirm"><i class="dot"></i><div><b>4. 你确认并点击平台「发布」</b><span></span></div></li>
         </ol>
         <details class="manual-tools">
           <summary>分步控制与选项</summary>
@@ -68,19 +68,19 @@
       </section>
 
       <section id="receipt">
-        <div class="auto-head">
-          <h2>登记平台回执</h2>
-          <button id="fill-now" type="button" class="mini-btn">填入当前时间与链接</button>
-        </div>
-        <p class="help">你在平台点完最终「发布」后，点上方按钮快速填入时间，再保存同步回工作台。</p>
-        <form id="receipt-form">
-          <label>状态<select name="status" required><option value="">选择平台显示的状态</option><option value="queued">已提交待审核</option><option id="live-option" value="published">已发布</option></select></label>
-          <label>平台显示时间（北京时间）<input name="submittedAt" type="datetime-local" required></label>
-          <label>作品链接<input name="url" type="url" placeholder="https://" maxlength="2000"></label>
-          <label>发布账号<input name="account" maxlength="100"></label>
-          <button type="submit" class="primary">保存回执</button>
-          <p id="receipt-feedback" role="status" aria-live="polite" hidden></p>
-        </form>
+        <h2>后台回执核对</h2>
+        <p id="watch-feedback" role="status" aria-live="polite" hidden></p>
+        <details class="manual-tools">
+          <summary>手动补录（可选）</summary>
+          <form id="receipt-form">
+            <label>状态<select name="status" required><option value="">未选择</option><option value="queued">已提交待审核</option><option id="live-option" value="published">已发布</option></select></label>
+            <label>平台显示时间（北京时间）<input name="submittedAt" type="datetime-local" required></label>
+            <label>作品链接<input name="url" type="url" maxlength="2000"></label>
+            <label>发布账号<input name="account" maxlength="100"></label>
+            <button type="submit" class="primary">保存回执</button>
+            <p id="receipt-feedback" role="status" aria-live="polite" hidden></p>
+          </form>
+        </details>
       </section>
     </div>
   </main>

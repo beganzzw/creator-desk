@@ -28,7 +28,7 @@ export function cleanupTaskSpaces({ spaceId, receiptTask } = {}) {
 // Both phases share one child slot. Only the current child receives its phase's token.
 export function createAgentRunner({ db, workspace, address, now, nowMs = Date.now, spawnPi = spawnAgentPi, cleanupSpaces = cleanupTaskSpaces }) {
   const automatic = "json_extract(result_json, '$.autoStart') = 1"
-  const next = db.prepare(`SELECT id, result_json FROM agent_tasks WHERE status = 'queued' AND ${automatic} ORDER BY rowid LIMIT 1`)
+  const next = db.prepare(`SELECT id, result_json FROM agent_tasks WHERE mode = 'prepare' AND status = 'queued' AND ${automatic} ORDER BY rowid LIMIT 1`)
   const change = db.prepare(`UPDATE agent_tasks SET status = ?, updated_at = ?, result_json = json_set(result_json, '$.message', ?) WHERE id = ? AND status = ? AND ${automatic}`)
   const waiting = `status = 'awaiting_user' AND ${automatic}`
   const dueAt = "json_extract(result_json, '$.receiptNextCheckAt')"
@@ -84,6 +84,7 @@ export function createAgentRunner({ db, workspace, address, now, nowMs = Date.no
     const prompt = receipt ? `用 ${skill} 的配套 CLI show ${id}，仅在任务仍为 awaiting_user 时核对一次。
 只在同一登录 profile 中新开的独立核对页查看作品管理或公开作品页（新建空间名必须包含 receipt ${id}，并在 try ... finally 中调用 await space.finish({ keep: [] })）。绝不接管、刷新或操作正在编辑的页，不点击发布、投稿或预约，不编辑或上传。退出时只关闭本次新建的核对页，绝不关闭用户标签。
 ${platformHint}
+如 result.expectedAccount 有值，须从平台页面确认账号与其完全一致；无法确认或不一致就退出。
 核对同平台同账号的精确作品（以该平台实际展示的作品标识或独有内容匹配），读取平台显示的实际提交或发布时间并换算北京时间、实际状态及可见的作品公开链接。草稿、预定时间、相似标题和当前时间都不能作为证据。
 证据齐全才用配套 CLI complete ${id} --status <published|listed|queued> --time "YYYY-MM-DDTHH:mm" --account "<账号>" --message "<核对页来源、账号、作品匹配依据、平台显示的时间和状态>"，有可见的公开作品链接时加 --url。不要猜测。
 未取得证据、需登录、任务已结束或 CLI 拒绝时直接退出，不调用 fail 或其他写入，不绕开令牌和 CLI，不在会话内等待或重试。` : `按 ${skill} 的单任务自动启动流程，仅准备任务 ${id}。工作台已接单。先用配套 CLI show ${id} 核对 running 状态、素材与平台。

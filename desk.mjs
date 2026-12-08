@@ -14,7 +14,7 @@ const controlFile = controlPath(port)
 const logFile = join(directory, `desk-${port}.log`)
 
 const legacyService = Symbol('旧版工作台')
-const help = `自媒体工作台
+const help = `洞察
 
   creator-desk                  启动或复用工作台，在默认浏览器中打开
   creator-desk start            启动或复用工作台，在默认浏览器中打开
@@ -345,6 +345,6 @@ async function main([command = 'start', ...args]) {
 }
 
 main(process.argv.slice(2)).catch(error => {
-  console.error(`自媒体工作台：${error.message}`)
+  console.error(`洞察：${error.message}`)
   process.exitCode = 1
 })

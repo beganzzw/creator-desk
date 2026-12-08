@@ -3,6 +3,7 @@ import { CatalogContext, todayBeijing } from './shared'
 import Overview from './Overview'
 import { Distribution, Archive, Calendar, Review, AgentQueue } from './Views'
 import Dialogs from './Dialogs'
+import { registerPublishWatch } from '../chrome-extension/desk-api'
 
 const views = { overview: '总览', distribution: '发布计划', calendar: '日历', archive: '档案', review: '复盘', agent: 'Agent 队列' }
 const sections = { overview: Overview, distribution: Distribution, calendar: Calendar, archive: Archive, review: Review, agent: AgentQueue }
@@ -87,7 +88,7 @@ function ServiceVersion({ preserveEditingFocus }) {
   const version = value => /^\d/.test(value) ? `v${value}` : value
   return <div className="service-version" ref={container}>
     <button type="button" ref={trigger} className="light ok service-trigger" aria-expanded={open} aria-controls="service-version-panel"
-      title="查看服务版本与更新" onMouseDown={preserveEditingFocus} onClick={() => {
+      onMouseDown={preserveEditingFocus} onClick={() => {
         if (!open && !pending.current) void load()
         setOpen(!open)
       }}>
@@ -122,26 +123,17 @@ export default function Workbench() {
     return target
   }), [])
   const [heroWorkId, setHero] = useState('')
-  const [pulseMode, setPulse] = useState('xhs')
   const [calendarMonth, setCalendarMonth] = useState(todayBeijing)
-  const [notice, setNotice] = useState('')
+  const [actionError, reportError] = useState('')
   const [error, setError] = useState('')
   const [syncing, setSyncing] = useState(false)
-  const noticeTimer = useRef(null)
   const current = useRef(null)
   const generation = useRef(0)
   const nextFilter = useRef(null)
   const pending = useRef(new Set())
   const [pendingAgentActions, setPendingActions] = useState(new Set())
-  const announce = useCallback(message => {
-    clearTimeout(noticeTimer.current)
-    setNotice(message)
-    noticeTimer.current = setTimeout(() => setNotice(''), 4200)
-  }, [])
-
-  const refresh = useCallback(async ({ manual = false, quiet = false, saved } = {}) => {
+  const refresh = useCallback(async ({ quiet = false, saved } = {}) => {
     const serial = ++generation.current
-    const previous = current.current
     try {
       const updated = saved ?? await request('/api/catalog')
       if (serial !== generation.current) return
@@ -150,21 +142,16 @@ export default function Workbench() {
         current.current = updated
         setCatalog(updated)
       }
-      if (manual) {
-        const known = new Set(previous?.works.map(w => w.id))
-        const added = updated.works.filter(w => !known.has(w.id))
-        const summary = !previous ? '已读取作品目录' : added.length ? `新增 ${added.length} 件作品：${added.map(w => `《${w.title}》`).join('、')}` : '无新增作品'
-        announce(`${summary}。共 ${updated.works.length} 件作品。`)
-      }
     } catch (e) {
       if (serial !== generation.current) return
       if (!current.current) setError(e.message)
-      if (!quiet) announce(`同步失败：${e.message}`)
+      else if (!quiet) reportError(`同步失败：${e.message}`)
     }
-  }, [announce])
+  }, [])
 
   useEffect(() => {
     function navigate() {
+      reportError('')
       const name = location.hash.slice(1)
       setView(Object.hasOwn(views, name) ? name : 'overview')
       setFilter(nextFilter.current || {})
@@ -177,7 +164,7 @@ export default function Workbench() {
     void refresh()
     if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {})
     window.addEventListener('hashchange', navigate)
-    return () => { window.removeEventListener('hashchange', navigate); clearTimeout(noticeTimer.current); generation.current++ }
+    return () => { window.removeEventListener('hashchange', navigate); generation.current++ }
   }, [refresh])
 
   useEffect(() => {
@@ -205,34 +192,71 @@ export default function Workbench() {
   }, [view, dialog, syncing, refresh])
 
   useEffect(() => {
-    const opened = () => setDialog(previous => previous?.type === 'publish' ? null : previous)
-    const saved = () => refresh()
-    const feedback = event => { if (!['detail','publish'].includes(dialog?.type) && typeof event.detail === 'string') announce(event.detail) }
+    let launch
+    function captureLaunch(event) {
+      const button = event.target.closest?.('button[data-launch][data-channel]')
+      if (!event.isTrusted || !button || button.disabled) return
+      // v1.1 claims the click at document capture, then emits a bare success event.
+      // Keep its request unambiguous if a second platform is clicked before the reply.
+      if (launch?.event.defaultPrevented) {
+        event.preventDefault()
+        event.stopPropagation()
+        return
+      }
+      reportError('')
+      launch = { event, workId: button.dataset.launch, platform: button.dataset.channel }
+    }
+    function opened(event) {
+      const target = event.detail ?? (launch?.event.defaultPrevented && launch)
+      launch = null
+      if (!target?.workId || !target.platform) return
+      setDialog(previous => previous?.type === 'publish' && previous.workId === target.workId ? null : previous)
+      // v1.2 already registered in the worker, even if Chrome couldn't show its panel.
+      if (target.watch && !target.watch.watching) reportError(target.watch.message)
+      if (!target.watch) void registerPublishWatch('', target).then(result => {
+        if (!result.watching) reportError(result.message)
+        document.dispatchEvent(new CustomEvent('desk:watch-feedback', { detail: result.message }))
+      })
+    }
+    function finishLaunch(event) {
+      if (launch?.event.defaultPrevented && typeof event.detail === 'string') reportError(event.detail)
+      launch = null
+    }
+    window.addEventListener('click', captureLaunch, true)
     document.addEventListener('desk:publish-opened', opened)
+    document.addEventListener('desk:publish-feedback', finishLaunch)
+    return () => {
+      window.removeEventListener('click', captureLaunch, true)
+      document.removeEventListener('desk:publish-opened', opened)
+      document.removeEventListener('desk:publish-feedback', finishLaunch)
+    }
+  }, [setDialog])
+
+  useEffect(() => {
+    const saved = () => refresh()
     document.addEventListener('desk:receipt-saved', saved)
-    document.addEventListener('desk:publish-feedback', feedback)
-    return () => { document.removeEventListener('desk:publish-opened', opened); document.removeEventListener('desk:receipt-saved', saved); document.removeEventListener('desk:publish-feedback', feedback) }
-  }, [refresh, dialog, announce])
+    return () => document.removeEventListener('desk:receipt-saved', saved)
+  }, [refresh])
 
   function go(name, filters) {
     if (location.hash === `#${name}`) setFilter(filters)
     else { nextFilter.current = filters; location.hash = name }
   }
-  async function act(id, path, params, message) {
+  async function act(id, path, params) {
     if (pending.current.has(id)) return
     pending.current.add(id)
     setPendingActions(new Set(pending.current))
     try {
       const result = await request(path, { id, ...params })
       await refresh({ saved: result.catalog })
-      announce(message)
     }
-    catch (e) { announce(e.message) }
+    catch (e) { reportError(e.message) }
     finally { pending.current.delete(id); setPendingActions(new Set(pending.current)) }
   }
   async function click(event) {
     const button = event.target.closest?.('button')
     if (!button || event.defaultPrevented || button.disabled || !catalog) return
+    reportError('')
     const data = button.dataset
     if (data.close) setDialog(null)
     else if (data.work) setDialog({ type: 'detail', workId: data.work })
@@ -242,18 +266,17 @@ export default function Workbench() {
     else if (data.launch) setDialog({ type: 'help', workId: data.launch, platformId: data.channel })
     else if (data.agentPick) setDialog({ type: 'enqueue', workId: data.agentPick })
     else if (data.agentModel) setDialog({ type: 'model', id: data.agentModel })
-    else if (data.agentStart) await act(data.agentStart, '/api/agent/start', {}, '已请求启动 Agent')
-    else if (data.agentResume) await act(data.agentResume, '/api/agent/resume', {}, '已请求 Agent 继续填写')
-    else if (data.agentCancel) await act(data.agentCancel, '/api/agent/tasks/update', { status: 'cancelled', message: '用户在工作台取消任务' }, '已取消该 Agent 任务')
-    else if (data.agentRemove) await act(data.agentRemove, '/api/agent/tasks/remove', {}, '已移出任务记录')
+    else if (data.agentStart) await act(data.agentStart, '/api/agent/start', {})
+    else if (data.agentResume) await act(data.agentResume, '/api/agent/resume', {})
+    else if (data.agentCancel) await act(data.agentCancel, '/api/agent/tasks/update', { status: 'cancelled', message: '用户在工作台取消任务' })
+    else if (data.agentRemove) await act(data.agentRemove, '/api/agent/tasks/remove', {})
     else if (data.hero) setHero(data.hero)
-    else if (data.pulse) setPulse(data.pulse)
     else if (data.goto) go(data.goto, data.gotoStatus ? { status: data.gotoStatus } : {})
     else if (data.platform) go('distribution', { platform: data.platform })
     else if ('copyAgentPrompt' in data || data.copy) {
       const text = data.copy ? catalog.works.find(w => w.id === data.copyWork)?.channels[data.copy]?.copyText : document.getElementById('agent-prompt-code')?.textContent
-      try { await navigator.clipboard.writeText(text || ''); announce(data.copy ? '文案已复制' : '已复制手动处理的备用指令') }
-      catch { announce('无法访问剪贴板，请手动复制') }
+      try { await navigator.clipboard.writeText(text || '') }
+      catch { reportError('无法访问剪贴板。') }
     }
   }
   function preserveEditingFocus(event) {
@@ -263,7 +286,8 @@ export default function Workbench() {
   }
   async function syncManually() {
     setSyncing(true)
-    try { await refresh({ manual: true }) }
+    reportError('')
+    try { await refresh() }
     finally { setSyncing(false) }
   }
   const count = catalog?.agentTasks?.filter(t => activeStatuses.has(t.status)).length || 0
@@ -282,9 +306,8 @@ export default function Workbench() {
                     <path d="M4 19V9 M10 19V5 M16 19v-7 M21 19v-4" />
                   </svg>
                 </span>
-                <span className="brand-name">自媒体工作台</span>
+                <span className="brand-name">洞察</span>
               </a>
-              <span className="brand-tag">内容与多平台分发</span>
             </div>
             <nav className="nav-pills" aria-label="工作台导航">
               {Object.entries(views).map(([name, label]) => (
@@ -311,16 +334,16 @@ export default function Workbench() {
           </header>
           <main id="main" tabIndex={-1}>
             <div id="content" className="content">
+              {actionError && <p className="form-error" role="alert">{actionError}</p>}
               {catalog ? (
                 <Section catalog={catalog} filter={filter} setFilter={setFilter} calendarMonth={calendarMonth}
-                  setCalendarMonth={setCalendarMonth} heroWorkId={heroWorkId} pulseMode={pulseMode}
+                  setCalendarMonth={setCalendarMonth} heroWorkId={heroWorkId}
                   pendingAgentActions={pendingAgentActions} request={request} refresh={refresh} preserveEditingFocus={preserveEditingFocus} />
               ) : <p className="empty-state">{error || '正在读取工作区记录…'}</p>}
             </div>
           </main>
         </div>
-        {catalog && <Dialogs dialog={dialog} setDialog={setDialog} refresh={refresh} announce={announce} request={request} />}
-        <div id="notice" className="toast" role="status" aria-live="polite" hidden={!notice}>{notice}</div>
+        {catalog && <Dialogs dialog={dialog} setDialog={setDialog} refresh={refresh} actionError={actionError} reportError={reportError} request={request} />}
       </div>
     </CatalogContext.Provider>
   )

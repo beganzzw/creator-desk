@@ -9,7 +9,7 @@ const watching = { taskId: 'task-a', status: 'awaiting_user', watching: true, me
 test('worker opens or reuses the platform before registering and records both outcomes', async t => {
   const records = {}
   let listener, tabOpen = false, createFails = false, panelFails = false, blocked = false
-  let response = watching
+  let response = watching, materialKey = 'first'
   const operations = []
   const event = { addListener() {} }
   const session = { get: async () => records, set: async items => Object.assign(records, items) }
@@ -21,7 +21,7 @@ test('worker opens or reuses the platform before registering and records both ou
       return Response.json(response)
     }
     assert.equal(url, `${deskOrigin}/api/publish?workId=work-a&platform=xhs`)
-    return Response.json({ platform: { name: '小红书', upload }, blocked: blocked && '已有发布记录。' })
+    return Response.json({ materialKey, platform: { name: '小红书', upload }, blocked: blocked && '已有发布记录。' })
   })
   globalThis.chrome = {
     runtime: { onInstalled: event, onStartup: event, onMessage: { addListener(fn) { listener = fn } } },
@@ -54,6 +54,11 @@ test('worker opens or reuses the platform before registering and records both ou
   assert.deepEqual(operations.splice(0), ['reuse', 'watch'])
   assert.equal(records[slot(7)].freshTab, false)
   assert.equal(records[slot(7)].watch.message, response.message)
+  materialKey = 'edited'
+  assert.equal((await open()).ok, true)
+  assert.deepEqual(operations.splice(0), ['create', 'watch'])
+  assert.equal(records[slot(7)].materialKey, 'edited')
+  assert.equal(records[slot(7)].freshTab, true)
   tabOpen = false
   panelFails = true
   const fallback = await open()

@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react'
-import { stickerCheckedTime, useDesk } from './shared'
+import React from 'react'
+import * as Select from '@radix-ui/react-select'
+import { StickerListingLink, stickerCheckedTime, useDesk } from './shared'
 
 export function PageHead({ title, actions }) {
   return <header className="page-head">
@@ -20,89 +21,73 @@ export function Action({ className = 'text-button', ...props }) {
   return <button type="button" className={className} {...props} />
 }
 
-function StickerChanges({ changes, currentRun }) {
-  const { catalog } = useDesk()
-  const describe = change => `${change.title}（${catalog.states[change.from] ?? change.from} → ${catalog.states[change.to] ?? change.to}）`
-  const label = currentRun ? '本次变化' : '最近变化'
-  if (changes.length === 1) return <p>{label} · {describe(changes[0])}</p>
-  return <details><summary>{label} {changes.length} 条 · {describe(changes[0])}</summary>
-    <ul>{changes.map(change => <li key={`${change.workId}-${change.checkedAt}`}>{describe(change)} · {stickerCheckedTime(change.checkedAt)}</li>)}</ul>
-  </details>
+export function StickerChanges({ changes }) {
+  const { catalog, workById } = useDesk()
+  return <ul className="sticker-change-list">{changes.map(change => {
+    const checkedAt = stickerCheckedTime(change.checkedAt)
+    return <li key={change.id ?? `${change.workId}-${change.checkedAt}`}>
+      <strong>{change.title}</strong>
+      <span>{catalog.states[change.from] ?? change.from} → {catalog.states[change.to] ?? change.to}
+        {change.to === 'approved' && <> <StickerListingLink work={workById(change.workId)} /></>}
+      </span>
+      {checkedAt && <time dateTime={change.checkedAt}>核对时间 {checkedAt}（北京时间）</time>}
+    </li>
+  })}</ul>
 }
 
-export function StickerSync({ albumCount, request, refresh, preserveEditingFocus }) {
-  const [command, setCommand] = useState({})
-  const [job, setJob] = useState(null)
-  const [busy, setBusy] = useState(true)
-  const [readError, setReadError] = useState('')
-
-  useEffect(() => {
-    const controller = new AbortController()
-    let timer
-    let polls = 0
-    let sawRunning = false
-    async function update(action) {
-      try {
-        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20000)])
-        const snapshot = await request('/api/sticker-sync', action ? { action } : undefined, signal)
-        if (controller.signal.aborted) return
-        if (!['idle', 'running', 'awaiting_login', 'done', 'failed'].includes(snapshot?.status)) {
-          throw new Error('工作台返回了无法识别的任务状态。')
-        }
-        setJob(snapshot)
-        if (snapshot.status === 'running') {
-          sawRunning = true
-          if (polls < 30) {
-            polls++
-            timer = setTimeout(() => update(), 2000)
-            return
-          }
-        } else if (command.userInitiated || sawRunning) {
-          await refresh()
-        }
-      } catch (error) {
-        if (controller.signal.aborted) return
-        setReadError(`暂时无法确认同步状态。${error.message}`)
-      }
-      if (!controller.signal.aborted) setBusy(false)
-    }
-    void update(command.action)
-    return () => { controller.abort(); clearTimeout(timer) }
-  }, [command, request, refresh])
-
+export function stickerSyncSummary(stickerSync) {
+  const { job, readError } = stickerSync ?? {}
+  const checkedAt = stickerCheckedTime(job?.lastCheckedAt)
   const login = job?.status === 'awaiting_login'
   const running = job?.status === 'running'
-  const terminal = job?.status === 'done' || job?.status === 'failed'
-  const changedCount = job?.report?.changed
-  const changes = (job?.changes ?? []).slice(0, changedCount ?? 3)
-  const checkedAt = stickerCheckedTime(job?.lastCheckedAt)
-  const label = readError || (running && !busy) ? '查看同步状态' : login ? '登录后继续同步' : running ? '正在同步…' : '同步平台状态'
-  function activate() {
-    if (busy) return
-    const action = readError || running ? undefined : login ? 'resume' : 'start'
-    setBusy(true)
-    setCommand({ action, userInitiated: true })
-    setReadError('')
+  const report = job?.report
+  let status = job?.message
+  if (login) {
+    status = ['待登录', job.login?.account, job.login?.taskSpaceId && `浏览器空间 #${job.login.taskSpaceId}`, job.login?.pageLabel].filter(Boolean).join(' · ')
+  } else if (running) {
+    status = job.message || '正在核对微信表情专辑…'
+  } else if (job?.status === 'failed') {
+    status = job.message || '同步失败'
+  } else if (job?.status === 'done' && report?.checked > 0 && !report.skipped && !report.unbound) {
+    status = `已核对 ${report.checked} 张专辑`
+  } else if (!job && !readError) {
+    status = '正在读取平台状态…'
   }
-  return <section className="sticker-sync" aria-label="微信表情状态同步">
-    <div className="sticker-sync-controls">
-      <Action className="btn btn-soft btn-sm" aria-disabled={busy} onMouseDown={preserveEditingFocus} onClick={activate}>{label}</Action>
-      <span>已登记 {albumCount} 张专辑</span>
-    </div>
-    <div className="sticker-sync-result" role="status">
-      {readError || <>{login ? ['待登录', job.login?.account, job.login?.taskSpaceId && `浏览器空间 #${job.login.taskSpaceId}`, job.login?.pageLabel].filter(Boolean).join(' · ') : job?.message}
-        {checkedAt && <span> · 最近核对 {checkedAt}</span>}
-        {terminal && changes.length > 0 && <StickerChanges changes={changes} currentRun={changedCount === changes.length} />}
-      </>}
-    </div>
-  </section>
+  return { checkedAt, login, running, status, readOnly: Boolean(readError) || running }
+}
+
+export function StickerSyncControl({ stickerSync, preserveEditingFocus }) {
+  const { job, pending, readError, actionError, run, reload } = stickerSync ?? {}
+  const { checkedAt, login, status, readOnly } = stickerSyncSummary(stickerSync)
+  const meta = readError || actionError || (login || job?.status === 'running' || job?.status === 'failed' ? status : checkedAt ? `最近核对 ${checkedAt}` : '')
+  return <div className="sticker-sync-control">
+    {meta && <span className={readError || actionError || job?.status === 'failed' ? 'form-error' : 'work-sub'} role={readError || actionError ? 'alert' : 'status'}>{meta}</span>}
+    <Action className="btn btn-pill" disabled={pending || (!job && !readError)} onMouseDown={preserveEditingFocus}
+      onClick={() => readOnly ? reload() : run(login ? 'resume' : 'start')}>
+      {readOnly ? '查看同步状态' : login ? '登录后继续同步' : '同步平台状态'}
+    </Action>
+  </div>
 }
 
 export function FilterSelect({ name, label, choices, filter, setFilter }) {
-  return <select className="filter-select" aria-label={label} data-filter={name}
-    value={filter[name] ?? ''} onChange={event => setFilter({ ...filter, [name]: event.target.value })}>
-    {choices.map(([value, text]) => <option key={value} value={value}>{text}</option>)}
-  </select>
+  const value = filter[name] ?? ''
+  // Radix reserves the empty string. Prefix every value so series names cannot collide.
+  return <Select.Root value={`:${value}`} onValueChange={item => setFilter({ ...filter, [name]: item.slice(1) })}>
+    <Select.Trigger className="filter-select filter-select-trigger" aria-label={label} data-filter={name}>
+      <Select.Value>{choices.find(([key]) => key === value)?.[1] ?? value}</Select.Value>
+      <Select.Icon aria-hidden="true">▾</Select.Icon>
+    </Select.Trigger>
+    <Select.Portal>
+      <Select.Content className="filter-select-content" position="popper" sideOffset={4} collisionPadding={8} aria-label={label}>
+        <Select.Viewport>
+          {choices.map(([key, text]) => <Select.Item className="filter-select-item" key={key} value={`:${key}`}>
+            <Select.ItemText>{text}</Select.ItemText>
+            <Select.ItemIndicator aria-hidden="true">✓</Select.ItemIndicator>
+          </Select.Item>)}
+        </Select.Viewport>
+      </Select.Content>
+    </Select.Portal>
+  </Select.Root>
 }
 
 export function MiniCover({ work, fallback, hidePlaceholder = true }) {

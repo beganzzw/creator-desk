@@ -36,9 +36,14 @@ export async function ensureFrontend(app) {
 
   const manifest = JSON.parse(await readFile(join(app, 'package.json'), 'utf8'))
   const require = createRequire(join(app, 'package.json'))
-  const inputs = manifest.files.filter(file => /^(pages\/|ui\/|style\.css$)/.test(file) || file === 'chrome-extension/desk-api.js' || file === 'traffic-metrics.mjs')
+  const inputs = manifest.files.filter(file => /^(pages\/|ui\/|style\.css$)/.test(file) || file === 'chrome-extension/desk-api.js' || file === 'traffic-metrics.mjs' || file === 'work-editions.mjs')
   const files = await Promise.all(inputs.map(async file => [file, await readFile(join(app, file))]))
-  const packages = Object.keys(manifest.dependencies).map(name => [name, dirname(require.resolve(`${name}/package.json`))])
+  // A package can expose its entry point while keeping package.json private via exports.
+  const packages = Object.keys(manifest.dependencies).map(name => {
+    const root = require.resolve.paths(name)?.map(base => join(base, name)).find(path => existsSync(join(path, 'package.json')))
+    if (!root) throw new Error(`缺少前端依赖 ${name}`)
+    return [name, root]
+  })
   const hash = createHash('sha256').update(JSON.stringify([app, process.version, process.platform, process.arch, manifest.version, packages]))
   hash.update(await readFile(import.meta.filename))
   for (const [file, contents] of files) hash.update(file).update('\0').update(contents)
@@ -59,6 +64,7 @@ export async function ensureFrontend(app) {
     let cli = require.resolve('next/dist/bin/next')
     for (const [name, path] of packages) {
       const target = join(project, 'node_modules', name)
+      await mkdir(dirname(target), { recursive: true })
       if (name === 'next' && isAbsolute(relative(await realpath(project), path))) {
         // Webpack constructs its client entry relative to the project. On Windows
         // a relative path cannot span volumes, including through an npm junction.

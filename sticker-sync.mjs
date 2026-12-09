@@ -4,12 +4,13 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { pathToFileURL } from 'node:url'
 import { app } from './runtime-paths.mjs'
+import { verifiedManageUrl } from './scripts/sticker-albums.mjs'
 
 const sixHours = 6 * 60 * 60_000
-const pending = new Set(['uploaded', 'queued', 'review'])
-const rank = new Map(['pending', 'prepared', 'planned', 'uploaded', 'queued', 'review', 'listed'].map((s, i) => [s, i]))
+const pending = new Set(['uploaded', 'queued', 'review', 'approved'])
+const rank = new Map(['pending', 'prepared', 'planned', 'uploaded', 'queued', 'review', 'approved', 'listed'].map((s, i) => [s, i]))
 const runFile = promisify(execFile)
-const labels = { queued: '待审核', review: '审核中', listed: '已上架' }
+const labels = { queued: '待审核', review: '审核中', approved: '审核通过', listed: '已上架' }
 const text = (s, max = 200) => typeof s === 'string' && s.trim().length <= max ? s.trim() : ''
 
 // Date precision comes from the platform. A date-only value stays date-only.
@@ -49,8 +50,23 @@ function initialState() {
   return { status: 'idle', mode: null, lastCheckedAt: null, message: '', changes: [], login: null, version: '0', nextAt: 0, report: null }
 }
 
-function publicState({ status, mode, lastCheckedAt, message, changes, login, version, report }) {
-  return { status, mode, lastCheckedAt, message, changes, login, version, report }
+// Older versions kept at most 50 changes, newest first. A later zero-change
+// check leaves that list intact. Its newest timestamp still identifies a batch.
+function legacyReminderChanges(state) {
+  const history = state.changes
+  if (!Array.isArray(history) || !history.length) return []
+  const count = state.run?.changed ?? (state.status === 'done' ? state.report?.changed : 0)
+  const batch = Number.isSafeInteger(count) && count > 0 ? history.slice(0, count) :
+    history.filter(change => change?.checkedAt === history[0]?.checkedAt)
+  const seen = new Set()
+  return batch.filter(change => {
+    if (!change || typeof change.workId !== 'string' || !change.workId.trim() || seen.has(change.workId) ||
+        typeof change.title !== 'string' || !change.title.trim() || typeof change.checkedAt !== 'string' ||
+        !Number.isFinite(Date.parse(change.checkedAt)) || !rank.has(change.from) || typeof change.to !== 'string' ||
+        !Object.hasOwn(labels, change.to) || rank.get(change.from) >= rank.get(change.to)) return false
+    seen.add(change.workId)
+    return true
+  }).reverse()
 }
 
 export function createStickerSync({ db, catalog, stickerPlans, hasTask, probe = readPlatform, now = Date.now }) {
@@ -62,6 +78,25 @@ export function createStickerSync({ db, catalog, stickerPlans, hasTask, probe = 
   const putSource = db.prepare('INSERT INTO sticker_sync_sources VALUES (?, ?) ON CONFLICT(work_id) DO UPDATE SET payload = excluded.payload')
   const records = () => sources.all().map(row => JSON.parse(row.payload))
   const read = () => JSON.parse(getState.get()?.payload || 'null') ?? initialState()
+  // Table creation and backfill commit together, including an empty migration.
+  const insertReminder = atomic(() => {
+    const exists = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sticker_reminders'").get()
+    db.exec(`CREATE TABLE IF NOT EXISTS sticker_reminders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, work_id TEXT NOT NULL, title TEXT NOT NULL,
+      from_status TEXT NOT NULL, to_status TEXT NOT NULL, checked_at TEXT NOT NULL,
+      unread INTEGER NOT NULL DEFAULT 1 CHECK(unread IN (0, 1)));
+      CREATE INDEX IF NOT EXISTS sticker_reminders_unread ON sticker_reminders(id) WHERE unread = 1`)
+    const insert = db.prepare(`INSERT INTO sticker_reminders (work_id, title, from_status, to_status, checked_at)
+      VALUES (?, ?, ?, ?, ?)`)
+    if (!exists) {
+      for (const change of legacyReminderChanges(read())) insert.run(change.workId, change.title, change.from, change.to, change.checkedAt)
+    }
+    return insert
+  })
+  const unreadCount = db.prepare('SELECT count(*) AS count FROM sticker_reminders WHERE unread = 1')
+  const unreadItems = db.prepare(`SELECT id, work_id AS workId, title, from_status AS "from", to_status AS "to", checked_at AS checkedAt
+    FROM sticker_reminders WHERE unread = 1 ORDER BY id DESC LIMIT 50`)
+  const markRead = db.prepare(`UPDATE sticker_reminders SET unread = 0 WHERE unread = 1 AND id IN (SELECT value FROM json_each(?))`)
   let timer
   let stopped = false
   let inFlight = false
@@ -71,8 +106,22 @@ export function createStickerSync({ db, catalog, stickerPlans, hasTask, probe = 
     putState.run(JSON.stringify(state))
   }
 
-  function atomic(fn) {
-    db.exec('BEGIN IMMEDIATE')
+  function publicState({ status, mode, lastCheckedAt, message, changes, login, version, report }) {
+    const reminders = { unreadCount: unreadCount.get().count, items: unreadItems.all().map(row => ({ ...row })) }
+    return { status, mode, lastCheckedAt, message, changes, login, version, report, reminders }
+  }
+
+  function acknowledge(ids) {
+    if (!Array.isArray(ids) || !ids.every(id => Number.isSafeInteger(id) && id > 0)) return { error: '请提交已展示提醒的正整数 ID 数组。' }
+    return atomic(() => {
+      const state = read()
+      if (markRead.run(JSON.stringify(ids)).changes) save(state)
+      return publicState(state)
+    })
+  }
+
+  function atomic(fn, readOnly = false) {
+    db.exec(readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE')
     try {
       const result = fn()
       db.exec('COMMIT')
@@ -87,18 +136,19 @@ export function createStickerSync({ db, catalog, stickerPlans, hasTask, probe = 
     const locals = new Map(plans.filter(p => p.platform === 'stickers').map(p => [p.workId, p]))
     for (const record of records()) {
       const work = works.get(record.workId)
-      if (!work || work.title !== record.title) continue
+      if (!work || work.title !== record.title || !Object.hasOwn(labels, record.status)) continue
       const channel = work.channels.stickers ?? {}
       const local = locals.get(work.id)
-      const originalPlan = local?.status === record.planStatus && (local?.stickerRevision || '') === record.planRevision
+      const originalPlan = local?.status === record.planStatus && (local?.stickerRevision || '') === (record.planRevision || '')
       if ((local?.account && local.account !== record.account) || (channel.account && channel.account !== record.account) ||
+          rank.get(channel.status) > rank.get(record.status) || rank.get(local?.status) > rank.get(record.status) ||
           (channel.status && channel.status !== record.baseStatus && channel.status !== record.status) ||
           (local && local.status !== record.status && !originalPlan) || !datesAgree(channel.publishedAt, record.publishedAt) ||
           !datesAgree(local?.publishedAt, record.publishedAt)) continue
-      const note = channel.note?.replace(/^(?:已上传[^·]*|待审核|审核中|已上架)(?=\s*·)/, labels[record.status] + ' ')
+      const note = channel.note?.replace(/^(?:已上传[^·]*|待审核|审核中|审核通过(?:\s*·\s*待上架)?|已上架)\s*(?=·)/, labels[record.status] + ' ')
       work.channels.stickers = { ...channel, status: record.status, account: record.account,
         publishedAt: record.publishedAt || channel.publishedAt || '', ...(note ? { note } : {}),
-        stickerSync: record, receiptEvidence: `微信表情开放平台「我的表情」 · ${record.account} · ${record.title} · ${labels[record.status]}` }
+        stickerSync: { ...record, manageUrl: verifiedManageUrl(record.manageUrl) }, receiptEvidence: `微信表情开放平台「我的表情」 · ${record.account} · ${record.title} · ${labels[record.status]}` }
     }
   }
 
@@ -150,19 +200,21 @@ export function createStickerSync({ db, catalog, stickerPlans, hasTask, probe = 
       }
       const album = matches[0]
       const status = album.status
-      if ((album.account && album.account !== account) || !Object.hasOwn(labels, status) || !rank.has(channel.status) ||
+      if ((album.account && album.account !== account) || typeof status !== 'string' || !Object.hasOwn(labels, status) || !rank.has(channel.status) ||
           rank.get(status) < rank.get(channel.status) || (binding && rank.get(status) < rank.get(binding.status))) continue
       // A previously registered submission may progress. Superseding edits take precedence until the platform agrees.
       if (plan && status !== channel.status && (!pending.has(channel.status) || (binding && !channel.stickerSync))) continue
       const publishedAt = status === 'listed' ? releaseDate(album.publishedAt) : ''
       if ((album.publishedAt && !publishedAt) || !datesAgree(channel.publishedAt, publishedAt) || !datesAgree(binding?.publishedAt, publishedAt)) continue
       const record = { workId: item.workId, title: item.title, account, status, checkedAt, lastUpdated: text(album.lastUpdated) || null,
+        manageUrl: verifiedManageUrl(album.manageUrl) || verifiedManageUrl(binding?.manageUrl),
         boundAt: binding?.boundAt || checkedAt, accountSource: binding?.accountSource || (channel.configuredAccount ? 'workspace' : 'local_plan'),
         match: 'account_exact_unique_title', planStatus: plan?.status || null, planRevision: plan?.stickerRevision || '',
         baseStatus: channel.stickerSync?.baseStatus || channel.sourceStatus || channel.status,
         publishedAt: [publishedAt, channel.publishedAt, binding?.publishedAt].filter(Boolean).sort((a, b) => b.length - a.length)[0] || '' }
       putSource.run(item.workId, JSON.stringify(record))
-      if (status !== channel.status) {
+      if (status !== channel.status && status !== binding?.status) {
+        insertReminder.run(item.workId, item.title, channel.status, status, checkedAt)
         state.run.changed++
         state.changes.unshift({ workId: item.workId, title: item.title, from: channel.status, to: status, checkedAt })
       }
@@ -213,7 +265,7 @@ export function createStickerSync({ db, catalog, stickerPlans, hasTask, probe = 
             state.run.checked += checked
             state.run.skipped += currentGroup.items.length - checked
             if (reply.complete !== true) state.run.partial++
-            state.lastCheckedAt = checkedAt
+            if (checked > 0) state.lastCheckedAt = checkedAt
           } else if (reply?.status === 'login_required') {
             // All groups use this browser profile. One explicit manual start can open a login page.
             state.run.loginRequired = true
@@ -275,7 +327,7 @@ export function createStickerSync({ db, catalog, stickerPlans, hasTask, probe = 
       }
       if (state.status === 'running') finish(state, 'failed', '上次核对已中断，可重新核对。')
       if (stopped || (mode === 'automatic' && (state.nextAt > now() || state.status === 'awaiting_login'))) return publicState(state)
-      if (action === 'resume' && state.status !== 'awaiting_login') return { error: '当前没有等待登录的专辑核对。' }
+      if (action === 'resume' && state.status !== 'awaiting_login') return { ...publicState(state), error: '当前没有等待登录的专辑核对。' }
       if (action !== 'resume' && state.status === 'awaiting_login') return publicState(state)
       if (action !== 'resume') {
         const { groups, skipped, unbound } = groupsFor(mode)
@@ -305,7 +357,7 @@ export function createStickerSync({ db, catalog, stickerPlans, hasTask, probe = 
   }
 
   return {
-    applySources, state: () => publicState(read()), request,
+    applySources, acknowledge, state: () => atomic(() => publicState(read()), true), request,
     active() {
       const state = read()
       return inFlight || (state.status === 'running' && state.run.leaseUntil > now())

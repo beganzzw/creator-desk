@@ -4,6 +4,7 @@
  * for the caller's independent title check. Honor skipped[].workId during that check.
  * Account mode throws if any page, row, identity or terminal condition cannot be verified.
  */
+import { readerReason } from './traffic-reader-errors.mjs'
 import { readXhsDetails } from './traffic-xhs-details.mjs'
 import { readDouyinDetails } from './traffic-douyin-details.mjs'
 
@@ -52,6 +53,7 @@ async function readApi({ platform, entry, pageNumber, timeout = 10000 }) {
   try {
     const response = await fetch(url, { credentials: 'include', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(timeout) })
     if (response.status === 401) return { error: 'login_required' }
+    if (response.status === 403) return { error: 'permission_denied' }
     if (!response.ok) return { error: invalid }
     const x = await response.json()
     const code = platform === 'douyin' ? x.status_code : x.code
@@ -78,7 +80,7 @@ async function readApi({ platform, entry, pageNumber, timeout = 10000 }) {
     const follower = platform === 'douyin' && Number.isSafeInteger(user.follower_count) && user.follower_count >= 0
       ? { total: user.follower_count, capturedAt: new Date().toISOString(), source: '抖音创作者中心 · 账号信息 follower_count' } : null
     return { id: String(id), name: name.trim(), ...(follower && { follower }) }
-  } catch { return { error: invalid } }
+  } catch (e) { return { error: e.name === 'TimeoutError' ? 'browser_timeout' : invalid } }
 }
 
 // Capture and move within the same verified work list. 'advance' checks the visible IDs
@@ -158,7 +160,8 @@ function creatorList({ platform, entry, advance }) {
 async function checked(page, ctx, fn, arg) {
   const state = await page.evaluate(fn, arg)
   if (state?.error) {
-    const route = await page.evaluate(routeState, ctx)
+    let route
+    try { route = await page.evaluate(routeState, ctx) } catch { /* Keep the original reader failure. */ }
     fail(route === 'login_required' ? route : state.error)
   }
   return state
@@ -343,6 +346,6 @@ export async function readDomestic(page, { platform, mode, works = [], account }
     return { account: identity.name, accountId: identity.id, complete: full, rows: [...rows.values()], skipped }
   } catch (e) {
     if (e instanceof ReadError) throw e
-    fail('creator_read_failed')
+    fail(readerReason(e))
   }
 }

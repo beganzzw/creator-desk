@@ -1,5 +1,6 @@
 import React from 'react'
-import { BarSvg, Cover, Logo, WorkChannelPills, WorkProgressTag, useDesk } from './shared'
+import { editionForPlatform } from '../work-editions.mjs'
+import { BarSvg, Cover, Logo, StickerListingLink, WorkChannelPills, PlanProgress, useDesk } from './shared'
 import AudienceCards from './AudienceCards'
 
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
@@ -25,6 +26,7 @@ function HeroPublishButton({ work, ready }) {
   if (work.deliveryStage === 'review') {
     return <button type="button" className="btn btn-primary btn-sm" data-work={work.id}>查看审看版</button>
   }
+  if (!ready.length && work.channels.stickers?.status === 'approved') return <StickerListingLink work={work} className="btn btn-primary btn-sm" />
   if (ready.length === 1) {
     const { id } = ready[0]
     return <button type="button" className="btn btn-primary btn-sm" data-launch={work.id} data-channel={id}>发布到 {platform(id).name}</button>
@@ -51,6 +53,7 @@ function HeroCard({ catalog, heroWorkId }) {
   let badge = queued ? `${queued} 项待审核` : '准备中'
   if (reviewing) badge = '待审看'
   else if (awaitingRelease) badge = `${ready.length} 平台待发`
+  else if (work.channels.stickers?.status === 'approved') badge = '待上架'
   else if (published) badge = `${published}/${entries.length} 平台已发`
 
   const cover = portraitCover(work)
@@ -93,7 +96,7 @@ function HeroCard({ catalog, heroWorkId }) {
             const firstNumber = Object.entries(metrics ?? {}).find(([, value]) => typeof value === 'number')
             const detail = firstNumber ? `${number.format(firstNumber[1])} ${firstNumber[0].replace(/数|次数/, '')}` : catalog.states[channel.status] ?? channel.status
             const isReady = !reviewing && !publishBlocked.has(channel.status)
-            const attrs = isReady ? { 'data-launch': work.id, 'data-channel': id } : { 'data-work': work.id }
+            const attrs = isReady ? { 'data-launch': work.id, 'data-channel': id } : { 'data-work': work.id, 'data-edition': editionForPlatform(id) }
             return (
               <button key={id} type="button" className={`pl${live.has(channel.status) ? ' is-live' : isReady ? ' is-ready' : ''}`} {...attrs}>
                 <Logo id={id} small /><b>{name}</b><small>{detail}</small>
@@ -140,7 +143,7 @@ function OverviewWorksCard({ catalog }) {
                       {work.cover ? <Cover work={work} className="mini-cover" /> : <div className="mini-cover placeholder" aria-hidden="true">{work.episode ?? work.series.slice(0, 2)}</div>}
                       <div>
                         <button type="button" className="work-title-btn" data-work={work.id}>{work.title}</button>
-                        <div className="work-sub">{work.series}{work.episode ? ` · ${episodeLabel(work.episode)}` : ''}<WorkProgressTag work={work} /></div>
+                        <div className="work-sub">{work.series}{work.episode ? ` · ${episodeLabel(work.episode)}` : ''}<PlanProgress work={work} /></div>
                       </div>
                     </div>
                   </td>
@@ -148,6 +151,7 @@ function OverviewWorksCard({ catalog }) {
                   <td><span className="work-sub">{workHeadlineMetric(work)}</span></td>
                   <td>
                     <div className="row-actions">
+                      <StickerListingLink work={work} />
                       {ready.length === 1 && <button type="button" className="text-button launch-btn" data-launch={work.id} data-channel={ready[0].id}>发布</button>}
                       {ready.length > 1 && <button type="button" className="text-button launch-btn" data-choose-publish={work.id}>发布</button>}
                       {ready.length > 0 && <button type="button" className="text-button" data-agent-pick={work.id}>交给 Agent</button>}
@@ -173,9 +177,10 @@ function PlatformStrip({ catalog, slots }) {
         const published = rows.filter(({ channel }) => live.has(channel.status)).length
         const ready = rows.filter(isPendingRelease).length
         const queued = rows.filter(isQueued).length
+        const approved = item.id === 'stickers' ? rows.filter(({ channel }) => channel.status === 'approved').length : 0
         const planned = rows.filter(({ channel }) => channel.status === 'planned').length
-        const tone = planned ? ' info' : ready || queued ? ' warn' : ''
-        const badge = planned ? `排期 ${planned}` : ready ? `待发 ${ready}` : queued ? `待审 ${queued}` : published ? '已发' : '未发'
+        const tone = planned ? ' info' : ready || queued || approved ? ' warn' : ''
+        const badge = approved ? `待上架 ${approved}` : planned ? `排期 ${planned}` : ready ? `待发 ${ready}` : queued ? `待审 ${queued}` : published ? '已发' : '未发'
         return (
           <button key={item.id} type="button" className="pmini" data-platform={item.id}>
             <div className="pmini-top"><Logo id={item.id} small /><span className="pmini-name">{platformShortNames[item.id] ?? item.name}</span></div>
@@ -189,7 +194,7 @@ function PlatformStrip({ catalog, slots }) {
 
 function BottomStrip({ catalog, slots }) {
   const { live, shortDate, platform } = useDesk()
-  const latest = slots.filter(({ channel }) => channel.publishedAt).sort((a, b) => b.channel.publishedAt.localeCompare(a.channel.publishedAt))[0]
+  const latest = slots.filter(({ channel }) => live.has(channel.status) && channel.publishedAt).sort((a, b) => b.channel.publishedAt.localeCompare(a.channel.publishedAt))[0]
   const active = catalog.platforms.filter(p => slots.some(({ id, channel }) => id === p.id && live.has(channel.status))).length
   return (
     <footer className="strip">

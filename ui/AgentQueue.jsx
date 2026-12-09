@@ -32,9 +32,9 @@ function TaskRow({ task, disabled }) {
   const active = activeStatuses.has(task.status)
   const autoReceipt = task.status === 'awaiting_user' && task.autoStart === true
   const statusLabel = autoReceipt ? '待确认发布结果' : login ? '待登录' : task.status === 'queued' && task.autoStart === true ? '等待自动启动' : task.statusLabel
-  const retryTime = receiptNextCheckAt ? new Date(receiptNextCheckAt).toLocaleString('zh-CN', {
+  const retryTime = receiptNextCheckAt ? (receiptNextCheckAt <= Date.now() ? '即将核对' : new Date(receiptNextCheckAt).toLocaleString('zh-CN', {
     timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
-  }) : ''
+  })) : ''
   const receipt = task.status === 'done' ? task.result?.receipt ?? task.details?.channel : null
   const receiptTime = receipt?.submittedAt || receipt?.publishedAt
   const publicUrl = receiptUrl(receipt?.url)
@@ -45,7 +45,8 @@ function TaskRow({ task, disabled }) {
       {active && (taskSpaceId != null || pageLabel) && <div className="work-sub">
         {[taskSpaceId != null && `浏览器空间 #${taskSpaceId}`, pageLabel].filter(Boolean).join(' · ')}
       </div>}
-      {message && !login && task.status !== 'awaiting_user' && <div className="agent-msg">{message}</div>}
+      {message && <div className="agent-msg">{message}</div>}
+      {login && task.materialChanged && <div className="work-sub">本地素材已更新，继续时将按最新文案覆盖原草稿</div>}
       {autoReceipt && retryTime && <div className="work-sub">下次核对 {retryTime}</div>}
       {receiptTime && <div className="work-sub">平台回执 · {[catalog.states[receipt.status], receipt.account, receiptTime.replace('T', ' ')].filter(Boolean).join(' · ')} {publicUrl && <a href={publicUrl} className="asset-link" target="_blank" rel="noopener noreferrer">公开页 ↗</a>}</div>}
       {task.note && <div className="work-sub">要求：{task.note}</div>}
@@ -53,10 +54,13 @@ function TaskRow({ task, disabled }) {
       <div className="work-sub">更新于 {shortDate(task.updatedAt)} · ID {task.id}</div>
     </div>
     <div className="row-actions">
-      {login && <Action className="btn btn-primary btn-sm" data-agent-resume={task.id} disabled={disabled}>已登录，继续填写</Action>}
+      {login && (task.materialChanged
+        ? <Action className="btn btn-primary btn-sm" data-agent-resume={task.id} data-refresh-materials="1" disabled={disabled}>用最新素材继续</Action>
+        : <Action className="btn btn-primary btn-sm" data-agent-resume={task.id} disabled={disabled}>已登录，继续填写</Action>)}
       {manualStart && <Action data-agent-start={task.id} disabled={disabled}>启动 Agent</Action>}
       {(login || manualStart) && <Action data-agent-model={task.id} aria-haspopup="dialog" disabled={disabled}>改模型</Action>}
-      {task.status === 'awaiting_user' && !autoReceipt && <Action className="text-button launch-btn" data-edit={task.workId} data-channel={task.platform}>手动登记回执</Action>}
+      {task.status === 'awaiting_user' && <Action className="btn btn-soft btn-sm" data-agent-check={task.id} disabled={disabled}>立即核对</Action>}
+      {task.status === 'awaiting_user' && <Action className="text-button launch-btn" data-edit={task.workId} data-channel={task.platform}>手动登记回执</Action>}
       {active ? <Action data-agent-cancel={task.id} disabled={disabled}>取消</Action> : <Action data-agent-remove={task.id}>移出</Action>}
     </div>
   </div>

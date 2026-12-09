@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { inspectMaterial } from './work-edition-assets.mjs'
 import { readdirSync, statSync } from 'node:fs'
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
@@ -111,6 +112,14 @@ export function scanAiDeliveries({ root, directories, read, link, normalizeStatu
     const activeManifest = materials === pack ? manifest : null
     for (const [platform, text] of [['xhs', activeManifest?.xhsBody], ['channels', activeManifest?.channelsBody]]) {
       if (text) channels[platform] = { status: 'prepared', copyText: text }
+    }
+    for (const [field, kind, title] of [['xhsVideo', 'video', '小红书专剪'], ['xhsCover', 'cover', '小红书封面']]) {
+      if (!activeManifest || !Object.hasOwn(activeManifest, field)) continue
+      const path = deliveryPath(root, pack, activeManifest[field])
+      const checked = path && inspectMaterial(root, relative(root, path), kind, resolve(root, pack))
+      const channel = channels.xhs ??= { status: 'pending' }
+      channel[kind] = checked ? link(checked.path, title, kind) : null
+      if (!channel[kind]) (channel.assetErrors ??= []).push(`${title}文件无效，请核对发布清单。`)
     }
     if (reviewing) {
       if (isFile(resolve(root, materials, '小红书封面.png'))) channels.xhs ??= {}

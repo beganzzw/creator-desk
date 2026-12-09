@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react'
-import { useDesk } from './shared'
+import { platformStateChoices, useDesk } from './shared'
 import { Cancel, DialogHeader, FormError, Modal, useDialogSave } from './DialogParts'
 
 export function WorkDialog(props) {
@@ -27,10 +27,10 @@ export function WorkDialog(props) {
   </Modal>
 }
 
-function PlanFields({ channel }) {
+function PlanFields({ channel, platformId }) {
   const { live, catalog } = useDesk()
   const original = channel.local ? channel.sourceStatus : channel.status
-  const choices = live.has(original) ? [[original, catalog.states[original]]] : Object.entries(catalog.states)
+  const choices = live.has(original) ? [[original, catalog.states[original]]] : platformStateChoices(catalog.states, platformId)
   const [status, setStatus] = useState(live.has(original) ? original : channel.status ?? 'pending')
   const dateInput = text => text?.replace(' ', 'T').slice(0, 16) ?? ''
   return <>
@@ -72,7 +72,7 @@ export function PlanDialog({ dialog, ...props }) {
         <label>平台<select name="platform" required value={platformId} onChange={event => { selectPlatform(event.target.value); setError('') }}>
           {catalog.platforms.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select></label>
-        <PlanFields key={JSON.stringify([workId, platformId])} channel={channel} />
+        <PlanFields key={JSON.stringify([workId, platformId])} channel={channel} platformId={platformId} />
         <FormError id="plan-error" message={error} />
       </div>
       <footer className="dialog-footer">

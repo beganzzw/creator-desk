@@ -5,7 +5,7 @@
  *   taskSpaceId=<positive integer>&pageLabel=p1 together, only in sync, after the user confirms login.
  *   account=<optional expected artist display name>. Pass the same account on resume.
  * Parse the single output line beginning STICKER_PLATFORM_JSON= as JSON after that prefix (stdout or stderr).
- *   {status:'ok',account:string,complete:boolean,albums:[{name:string,status:'listed'|'queued'|'review'|'unknown',lastUpdated:string|null}],reason:string|null}
+ *   {status:'ok',account:string,complete:boolean,albums:[{name:string,status:'listed'|'approved'|'queued'|'review'|'unknown',lastUpdated:string|null,manageUrl:string|null}],reason:string|null}
  *   {status:'awaiting_login',taskSpaceId:number,pageLabel:'p1'} | {status:'login_required'}
  *   {status:'error',reason:string}
  * account is the platform's 艺术家主页信息 → 名称. Compare it before applying a result when no expected account was passed.
@@ -44,8 +44,8 @@ async function run() {
   try {
     const page = space.page('p1')
     if (id && !(await space.pages()).some(p => p.label === 'p1')) fail('resume_page_missing')
-    const { account, complete, reason, albums } = await readVerifiedAlbums(page, expected)
-    return { status: 'ok', account, complete, reason, albums: albums.map(({ name, status, lastUpdated }) => ({ name, status, lastUpdated })) }
+    const { account, complete, reason, albums } = await readVerifiedAlbums(page, expected, { manageLinks: true })
+    return { status: 'ok', account, complete, reason, albums: albums.map(({ name, status, lastUpdated, manageUrl }) => ({ name, status, lastUpdated, manageUrl })) }
   } catch (e) {
     if (!(e instanceof ReaderError) || e.message !== 'login_required') throw e
     if (mode === 'probe') return { status: 'login_required' }

@@ -1,27 +1,28 @@
 import React, { useLayoutEffect, useRef, useState } from 'react'
+import * as Dialog from '@radix-ui/react-dialog'
 
-export function Modal({ id, titleId, className, setDialog, children, ...attributes }) {
-  const ref = useRef(null)
-  useLayoutEffect(() => {
-    const element = ref.current
-    element.showModal()
-    return () => { if (element.open) element.close() }
-  }, [])
-  return <dialog {...attributes} id={id} ref={ref} className={className} aria-labelledby={titleId}
-    onClose={event => { if (!event.currentTarget.open) setDialog(null) }}>
-    {children}
-  </dialog>
+export function Modal({ id, titleId, className = '', setDialog, children, ...attributes }) {
+  // The body portal keeps document capture (extension) and React bubbling (Workbench).
+  return <Dialog.Root open onOpenChange={open => { if (!open) setDialog(null) }}>
+    <Dialog.Portal>
+      <Dialog.Overlay className="business-dialog-overlay" />
+      <Dialog.Content {...attributes} id={id} className={`business-dialog ${className}`} aria-labelledby={titleId} aria-modal="true"
+        onInteractOutside={event => event.preventDefault()}>
+        {children}
+      </Dialog.Content>
+    </Dialog.Portal>
+  </Dialog.Root>
 }
 
 export function DialogHeader({ id, titleId, title, subtitleId, children, closeLabel = '关闭窗口' }) {
   return <header className="dialog-header">
-    <div><h2 id={titleId}>{title}</h2>{children && <small id={subtitleId}>{children}</small>}</div>
-    <button type="button" className="close-button" data-close={id} aria-label={closeLabel}>×</button>
+    <div><Dialog.Title id={titleId}>{title}</Dialog.Title>{children && <small id={subtitleId}>{children}</small>}</div>
+    <Dialog.Close className="close-button" data-close={id} aria-label={closeLabel}>×</Dialog.Close>
   </header>
 }
 
 export function Cancel({ id, children = '取消' }) {
-  return <button type="button" className="btn btn-pill" data-close={id}>{children}</button>
+  return <Dialog.Close className="btn btn-pill" data-close={id}>{children}</Dialog.Close>
 }
 
 export function FormError({ id, message }) {

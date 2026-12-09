@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { registerMaterial } from './work-edition-assets.mjs'
 import { scanAiDeliveries } from './ai-catalog.mjs'
 import { discoverVlogs, discoverInvestigations, discoverColab } from './series-deliveries.mjs'
 import { workspace as root } from './runtime-paths.mjs'
@@ -34,10 +35,11 @@ export const blockedPublish = {
   queued: '作品已提交，正在等平台审核。',
   review: '作品已在平台审核中。',
   published: '这件作品在当前平台已有发布记录。',
+  approved: '微信表情已审核通过，等待上架。',
   listed: '这件作品在当前平台已有上架记录。',
   skipped: '这件作品已标记为跳过这个平台。',
 }
-export const states = { uploaded: '已上传 · 待核实', prepared: '已备稿', planned: '已排期', queued: '待审核', review: '审核中', published: '已发布', listed: '已上架', pending: '待准备', skipped: '本期跳过' }
+export const states = { uploaded: '已上传 · 待核实', prepared: '已备稿', planned: '已排期', queued: '待审核', review: '审核中', approved: '审核通过 · 待上架', published: '已发布', listed: '已上架', pending: '待准备', skipped: '本期跳过' }
 export const liveStates = ['published', 'listed']
 const date = '(\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2})'
 // Resolve private catalog settings from the selected workspace, including for an installed CLI.
@@ -79,7 +81,8 @@ function parseColumn(text, label) {
   return text.match(new RegExp(`^- (?:\\*\\*)?${label}(?:\\*\\*)?[：:]\\s*(.+)$`, 'm'))?.[1]?.trim()
 }
 
-function normalizeStatus(status = '') {
+function normalizeStatus(status = '', platform) {
+  if (platform === 'stickers' && /^(?:待上架|审核通过(?:\s*[·，,、]\s*(?:待上架|未上架))?)$/.test(status)) return 'approved'
   if (/未上传|未发布|未发表|未提交/.test(status)) return 'pending'
   if (/已发布|已发表|发布成功/.test(status)) return 'published'
   if (/待审核/.test(status)) return 'queued'
@@ -102,8 +105,9 @@ export function loadCatalog(overrides, manualWorks = [], applyStickerSources) {
   const works = new Map()
   const snapshots = new Map()
 
-  function link(path, title) {
+  function link(path, title, kind) {
     if (!path || !existsSync(resolve(root, path))) return null
+    if (kind) return registerMaterial(assets, resolve(root, path), kind, title)
     const id = Buffer.from(path).toString('base64url')
     assets.set(id, resolve(root, path))
     return { href: `/asset/${id}`, title }

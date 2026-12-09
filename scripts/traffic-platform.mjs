@@ -16,6 +16,7 @@
  * Protocol fixtures exercise delegated-space resume/replay, ambiguous titles, explicit reader skips,
  * null vs measured zero, official-article query allowlisting, and dedicated reader source labels.
  */
+import { readerReason as safeReason } from './traffic-reader-errors.mjs'
 import { open, lstat } from 'node:fs/promises'
 import { metricUnits as units } from '../traffic-metrics.mjs'
 import { isAbsolute } from 'node:path'
@@ -160,7 +161,7 @@ async function run() {
     if (!entry?.name.startsWith(prefix) || entry.ownership !== 'agentDelegatedToUser') fail('invalid_resume')
     space = await takeOverTaskSpace(taskSpaceId)
   } else space = await taskSpace(prefix + randomUUID())
-  let handedOff=false, follower, followerError
+  let handedOff=false, readFailed=false, follower, followerError
   try {
     if (taskSpaceId && !(await space.pages()).some(p=>p.label==='p1')) fail('resume_page_missing')
     const page = space.page('p1')
@@ -175,7 +176,7 @@ async function run() {
       } catch (e) {
         if (mode === 'followers') throw e
         follower = null
-        followerError = safeReason(e.message)
+        followerError = safeReason(e)
       }
     }
     if (mode === 'followers') reply = { account: follower.account, accountId: follower.accountId, rows: [], complete: true }
@@ -208,18 +209,23 @@ async function run() {
       ...(follower && { follower }), ...(followerError && { followerError }),
       rows:mode==='account'?all:[...selected],skipped,...(reply.reason && {reason:safeReason(reply.reason)})}
   } catch(e) {
-    if (e.message !== 'login_required') {
-      const reason = safeReason(e.message)
+    readFailed = true
+    const reason = safeReason(e)
+    if (reason !== 'login_required') {
       // A work-list or detail failure can follow a separately verified account read.
       if (follower && !/account|owner|identity/.test(reason)) return {status:'error',reason,platform,account,follower}
       throw e
     }
     if (!interactive) return {status:'login_required'}
-    await space.handOff(); handedOff=true
+    try { await space.handOff() } catch { fail('login_handoff_failed') }
+    handedOff=true
     return {status:'awaiting_login',taskSpaceId:space.spaceId,pageLabel:'p1'}
-  } finally { if (!handedOff) await space.finish({keep:[]}) }
+  } finally {
+    if (!handedOff) {
+      try { await space.finish({keep:[]}) } catch (cleanupError) { if (!readFailed) throw cleanupError }
+    }
+  }
 }
-function safeReason(value) { return typeof value==='string' && /^[a-z][a-z_]{1,64}$/.test(value)?value:'browser_error' }
 let result
-try { result=await run() } catch(e) { result={status:'error',reason:safeReason(e.message)} }
+try { result=await run() } catch(e) { result={status:'error',reason:safeReason(e)} }
 console.log('TRAFFIC_PLATFORM_JSON='+JSON.stringify(result))

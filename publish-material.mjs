@@ -69,6 +69,25 @@ function parseDraft(text) {
   return { title, body: [body, ...referenceLinks].filter(Boolean).join('\n\n'), topics }
 }
 
+const platformHeadings = new Map(Object.entries({ 小红书: 'xhs', xiaohongshu: 'xhs', 抖音: 'douyin', 视频号: 'channels', 微信视频号: 'channels', wechatchannels: 'channels',
+  微信公众号: 'wechat', 公众号: 'wechat', 公众号视频消息: 'wechat', 微信表情开放平台: 'stickers', B站: 'bilibili', 哔哩哔哩: 'bilibili', 快手: 'kuaishou', 知乎: 'zhihu', YouTube: 'youtube' }).map(([name, id]) => [name.toLowerCase(), id]))
+for (const id of [...platformHeadings.values()]) platformHeadings.set(id, id)
+
+// A version file may contain one plain caption or one level-two section per platform.
+export function copyForPlatform(text, platform, requireSection = false) {
+  const headings = [...text.matchAll(/^##[ \t]+([^\r\n]+)[ \t]*\r?$/gm)]
+  const sections = headings.map((match, i) => {
+    const name = match[1].replace(/\s/g, '').replace(/[（(].*?[）)]$/, '').replace(/(?:发布文案|文案|正文)$/, '').toLowerCase()
+    return { id: platformHeadings.get(name), text: text.slice(match.index + match[0].length, headings[i + 1]?.index) }
+  })
+  if (requireSection || sections.some(section => section.id)) {
+    const matches = sections.filter(section => section.id === platform)
+    if (matches.length !== 1) return ''
+    text = matches[0].text
+  }
+  return text.replace(/<!--[^]*?(?:-->|$)/g, '').replace(/^\*\*(主推标题|主用标题|短标题|标题|摘要|正文|简介|话题|标签)[:：]?\*\*[ \t　：:]*/gm, '$1：').trim()
+}
+
 export function publishMaterial(work, channel) {
   const explicitBody = channel?.body ?? ''
   const copyText = channel?.copyText ?? ''

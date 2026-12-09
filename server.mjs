@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { createReadStream, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createReadStream, fstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { dirname, extname, isAbsolute, join, relative } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -8,8 +8,10 @@ import { app, checkStorage, controlFingerprint, controlPath, database, port } fr
 import next from 'next'
 import { ensureFrontend } from './scripts/prepare-release.mjs'
 import { blockedPublish, liveStates, loadCatalog, publishingPages, root, states } from './catalog.mjs'
-import { publishMaterial } from './publish-material.mjs'
-import { cleanupTaskSpaces, createAgentRunner } from './agent-runner.mjs'
+import { copyForPlatform, publishMaterial } from './publish-material.mjs'
+import { editionForPlatform, editionLabels } from './work-editions.mjs'
+import { inspectMaterial, materialLabels, registerMaterial } from './work-edition-assets.mjs'
+import { cleanupTaskSpaces, createAgentRunner, handOffTaskSpace } from './agent-runner.mjs'
 import { listAgentModels } from './agent-models.mjs'
 import { checkUpdate, getUpdateInfo } from './auto-update.mjs'
 import { createStickerSync } from './sticker-sync.mjs'
@@ -49,6 +51,12 @@ db.exec(`
     payload TEXT NOT NULL,
     PRIMARY KEY (work_id, platform)
   );
+  CREATE TABLE IF NOT EXISTS work_editions (
+    work_id TEXT NOT NULL,
+    edition TEXT NOT NULL CHECK (edition IN ('domestic', 'overseas')),
+    paths TEXT NOT NULL,
+    PRIMARY KEY (work_id, edition)
+  );
   CREATE TABLE IF NOT EXISTS agent_tasks (
     id TEXT PRIMARY KEY,
     work_id TEXT NOT NULL,
@@ -61,6 +69,11 @@ db.exec(`
     updated_at TEXT NOT NULL
   )
 `)
+const listEditions = db.prepare('SELECT work_id, edition, paths FROM work_editions')
+const saveEdition = db.prepare('INSERT INTO work_editions VALUES (?, ?, ?) ON CONFLICT(work_id, edition) DO UPDATE SET paths = excluded.paths')
+const getEdition = db.prepare('SELECT paths FROM work_editions WHERE work_id = ? AND edition = ?')
+const emptyMaterialPaths = { video: '', cover: '', copy: '' }
+const materialKinds = Object.keys(materialLabels)
 const listPlans = db.prepare('SELECT payload FROM plans')
 const savePlan = db.prepare('INSERT INTO plans VALUES (?, ?, ?) ON CONFLICT(work_id, platform) DO UPDATE SET payload = excluded.payload')
 const removePlan = db.prepare('DELETE FROM plans WHERE work_id = ? AND platform = ?')
@@ -100,6 +113,25 @@ const baselineCatalog = () => loadCatalog([], listWorks.all(), stickerSync.apply
 let catalogAssets
 function catalog() {
   const scan = loadCatalog(listPlans.all().map(row => JSON.parse(row.payload)), listWorks.all(), stickerSync.applySources)
+  const byId = new Map(scan.data.works.map(work => [work.id, work]))
+  scan.copyTexts = new Map()
+  for (const work of byId.values()) {
+    work.editions = Object.fromEntries(Object.keys(editionLabels).map(edition => [edition, {
+      video: null, cover: null, copy: null, paths: { ...emptyMaterialPaths },
+    }]))
+  }
+  for (const row of listEditions.all()) {
+    const edition = byId.get(row.work_id)?.editions[row.edition]
+    if (!edition) continue
+    edition.paths = JSON.parse(row.paths)
+    for (const kind of materialKinds) {
+      const checked = inspectMaterial(workspace, edition.paths[kind], kind)
+      if (!checked) continue
+      const link = registerMaterial(scan.assets, checked.path, kind, editionLabels[row.edition] + materialLabels[kind])
+      edition[kind] = link
+      if (kind === 'copy') scan.copyTexts.set(link.href, checked.text)
+    }
+  }
   catalogAssets = scan.assets
   return scan
 }
@@ -110,7 +142,7 @@ const staticFiles = new Map([
   ['/icons/workbench-192.png', 'icons/workbench-192.png'],
   ['/icons/workbench-512.png', 'icons/workbench-512.png'],
 ])
-const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.webmanifest': 'application/manifest+json', '.ico': 'image/x-icon', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.md': 'text/plain', '.txt': 'text/plain', '.json': 'application/json', '.mp4': 'video/mp4' }
+const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.webmanifest': 'application/manifest+json', '.ico': 'image/x-icon', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.md': 'text/plain', '.txt': 'text/plain', '.json': 'application/json', '.mp4': 'video/mp4' }
 const workspace = realpathSync(root)
 
 function response(res, status, data) {
@@ -118,14 +150,14 @@ function response(res, status, data) {
   res.end(JSON.stringify(data))
 }
 
-function file(res, path) {
+function file(res, path, fd) {
   const extension = extname(path).toLowerCase()
   const type = types[extension]
   if (!type) return response(res, 404, { error: '该文件无法预览。' })
-  const headers = { 'Content-Type': /^(image|video)\//.test(type) ? type : `${type}; charset=utf-8`, 'Content-Length': statSync(path).size }
+  const headers = { 'Content-Type': /^(image|video)\//.test(type) ? type : `${type}; charset=utf-8`, 'Content-Length': (fd === undefined ? statSync(path) : fstatSync(fd)).size }
   if (extension === '.mp4') headers['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(path.split(/[\\/]/).pop())}`
   res.writeHead(200, headers)
-  const stream = createReadStream(path)
+  const stream = createReadStream(path, { fd, start: 0 })
   stream.on('error', () => res.destroy())
   res.on('close', () => stream.destroy())
   stream.pipe(res)
@@ -211,6 +243,8 @@ function hydrateTask(row, snapshotCatalog) {
   let result = {}
   try { result = JSON.parse(row.result_json || '{}') } catch { result = {} }
   const details = publishDetails(row.work_id, row.platform, snapshotCatalog)
+  const materialChanged = Boolean(row.mode === 'prepare' && result.preparationKey && details?.materialKey && result.preparationKey !== details.materialKey)
+  if (details && result.preparedMaterials && ['awaiting_user', 'done'].includes(row.status)) details.materials = result.preparedMaterials
   return {
     id: row.id,
     workId: row.work_id,
@@ -219,6 +253,7 @@ function hydrateTask(row, snapshotCatalog) {
     status: row.status,
     statusLabel: agentTaskStates[row.status] ?? row.status,
     autoStart: result.autoStart === true,
+    materialChanged,
     note: row.note,
     result,
     createdAt: row.created_at,
@@ -268,23 +303,61 @@ function catalogPayload() {
 }
 
 function publishDetails(workId, platformId, preloaded) {
-  const { assets, data } = preloaded ?? catalog()
+  const { assets, data, copyTexts } = preloaded ?? catalog()
   const work = data.works.find(work => work.id === workId)
   const platform = data.platforms.find(item => item.id === platformId)
   if (!work || !platform) return null
   const channel = work.channels[platformId] ?? { status: 'pending' }
-  const assetsForPublish = [work.video, work.cover, ...(work.covers ?? []), ...(channel.assets ?? [])].filter(Boolean).flatMap(asset => {
-    const path = assetPath(assets.get(asset.href.slice('/asset/'.length)))
-    return path ? [{ ...asset, path }] : []
+  const edition = editionForPlatform(platformId)
+  const configured = work.editions[edition]
+  const errors = [...(channel.assetErrors ?? [])]
+  for (const kind of materialKinds) {
+    if (configured.paths[kind] && !configured[kind] && !(kind !== 'copy' && channel[kind])) {
+      errors.push(`${editionLabels[edition]}${materialLabels[kind]}文件无效，请重新选择。`)
+    }
+  }
+  const video = channel.video ?? configured.video ?? work.video
+  const cover = channel.cover ?? configured.cover
+  const covers = cover ? [cover] : [work.cover, ...(work.covers ?? [])]
+  let draft = configured.paths.copy ? configured.copy : channel.copyFile ?? work.copy
+  let copyChannel = channel
+  if (configured.copy) {
+    const copyText = copyForPlatform(copyTexts.get(configured.copy.href), platformId)
+    if (!copyText) errors.push(`${editionLabels[edition]}文案缺少唯一可用的${platform.name}章节。`)
+    copyChannel = { ...channel, body: '', copyText, copyFile: configured.copy }
+  } else if (!configured.paths.copy && !channel.copyText && !channel.body && draft) {
+    const usedByOtherChannel = !channel.copyFile && Object.values(work.channels).some(other => other.copyFile?.href === draft.href)
+    const source = assets.get(draft.href.slice('/asset/'.length))
+    const text = source && inspectMaterial(workspace, relative(workspace, source), 'copy')?.text
+    const copyText = text && copyForPlatform(text, platformId, usedByOtherChannel)
+    if (copyText) copyChannel = { ...channel, copyText }
+    else if (usedByOtherChannel) draft = null
+  }
+  const assetsForPublish = []
+  for (const [role, links] of [['video', [video]], ['cover', covers], ['attachment', channel.assets ?? []]]) {
+    for (const asset of links.filter(Boolean)) {
+      const path = assetPath(assets.get(asset.href.slice('/asset/'.length)))
+      if (path) assetsForPublish.push({ ...asset, role, path })
+      else if (asset === channel[role] || asset === configured[role]) errors.push(`${materialLabels[role]}文件无效，请重新选择。`)
+    }
+  }
+  const materialError = errors.join(' ')
+  const materials = materialError ? { title: '', body: '', topics: '', sourceText: '' } : publishMaterial(work, copyChannel)
+  const files = assetsForPublish.map(asset => {
+    const stat = statSync(asset.path, { throwIfNoEntry: false })
+    return [asset.href, stat?.size, stat?.mtimeMs]
   })
+  const materialKey = createHash('sha256').update(JSON.stringify([files, draft?.href, materials, materialError])).digest('hex')
   return {
+    edition, materialKey,
     work: { id: work.id, title: work.title, series: work.series },
     platform: { ...platform, upload: publishingPages[platformId] },
-    channel: { ...channel, statusLabel: states[channel.status] },
-    blocked: Object.hasOwn(blockedPublish, channel.status) ? blockedPublish[channel.status] : '',
-    materials: publishMaterial(work, channel),
-    assets: assetsForPublish,
-    draft: channel.copyFile ?? work.copy,
+    channel: { ...copyChannel, statusLabel: states[channel.status] },
+    materialError,
+    blocked: (Object.hasOwn(blockedPublish, channel.status) ? blockedPublish[channel.status] : '') || materialError,
+    materials,
+    assets: materialError ? [] : assetsForPublish,
+    draft: materialError ? null : draft,
   }
 }
 
@@ -301,7 +374,44 @@ function transaction(operation) {
   }
 }
 
-function watchPublication(workId, platform, model) {
+function normalizedMaterialPaths(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length !== materialKinds.length) return null
+  const paths = {}
+  for (const kind of materialKinds) {
+    if (!Object.hasOwn(input, kind) || (input[kind] !== null && typeof input[kind] !== 'string')) return null
+    paths[kind] = (input[kind] ?? '').trim().replaceAll('\\', '/')
+  }
+  return paths
+}
+
+function updateEdition(body) {
+  const paths = normalizedMaterialPaths(body?.paths)
+  const compare = body && Object.hasOwn(body, 'expectedPaths')
+  const expected = compare && normalizedMaterialPaths(body.expectedPaths)
+  if (typeof body?.edition !== 'string' || !Object.hasOwn(editionLabels, body.edition) || !paths || (compare && !expected)) {
+    return { errorStatus: 400, error: '请提交版本及成片、封面、文案的完整路径表单。' }
+  }
+  const { workId, edition } = body
+  if (!baselineCatalog().data.works.some(work => work.id === workId)) return { errorStatus: 404, error: '找不到这件作品。' }
+  return transaction(() => {
+    if (compare) {
+      const row = getEdition.get(workId, edition)
+      const current = row ? JSON.parse(row.paths) : emptyMaterialPaths
+      if (materialKinds.some(kind => current[kind] !== expected[kind])) {
+        return { errorStatus: 409, error: `${editionLabels[edition]}的素材路径已更新，请重新打开表单后保存。` }
+      }
+    }
+    for (const kind of materialKinds) {
+      if (paths[kind] && !inspectMaterial(workspace, paths[kind], kind)) {
+        return { errorStatus: 400, error: `${materialLabels[kind]}须为工作区内可读取的普通素材文件。` }
+      }
+    }
+    saveEdition.run(workId, edition, JSON.stringify(paths))
+    return {}
+  })
+}
+
+function watchPublication(workId, platform, model, { immediate = false, manualPublished = false } = {}) {
   const snap = catalog()
   const work = snap.data.works.find(item => item.id === workId)
   if (!work || !snap.data.platforms.some(item => item.id === platform)) {
@@ -313,11 +423,28 @@ function watchPublication(workId, platform, model) {
   }
   const [existing] = activeTasksForChannel.all(workId, platform)
   if (existing) {
+    if (immediate && existing.status === 'awaiting_user') {
+      const prev = JSON.parse(existing.result_json)
+      const now = nowBeijing()
+      const msg = '已请求立即核对平台发布结果。'
+      const next = {
+        ...prev,
+        autoStart: true,
+        ...(manualPublished ? { manualPublished: true } : {}),
+        receiptNextCheckAt: Date.now(),
+        message: msg,
+        log: [...(Array.isArray(prev.log) ? prev.log.slice(-19) : []), { at: now, status: 'awaiting_user', text: msg }],
+      }
+      updateTaskRow.run('awaiting_user', existing.note, JSON.stringify(next), now, existing.id)
+      return { taskId: existing.id, status: 'awaiting_user', watching: true, message: msg }
+    }
     const watching = existing.status === 'awaiting_user' && JSON.parse(existing.result_json).autoStart === true
     return { taskId: existing.id, status: existing.status, watching,
       message: watching ? '已在自动核对发布回执。' : `已有活动任务（${agentTaskStates[existing.status]}），尚未启动自动核对。` }
   }
 
+  const details = publishDetails(workId, platform, snap)
+  if (details.materialError) return { errorStatus: 409, error: details.materialError }
   const accounts = new Set()
   function collectAccounts(source) {
     for (const value of [source.account, source.configuredAccount]) {
@@ -335,13 +462,18 @@ function watchPublication(workId, platform, model) {
   const taskId = `task-${randomUUID().replaceAll('-', '')}`
   const now = nowBeijing()
   const status = 'awaiting_user'
-  const message = '已安排自动核对发布回执，请在平台完成发布。'
-  const result = { autoStart: true, model: model ?? null, expectedAccount, handedOffAt: now, message, log: [{ at: now, status, text: message }] }
+  const message = manualPublished ? '已安排立即核对手动发布的平台回执。' : '已安排自动核对发布回执，请在平台完成发布。'
+  const result = {
+    preparedMaterials: details.materials, autoStart: true, model: model ?? null, expectedAccount, handedOffAt: now, message,
+    ...(manualPublished ? { manualPublished: true } : {}),
+    ...(immediate ? { receiptAttempts: 0, receiptNextCheckAt: Date.now() } : {}),
+    log: [{ at: now, status, text: message }],
+  }
   insertTaskRow.run(taskId, workId, platform, 'receipt', status, '', JSON.stringify(result), now, now)
   return { taskId, status, watching: true, message }
 }
 
-function saveTaskUpdate(row, status, body, receipt, verified = false) {
+function saveTaskUpdate(row, status, body, receipt, verified = false, preparation = {}) {
   const prev = JSON.parse(row.result_json)
   const now = nowBeijing()
   const summary = receipt && ['已登记回执', states[receipt.status], receipt.submittedAt.replace('T', ' '), receipt.account, receipt.evidence].filter(Boolean).join(' · ')
@@ -349,7 +481,7 @@ function saveTaskUpdate(row, status, body, receipt, verified = false) {
   const log = Array.isArray(prev.log) ? prev.log.slice(-19) : []
   if (message || status !== row.status) log.push({ at: now, status, text: message || agentTaskStates[status] })
   const result = {
-    ...prev, message: message || prev.message || agentTaskStates[status], log,
+    ...prev, ...preparation, message: message || prev.message || agentTaskStates[status], log,
     ...(status === 'awaiting_user' && row.status !== status ? { handedOffAt: now } : {}),
     ...(body.taskSpaceId != null ? { taskSpaceId: Number(body.taskSpaceId) } : {}),
     ...(body.pageLabel ? { pageLabel: textField(body.pageLabel, 40) } : {}),
@@ -378,7 +510,8 @@ function recordReceipt(workId, platformId, receiptBody, task, update = {}, verif
   if (!draft) return { errorStatus: 404, error: '找不到该作品或发布平台。' }
   const { channel, platform } = draft
   const allowed = platform.id === 'stickers' ? ['queued', 'listed'] : ['queued', 'published']
-  if (!allowed.includes(receiptBody?.status) || channel.status === 'skipped') {
+  if (!allowed.includes(receiptBody?.status) || channel.status === 'skipped' ||
+      (channel.status === 'approved' && receiptBody.status === 'queued')) {
     return { errorStatus: 409, error: '该作品当前无法登记这个发布状态。' }
   }
   const invalid = verified ? 409 : 400
@@ -400,18 +533,18 @@ function recordReceipt(workId, platformId, receiptBody, task, update = {}, verif
     if (!account || account !== receiptBody.account.trim() || !evidence || submittedAt > nowBeijing().slice(0, 16).replace(' ', 'T')) {
       return { errorStatus: 409, error: '核对回执需要平台实际时间、账号和证据说明。' }
     }
-    const { expectedAccount } = JSON.parse(task.result_json)
+    const { expectedAccount, manualPublished } = JSON.parse(task.result_json)
     if ((expectedAccount && account !== expectedAccount) ||
         (task.mode === 'receipt' && channel.configuredAccount && account !== channel.configuredAccount.trim())) {
       return { errorStatus: 409, error: '平台账号与任务的目标账号不一致。' }
     }
     const handedOff = handoffMinute(task)
-    if (validDate(handedOff) && submittedAt < handedOff) {
+    if (!manualPublished && validDate(handedOff) && submittedAt < handedOff) {
       return { errorStatus: 409, error: '平台显示的时间早于本次任务交还时间，请核对是否为同名旧作品。' }
     }
   }
   if (((verified || sameStatus) && account && channel.account && account !== channel.account) ||
-      (!sameStatus && (liveStates.includes(channel.status) || (verified && draft.blocked))) ||
+      (!sameStatus && (liveStates.includes(channel.status) || (verified && Object.hasOwn(blockedPublish, channel.status)))) ||
       (sameStatus && ((savedTime && submittedAt && savedTime !== submittedAt) || (url && channel.url && url !== channel.url)))) {
     return { errorStatus: 409, error: '该作品已有不同的发布记录。请到作品档案核对现有记录。' }
   }
@@ -482,12 +615,30 @@ function updateAgentTask(id, body, token) {
       (!activeTaskStatuses.has(row.status) && nextStatus !== row.status)) {
     return { errorStatus: 409, error: '任务已由其他执行者接单或已结束，请刷新队列。' }
   }
+  const preparation = {}
+  if (nextStatus === 'running' || (row.mode === 'prepare' && nextStatus === 'awaiting_user')) {
+    const details = publishDetails(row.work_id, row.platform)
+    if (!details || details.materialError) return { errorStatus: 409, error: details?.materialError || '找不到该作品或平台。' }
+    if (nextStatus === 'running') preparation.preparationKey = details.materialKey
+    else {
+      const { preparationKey } = JSON.parse(row.result_json)
+      if (preparationKey && preparationKey !== details.materialKey) return { errorStatus: 409, error: '填表期间素材已变更，请重新派发任务。' }
+      preparation.preparedMaterials = details.materials
+    }
+  }
   if (body.receipt) {
     if (nextStatus !== 'done') return { errorStatus: 409, error: '只能用回执完成任务。' }
     return recordReceipt(row.work_id, row.platform, body.receipt, row, body, verified)
   }
-  saveTaskUpdate(row, nextStatus, body)
-  return { cancelled: nextStatus === 'cancelled' }
+  saveTaskUpdate(row, nextStatus, body, undefined, false, preparation)
+  const updatedResult = JSON.parse(getTaskRow.get(id)?.result_json || '{}')
+  const spaceId = Number(updatedResult.taskSpaceId) || 0
+  const pageLabel = typeof updatedResult.pageLabel === 'string' ? updatedResult.pageLabel : ''
+  return {
+    cancelled: nextStatus === 'cancelled',
+    handOff: ['awaiting_login', 'awaiting_user'].includes(nextStatus) && spaceId > 0 ? { spaceId, pageLabel } : null,
+    closedSpaces: nextStatus === 'cancelled' && spaceId > 0 ? [{ id, spaceId }] : [],
+  }
 }
 
 const publicHosts = {
@@ -506,7 +657,7 @@ function validReceiptUrl(value, platform) {
 const bootId = randomUUID()
 const changes = db.prepare('SELECT total_changes() AS n')
 const queueVersion = () => `${bootId}-${changes.get().n}`
-const runner = createAgentRunner({ db, workspace, now: nowBeijing, address: () => `http://${host}:${server.address().port}` })
+const runner = createAgentRunner({ db, workspace, now: nowBeijing, publishDetails, address: () => `http://${host}:${server.address().port}` })
 const startedAt = new Date().toISOString()
 const controlToken = randomUUID()
 let controlId
@@ -599,11 +750,12 @@ const server = createServer(async (req, res) => {
       return response(res, result.code, result.body)
     }
     if (req.method === 'GET' && pathname === '/api/catalog') return response(res, 200, catalogPayload())
-    // Both routes return {status, mode, lastCheckedAt, message, changes, login, version, report}.
-    // report: null | {checked, changed, skipped, unbound, partial, errors, loginRequired, unmatchedTitles} (last finished run).
-    // status: idle | running | awaiting_login | done | failed. mode: null | manual | automatic.
-    // Catalog row timing: channel.stickerSync.checkedAt is ISO; lastUpdated preserves the platform's displayed precision.
-    // changes: [{workId, title, from, to, checkedAt}], login: null | {taskSpaceId, pageLabel, account}.
+    if (req.method === 'POST' && pathname === '/api/work-editions') {
+      if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') return response(res, 415, { error: '请提交 JSON 表单。' })
+      const result = updateEdition(await input(req))
+      if (result.error) return response(res, result.errorStatus, { error: result.error })
+      return response(res, 200, catalogPayload())
+    }
     if (pathname === '/api/traffic-sync') {
       if (req.method === 'GET') return response(res, 200, trafficSync.state())
       if (req.method === 'POST') {
@@ -612,13 +764,22 @@ const server = createServer(async (req, res) => {
         return response(res, result.errorStatus ?? 200, result)
       }
     }
+    // status: idle | running | awaiting_login | done | failed. mode: null | manual | automatic.
+    // report: null | {checked, changed, skipped, unbound, partial, errors, loginRequired, unmatchedTitles} (last finished run).
+    // changes: [{workId, title, from, to, checkedAt}], login: null | {taskSpaceId, pageLabel, account}.
+    // Catalog row timing: channel.stickerSync.checkedAt is ISO; lastUpdated preserves the platform's displayed precision.
+    // reminders.items contains the newest 50 unread transitions. Clients acknowledge the IDs they displayed.
     if (pathname === '/api/sticker-sync') {
       if (req.method === 'GET') return response(res, 200, stickerSync.state())
       if (req.method === 'POST') {
         if (!req.headers['content-type']?.startsWith('application/json')) return response(res, 415, { error: '请提交 JSON 表单。' })
         const body = await input(req)
-        if (!['start', 'resume'].includes(body?.action)) return response(res, 400, { error: '请选择开始或继续核对。' })
-        const result = stickerSync.request(body.action)
+        if (body?.action === 'acknowledge') {
+          const result = stickerSync.acknowledge(body.ids)
+          return response(res, result.error ? 400 : 200, result)
+        }
+        if (!['sync', 'start', 'resume'].includes(body?.action)) return response(res, 400, { error: '请选择同步、继续核对或标记提醒已读。' })
+        const result = stickerSync.request(body.action === 'sync' ? 'start' : body.action)
         return response(res, result.error ? 409 : 200, result)
       }
     }
@@ -641,16 +802,61 @@ const server = createServer(async (req, res) => {
       const details = publishDetails(row.work_id, row.platform)
       if (!details || details.blocked) return response(res, 409, { error: details?.blocked || '找不到任务对应的作品或平台。' })
       const result = JSON.parse(row.result_json)
+      const stale = Boolean(result.preparationKey && result.preparationKey !== details.materialKey)
+      if (stale && body?.refreshMaterials !== true) {
+        return response(res, 409, { error: '登录期间素材已变更，可选择「用最新素材继续」或取消原任务后重新派发。' })
+      }
       const now = nowBeijing()
       result.autoStart = true
       result.resumeAfterLogin = true
+      if (stale) {
+        result.preparationKey = details.materialKey
+        result.materialsRefreshed = true
+      } else {
+        delete result.materialsRefreshed
+      }
       if (Object.hasOwn(body, 'model')) result.model = body.model
-      result.message = '已请求继续，等待 Agent 核对原页面的登录状态。'
+      result.message = stale ? '已确认按最新素材继续填写，等待 Agent 核对原页面并用最新文案覆盖。' : '已请求继续，等待 Agent 核对原页面的登录状态。'
       result.log = [...(result.log || []).slice(-19), { at: now, status: 'queued', text: result.message }]
       const resumed = db.prepare("UPDATE agent_tasks SET status = 'queued', result_json = ?, updated_at = ? WHERE id = ? AND status = 'awaiting_login'").run(JSON.stringify(result), now, id)
       if (!resumed.changes) return response(res, 409, { error: '任务状态已更新，请刷新队列。' })
       runner.schedule()
       return response(res, 200, { catalog: catalogPayload() })
+    }
+    if (req.method === 'POST' && pathname === '/api/agent/check-receipt') {
+      const body = await dispatchBody(req, res)
+      if (!body) return
+      const id = textField(body?.id, 80)
+      if (id) {
+        const result = transaction(() => {
+          const row = getTaskRow.get(id)
+          if (!row) return { errorStatus: 404, error: '找不到这个 Agent 任务。' }
+          if (row.status !== 'awaiting_user') return { errorStatus: 409, error: '只能对等待确认发布结果的任务发起立即核对。' }
+          const prev = JSON.parse(row.result_json)
+          const now = nowBeijing()
+          const msg = '已请求立即核对平台发布结果。'
+          const next = {
+            ...prev,
+            autoStart: true,
+            receiptNextCheckAt: Date.now(),
+            message: msg,
+            log: [...(Array.isArray(prev.log) ? prev.log.slice(-19) : []), { at: now, status: 'awaiting_user', text: msg }],
+          }
+          updateTaskRow.run('awaiting_user', row.note, JSON.stringify(next), now, id)
+          return { taskId: id }
+        })
+        if (result.error) return response(res, result.errorStatus, { error: result.error })
+        runner.schedule()
+        return response(res, 200, { task: hydrateTask(getTaskRow.get(id)), catalog: catalogPayload() })
+      }
+      const workId = textField(body?.workId, 120)
+      const platform = textField(body?.platform, 40)
+      if (!workId || !platform) return response(res, 400, { error: '请选择要核对的任务或作品和平台。' })
+      const result = transaction(() => watchPublication(workId, platform, body.model, { immediate: true, manualPublished: body.manualPublished === true }))
+      if (result.error) return response(res, result.errorStatus, { error: result.error })
+      if (!result.watching || !result.taskId) return response(res, 409, { error: result.message || '当前状态无法发起核对。' })
+      runner.schedule()
+      return response(res, 200, { task: hydrateTask(getTaskRow.get(result.taskId)), catalog: catalogPayload() })
     }
     if (req.method === 'POST' && pathname === '/api/agent/start') {
       const body = await dispatchBody(req, res)
@@ -658,6 +864,8 @@ const server = createServer(async (req, res) => {
       const id = textField(body?.id, 80)
       const row = getTaskRow.get(id)
       if (!row || row.status !== 'queued') return response(res, 409, { error: '只能启动待接单任务。' })
+      const blocked = publishDetails(row.work_id, row.platform)?.blocked
+      if (blocked) return response(res, 409, { error: blocked })
       const result = JSON.parse(row.result_json)
       if (Object.hasOwn(body, 'model')) result.model = body.model
       result.autoStart = true
@@ -707,6 +915,7 @@ const server = createServer(async (req, res) => {
       const result = transaction(() => updateAgentTask(id, body || {}, token))
       if (result.error) return response(res, result.errorStatus, { error: result.error })
       if (result.cancelled) runner.cancel(id)
+      if (result.handOff) handOffTaskSpace(result.handOff)
       for (const item of result.closedSpaces ?? []) {
         cleanupTaskSpaces({ spaceId: item.spaceId, ...(runner.activeTaskId() !== item.id ? { receiptTask: item.id } : {}) })
       }
@@ -722,6 +931,12 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === 'GET' && pathname.startsWith('/asset/')) {
       const key = pathname.slice('/asset/'.length)
+      const kind = /^(video|cover|copy)\./.exec(key)?.[1]
+      if (kind) {
+        const candidate = catalog().assets.get(key)
+        const checked = candidate && inspectMaterial(workspace, relative(workspace, candidate), kind, workspace, true)
+        return checked ? file(res, checked.path, checked.fd) : response(res, 404, { error: '该发布素材已失效。' })
+      }
       const path = assetPath(catalogAssets?.get(key) ?? catalog().assets.get(key))
       return path ? file(res, path) : response(res, 404, { error: '工作区中找不到该素材。' })
     }
@@ -777,7 +992,8 @@ const server = createServer(async (req, res) => {
       }
       const { status } = body
       const baseline = work.channels[platform.id]
-      if (!Object.hasOwn(states, status) || (liveStates.includes(baseline?.status) && status !== baseline.status)) {
+      if (typeof status !== 'string' || !Object.hasOwn(states, status) || (status === 'approved' && platform.id !== 'stickers') ||
+          (liveStates.includes(baseline?.status) && status !== baseline.status)) {
         return response(res, 400, { error: '请选择适用于该平台的状态。' })
       }
       const scheduledAt = textField(body.scheduledAt, 20)
@@ -790,7 +1006,7 @@ const server = createServer(async (req, res) => {
       if (liveStates.includes(status) && baseline?.stickerSync?.status !== status && !baseline?.publishedAt && !publishedAt) return response(res, 400, { error: '登记发布或上架时，请填写实际时间。' })
       const plan = { workId: work.id, platform: platform.id, status, scheduledAt, url, account: textField(body.account, 100), note: textField(body.note, 1000) }
       if (platform.id === 'stickers') plan.stickerRevision = randomUUID()
-      if (publishedAt) plan.publishedAt = publishedAt.replace('T', ' ')
+      if (publishedAt && status !== 'approved') plan.publishedAt = publishedAt.replace('T', ' ')
       const { finished } = transaction(() => {
         savePlan.run(work.id, platform.id, JSON.stringify(plan))
         const finished = []
@@ -833,6 +1049,12 @@ server.listen(port, host, () => {
   renameSync(temporary, record)
   controlFile = record
   restoreLoginHandoffs()
+  for (const row of db.prepare("SELECT result_json FROM agent_tasks WHERE status IN ('awaiting_login', 'awaiting_user')").all()) {
+    try {
+      const { taskSpaceId, pageLabel } = JSON.parse(row.result_json)
+      if (Number.isSafeInteger(taskSpaceId) && taskSpaceId > 0) handOffTaskSpace({ spaceId: taskSpaceId, pageLabel })
+    } catch { /* Best-effort handoff for persisted waiting spaces on boot. */ }
+  }
   runner.start()
   stickerSync.start()
   trafficSync.start()

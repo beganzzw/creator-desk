@@ -1,7 +1,11 @@
 import React from 'react'
+import * as Dialog from '@radix-ui/react-dialog'
+import * as Tabs from '@radix-ui/react-tabs'
 import { analysisMetrics, platformMetrics } from '../traffic-metrics.mjs'
+import { editionForPlatform, editionLabels } from '../work-editions.mjs'
+import { buildReviewAdvice } from './review-advice.mjs'
 import { Logo, latestSnapshots, useDesk } from './shared'
-import { Action, FilterSelect, MiniCover, PageHead, WorkCardHeading, groupByWork } from './ViewParts'
+import { Action, FilterSelect, Kpi, MiniCover, PageHead, WorkCardHeading, groupByWork } from './ViewParts'
 import TrafficSync, { metricChange, metricText } from './TrafficSync'
 
 const interactionNames = new Set([
@@ -17,12 +21,40 @@ const releaseClock = new Intl.DateTimeFormat('sv-SE', {
 })
 const pairKey = ({ platform, workId }) => `${platform}/${workId}`
 
-function reviewRows(catalog, live, parseTime) {
+const editions = Object.entries(editionLabels)
+const editionChoices = [['', '全部版本'], ...editions]
+
+function EditionGroups({ items, children }) {
+  return editions.map(([edition, label]) => {
+    const group = items.filter(item => editionForPlatform(item.platform) === edition)
+    return group.length > 0 && <React.Fragment key={edition}><h4>{label}</h4>{children(group)}</React.Fragment>
+  })
+}
+
+// Catalog snapshots are JSON. Compare every field, retaining array order and ignoring object key order.
+function snapshotContent(snap) {
+  return JSON.stringify(snap, (_, value) => value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value)
+}
+
+function workSnapshots(catalog) {
+  const seen = new Set()
+  return catalog.snapshots.filter(snap => {
+    if (!snap.workId || !snap.platform) return false
+    const key = snapshotContent(snap)
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+function reviewRows(catalog, snapshots, live, parseTime) {
   const byWork = new Map(catalog.works.map(work => [work.id, work]))
   const rows = new Map()
   function add(workId, platform, snap) {
     const work = byWork.get(workId)
     const channel = work?.channels[platform]
+    if (platform === 'stickers' && channel?.status === 'approved') return
     const publishedAt = channel?.publishedAt?.trim()
     const row = { workId, work, platform, snap, publishedAt, time: parseTime(publishedAt) }
     rows.set(pairKey(row), row)
@@ -32,10 +64,10 @@ function reviewRows(catalog, live, parseTime) {
       if (live.has(channel.status)) add(work.id, platform)
     }
   }
-  for (const snap of latestSnapshots(catalog.snapshots)) add(snap.workId, snap.platform, snap)
+  for (const snap of latestSnapshots(snapshots)) add(snap.workId, snap.platform, snap)
   // Account inventory reads only the work list. Keep the latest separate analysis observation dated.
-  for (const snap of latestSnapshots(catalog.snapshots.filter(item =>
-    item.metricGroups?.length && rows.get(pairKey(item))?.snap?.account === item.account))) {
+  for (const snap of latestSnapshots(snapshots.filter(item =>
+    item.metricGroups?.length && rows.has(pairKey(item)) && rows.get(pairKey(item)).snap?.account === item.account))) {
     rows.get(pairKey(snap)).analysis = snap
   }
   const timeOrLast = row => Number.isFinite(row.time) ? row.time : -Infinity
@@ -53,7 +85,7 @@ function WorkCell({ row, children }) {
   const { work, workId } = row
   return <div className="work-cell">
     <MiniCover work={work} fallback={work?.episode ?? '作'} />
-    <div><Action className="work-title-btn" data-work={workId}>{work?.title ?? workId}</Action>
+    <div><Action className="work-title-btn" data-work={workId} data-edition={editionForPlatform(row.platform)}>{work?.title ?? workId}</Action>
       <div className="work-sub">{[work?.series, episodeLabel(work?.episode)].filter(Boolean).join(' · ')}</div>
       {children}
     </div>
@@ -218,7 +250,7 @@ function WorkComments({ row }) {
     <div className="review-comment-sync">
       <p>同步状态 · {commentStates[data?.status] ?? (data?.status || '暂无记录')}</p>
       <p>来源 · {source || '—'}</p><p>更新时间 · {Number.isFinite(Date.parse(data?.updatedAt)) ? releaseClock.format(Date.parse(data.updatedAt)) : '—'}</p>
-      <div role="status">{pending ? commentOperations[pending] : error || data?.message}</div>
+      <div role="status">{pending ? commentOperations[pending] : error || (['busy', 'error', 'unavailable'].includes(data?.status) && data.message)}</div>
     </div>
     <div className="review-comment-actions">
       <Action className="btn btn-soft btn-sm" aria-disabled={!!pending} onClick={() => load('refresh')}>刷新评论</Action>
@@ -232,40 +264,68 @@ function WorkComments({ row }) {
   </section>
 }
 
-function AnalysisDialog({ row, initialView, onClose }) {
+function AdvicePlan({ advice }) {
+  return <section className="dialog-body review-plan" aria-label="调整方案">
+    <div><h3>优先判断</h3><p className="review-judgment">{advice.headline}</p></div>
+    <div><h3>依据</h3><p>{advice.evidence}</p>{advice.basis && <p className="review-meta">{advice.basis}</p>}</div>
+    <div><h3>具体动作</h3><p>{advice.action}</p></div>
+    <div><h3>复核指标</h3><p>{advice.verify}</p></div>
+  </section>
+}
+
+function AnalysisDialog({ row, initialView, opener, adviceFor, onClose }) {
   const { platform, when } = useDesk()
-  const dialog = React.useRef(null)
+  const tabList = React.useRef(null)
   const [view, setView] = React.useState(initialView)
   const [visitedComments, setVisitedComments] = React.useState(initialView === 'comments')
-  React.useEffect(() => {
-    if (!dialog.current.open) dialog.current.showModal()
-    dialog.current.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true })
-  }, [])
+  function changeView(next) {
+    if (next === 'comments') setVisitedComments(true)
+    setView(next)
+  }
+  function focusTab(event) {
+    event.preventDefault()
+    tabList.current?.querySelector('[aria-selected="true"]')?.focus({ preventScroll: true })
+  }
+  function restoreFocus(event) {
+    event.preventDefault()
+    const target = opener.isConnected ? opener : document.querySelector('[data-review-plat][aria-pressed="true"]')
+    target?.focus({ preventScroll: true })
+  }
   const { snap, analysis } = row
   const names = new Set([...(platformMetrics[row.platform] ?? []), ...Object.keys(snap?.metrics ?? {})])
-  return <dialog ref={dialog} className="review-drawer" aria-labelledby="review-analysis-title" onClose={onClose}>
-    <header className="dialog-header">
-      <div><div className="plat-cell"><Logo id={row.platform} small />{platform(row.platform)?.name ?? row.platform}</div>
-        <h2 id="review-analysis-title">{row.work?.title ?? row.workId}</h2><small>{releaseText(row)}</small></div>
-      <Action className="btn btn-pill" onClick={() => dialog.current.close()}>关闭</Action>
-    </header>
-    {row.platform === 'douyin' && <div className="review-drawer-switch" role="group" aria-label="分析视图">
-      <Action className="filter-pill" aria-pressed={view === 'metrics'} onClick={() => setView('metrics')}>指标</Action>
-      <Action className="filter-pill" aria-pressed={view === 'comments'} onClick={() => {
-        setVisitedComments(true)
-        setView('comments')
-      }}>评论</Action>
-    </div>}
-    {visitedComments && <div className="dialog-body" hidden={view !== 'comments'}><WorkComments row={row} /></div>}
-    <div className="dialog-body" hidden={view !== 'metrics'}>
-      <section className="review-metric-section"><h3>流量与互动</h3>
-        {snap ? <><p>基础采集于 {when(snap.capturedAt)}{snap.window && ` · ${snap.window}`}</p>
-          <MetricList observation={snap} names={[...names]} /></> : <p>待采集</p>}
-      </section>
-      {analysis ? <MetricGroups snap={analysis} /> : snap && analysisMetrics[row.platform] && <p className="review-meta">暂无详情快照</p>}
-      <Sources snap={snap} analysis={analysis} />
-    </div>
-  </dialog>
+  return <Dialog.Root open onOpenChange={open => { if (!open) onClose() }}>
+    <Dialog.Portal>
+      <Dialog.Overlay className="review-drawer-overlay" />
+      <Dialog.Content className="review-drawer" onOpenAutoFocus={focusTab} onCloseAutoFocus={restoreFocus}
+        onInteractOutside={event => event.preventDefault()}>
+        <header className="dialog-header">
+          <div><div className="plat-cell"><Logo id={row.platform} small />{platform(row.platform)?.name ?? row.platform}</div>
+            <Dialog.Title id="review-analysis-title">{row.work?.title ?? row.workId}</Dialog.Title>
+            <small>{editionLabels[editionForPlatform(row.platform)]} · {releaseText(row)}{snap?.account && ` · 账号 ${snap.account}`}</small></div>
+          <Dialog.Close className="btn btn-pill">关闭</Dialog.Close>
+        </header>
+        <Tabs.Root activationMode="manual" value={view} onValueChange={changeView}>
+          <Tabs.List ref={tabList} className="review-drawer-switch" aria-label="分析视图">
+            <Tabs.Trigger className="filter-pill" value="advice">调整方案</Tabs.Trigger>
+            <Tabs.Trigger className="filter-pill" value="metrics">指标</Tabs.Trigger>
+            {row.platform === 'douyin' && <Tabs.Trigger className="filter-pill" value="comments">评论</Tabs.Trigger>}
+          </Tabs.List>
+          <Tabs.Content value="advice">{view === 'advice' && <AdvicePlan advice={adviceFor(row)} />}</Tabs.Content>
+          <Tabs.Content value="metrics" className="dialog-body">
+            <section className="review-metric-section"><h3>流量与互动</h3>
+              {snap ? <><p>基础采集于 {when(snap.capturedAt)}{snap.window && ` · ${snap.window}`}</p>
+                <MetricList observation={snap} names={[...names]} /></> : <p>待采集</p>}
+            </section>
+            {analysis ? <MetricGroups snap={analysis} /> : snap && analysisMetrics[row.platform] && <p className="review-meta">暂无详情快照</p>}
+            <Sources snap={snap} analysis={analysis} />
+          </Tabs.Content>
+          {row.platform === 'douyin' && <Tabs.Content value="comments" className="dialog-body" forceMount={visitedComments} hidden={view !== 'comments'}>
+            <WorkComments row={row} />
+          </Tabs.Content>}
+        </Tabs.Root>
+      </Dialog.Content>
+    </Dialog.Portal>
+  </Dialog.Root>
 }
 
 function PlatformRow({ row, onAnalyze }) {
@@ -287,21 +347,59 @@ function PlatformRow({ row, onAnalyze }) {
   </li>
 }
 
-function WorkOverview({ groups, onAnalyze }) {
+function priorityAdvice(rows, adviceFor) {
+  const priority = new Map()
+  const followUp = new Map()
+  for (const row of rows) {
+    const advice = adviceFor(row)
+    const bucket = ['experiment', 'preserve'].includes(advice.kind) ? priority : followUp
+    const action = advice.action.trim()
+    if (!bucket.has(action)) bucket.set(action, { row, advice })
+    if (priority.size === 3) break
+  }
+  for (const [action, item] of followUp) {
+    if (priority.size === 3) break
+    if (!priority.has(action)) priority.set(action, item)
+  }
+  return [...priority.values()]
+}
+
+function ReviewPanelHead({ title, note, rows, groups, adviceFor, onAnalyze }) {
+  const { platform } = useDesk()
+  const [open, setOpen] = React.useState(false)
+  const items = open && priorityAdvice(rows ?? [...groups.values()].flat(), adviceFor)
+  return <>
+    <div className="table-head-pad"><h3 id="review-sheet-title">{title}</h3>
+      <div className="review-panel-actions"><span className="note">{note}</span>
+        <Action className="btn btn-soft btn-sm" aria-expanded={open} aria-controls="review-summary" onClick={() => setOpen(!open)}>复盘建议</Action>
+      </div>
+    </div>
+    <section id="review-summary" className="review-summary" aria-label="当前筛选的复盘建议" hidden={!open}>
+      {open && <><h4>当前筛选 · 优先实验与复查</h4><ol>{items.map(({ row, advice }) =>
+        <li key={pairKey(row)}><strong>{row.work?.title ?? row.workId} · {editionLabels[editionForPlatform(row.platform)]} · {platform(row.platform)?.name ?? row.platform}</strong>
+          <p>{advice.action}</p><Action aria-haspopup="dialog" aria-label={`${row.work?.title ?? row.workId} · ${platform(row.platform)?.name ?? row.platform} · 完整方案`}
+            onClick={event => onAnalyze(row, event.currentTarget)}>查看完整方案</Action>
+        </li>)}</ol></>}
+    </section>
+  </>
+}
+
+function WorkOverview({ groups, adviceFor, onAnalyze }) {
   return <section className="panel table-panel review-overview">
-    <div className="table-head-pad"><h3>作品表现</h3><span className="note">{groups.size} 件作品 · 最近一次采集</span></div>
+    <ReviewPanelHead title="作品表现" note={`${groups.size} 件作品 · 最近一次采集`} groups={groups} adviceFor={adviceFor} onAnalyze={onAnalyze} />
     {[...groups].map(([workId, rows]) => <article className="review-work" key={workId}>
       <WorkCell row={rows[0]} />
-      <ul>{rows.map(row => <PlatformRow key={row.platform} row={row} onAnalyze={onAnalyze} />)}</ul>
+      <EditionGroups items={rows}>{group => <ul>{group.map(row =>
+        <PlatformRow key={row.platform} row={row} onAnalyze={onAnalyze} />)}</ul>}</EditionGroups>
     </article>)}
   </section>
 }
 
-function ReviewMatrix({ platformId, rows, onAnalyze }) {
+function ReviewMatrix({ platformId, rows, adviceFor, onAnalyze }) {
   const { shortDate, platform } = useDesk()
   const names = [...new Set([...(platformMetrics[platformId] ?? []), ...rows.flatMap(row => Object.keys(row.snap?.metrics ?? {}))])]
   return <section className="panel table-panel review-sheet">
-    <div className="table-head-pad"><h3 id="review-sheet-title">{platform(platformId)?.name ?? platformId}作品指标</h3><span className="note">最近一次采集</span></div>
+    <ReviewPanelHead title={`${platform(platformId)?.name ?? platformId}作品指标`} note={`${editionLabels[editionForPlatform(platformId)]} · 最近一次采集`} rows={rows} adviceFor={adviceFor} onAnalyze={onAnalyze} />
     <div className="table-wrap" role="region" aria-labelledby="review-sheet-title" tabIndex={0}><table aria-labelledby="review-sheet-title">
       <thead><tr><th scope="col">期数与标题</th>{names.map(name => <th scope="col" key={name} className="num-col">{name}</th>)}<th scope="col">分析</th></tr></thead>
       <tbody>{rows.map(row => <tr key={row.workId}>
@@ -326,6 +424,7 @@ function Snapshot({ snap, previous, work }) {
       <div className="plat-cell"><Logo id={snap.platform} small /><span>{platform(snap.platform)?.name ?? snap.platform}</span></div>
       <time>{when(snap.capturedAt)}{ageText && ` · ${ageText}`}</time>
     </div>
+    {snap.window && <p className="review-meta">{snap.window}</p>}
     <MetricList observation={snap} previous={previous} />
     {!!snap.metricGroups?.length && <details className="traffic-history"><summary>作品分析指标</summary><MetricGroups snap={snap} /></details>}
     <Sources snap={snap} analysis={snap} />
@@ -338,22 +437,22 @@ function WorkHistory({ workId, snapshots }) {
   const work = workById(workId)
   return <article className="review-work-card">
     <WorkCardHeading workId={workId}>{platforms.length} 个平台 · {snapshots.length} 次采集</WorkCardHeading>
-    {platforms.map(id => {
-      const [current, ...history] = snapshots.filter(s => s.platform === id)
+    <EditionGroups items={snapshots}>{group => [...new Set(group.map(snap => snap.platform))].map(id => {
+      const [current, ...history] = group.filter(s => s.platform === id)
       return <div key={id}>
         <Snapshot snap={current} previous={history[0]} work={work} />
         {history.length > 0 && <details className="traffic-history"><summary>{platform(id)?.name} · 以往采集（{history.length}）</summary>
-          {history.map((snap, index) => <Snapshot key={snap.id ?? `${snap.capturedAt}/${index}`} snap={snap} work={work} />)}
+          {history.map((snap, index) => <Snapshot key={`${snap.id ?? snap.capturedAt}/${index}`} snap={snap} work={work} />)}
         </details>}
       </div>
-    })}
+    })}</EditionGroups>
   </article>
 }
 
 function ScopedTotals({ rows }) {
   const totals = []
   for (const [id, metric, label] of [['xhs', '观看数', '小红书观看'], ['channels', '播放次数', '视频号播放'],
-    ['stickers', '累计发送', '表情包发送'], ['stickers', '累计下载', '表情包下载']]) {
+    ['youtube', '观看次数', 'YouTube 观看'], ['stickers', '累计发送', '表情包发送'], ['stickers', '累计下载', '表情包下载']]) {
     const items = rows.filter(row => row.platform === id)
     if (!items.length) continue
     const known = items.filter(row => Number.isFinite(row.snap?.metrics[metric]))
@@ -376,26 +475,30 @@ function CollectionTools({ request, refresh }) {
 
 export function Review({ filter = {}, setFilter, request, refresh }) {
   const { catalog, platform, parseTime, live } = useDesk()
+  const edition = filter.edition ?? ''
   const active = filter.platform ?? ''
   const rangeKey = active === 'stickers' ? 'stickerRange' : 'range'
   const range = filter[rangeKey] ?? (active === 'stickers' ? 'all' : '')
   const allTime = range === 'all'
   const [historyOpen, setHistoryOpen] = React.useState(false)
   const [selected, setSelected] = React.useState(null)
-  const opener = React.useRef(null)
-  function openAnalysis(row, button, initialView = 'metrics') {
-    opener.current = button
-    setSelected({ row, initialView })
+  function openAnalysis(row, opener, initialView = 'advice') {
+    setSelected({ key: pairKey(row), initialView, opener })
   }
-  function closeAnalysis() {
-    setSelected(null)
-    const target = opener.current?.isConnected ? opener.current : document.querySelector('[data-review-plat][aria-pressed="true"]')
-    target?.focus({ preventScroll: true })
-    opener.current = null
-  }
+  const closeAnalysis = React.useCallback(() => setSelected(null), [])
+  // Catalog refreshes replace rows. Share advice only for the same observation and catalog.
+  const adviceFor = React.useMemo(() => {
+    const cache = new WeakMap()
+    return row => {
+      if (!cache.has(row)) cache.set(row, buildReviewAdvice(row, catalog))
+      return cache.get(row)
+    }
+  }, [catalog])
   const [, tick] = React.useReducer(value => value + 1, 0)
-  const rows = React.useMemo(() => reviewRows(catalog, live, parseTime), [catalog, live, parseTime])
-  const platformIds = [...new Set([...catalog.platforms.map(p => p.id), ...rows.map(row => row.platform)])]
+  const snapshots = React.useMemo(() => workSnapshots(catalog), [catalog])
+  const rows = React.useMemo(() => reviewRows(catalog, snapshots, live, parseTime), [catalog, snapshots, live, parseTime])
+  const matchesEdition = id => !edition || editionForPlatform(id) === edition
+  const platformIds = [...new Set([...catalog.platforms.map(p => p.id), ...rows.map(row => row.platform)])].filter(matchesEdition)
   const now = Date.now()
   // Recheck the window when an open page crosses a publication or seven-day boundary.
   React.useEffect(() => {
@@ -406,17 +509,27 @@ export function Review({ filter = {}, setFilter, request, refresh }) {
       return () => clearTimeout(timer)
     }
   }, [rows, allTime, now])
-  const visible = rows.filter(row => (!active || row.platform === active) && (allTime || (
+  const visible = rows.filter(row => matchesEdition(row.platform) && (!active || row.platform === active) && (allTime || (
     (row.platform !== 'stickers' || active === 'stickers') && row.time <= now && row.time > now - week
   )))
+  const selectedRow = selected && visible.find(row => pairKey(row) === selected.key)
+  React.useLayoutEffect(() => {
+    if (selected && !selectedRow) closeAnalysis()
+  }, [selected, selectedRow, closeAnalysis])
   const groups = groupByWork(visible)
   const pairs = new Set(visible.map(pairKey))
-  const history = catalog.snapshots.filter(snap => pairs.has(pairKey(snap)))
+  const history = snapshots.filter(snap => pairs.has(pairKey(snap)))
+  const pending = visible.filter(row => !row.snap).length
   const histories = historyOpen && groupByWork(history.sort((a, b) => parseTime(b.capturedAt) - parseTime(a.capturedAt)))
   const recentLabel = active === 'stickers' ? '上架未满 7 天' : '发布未满 7 天'
   return <>
     <PageHead title="数据复盘" />
+    <CollectionTools request={request} refresh={refresh} />
     <div className="filters">
+      <FilterSelect name="edition" label="按版本筛选" choices={editionChoices} filter={filter} setFilter={next => {
+        const incompatible = active && next.edition && editionForPlatform(active) !== next.edition
+        setFilter(incompatible ? { ...next, platform: '' } : next)
+      }} />
       <div className="filter-pills" role="group" aria-label="按平台筛选作品">
         {['', ...platformIds].map(id => <Action key={id} className={`filter-pill${active === id ? ' on' : ''}`} aria-pressed={active === id}
           data-review-plat={id} onClick={() => setFilter({ ...filter, platform: id })}>
@@ -426,11 +539,16 @@ export function Review({ filter = {}, setFilter, request, refresh }) {
       <FilterSelect name={rangeKey} label="按发布时间筛选" choices={[['', recentLabel], ['all', '全部时间']]}
         filter={{ ...filter, [rangeKey]: range }} setFilter={setFilter} />
     </div>
-    <CollectionTools request={request} refresh={refresh} />
-    <div id="results">{visible.length ? active ? <ReviewMatrix platformId={active} rows={visible} onAnalyze={openAnalysis} /> :
-      <WorkOverview groups={groups} onAnalyze={openAnalysis} /> :
+    <section className="g4" aria-label="当前筛选的复盘统计">
+      <Kpi label="作品数" value={groups.size} />
+      <Kpi label="作品平台记录" value={visible.length} />
+      <Kpi label="已采集记录" value={visible.length - pending} />
+      <Kpi label="待采集记录" value={pending} />
+    </section>
+    <div id="results">{visible.length ? active ? <ReviewMatrix key={`${active}/${range}`} platformId={active} rows={visible} adviceFor={adviceFor} onAnalyze={openAnalysis} /> :
+      <WorkOverview key={range} groups={groups} adviceFor={adviceFor} onAnalyze={openAnalysis} /> :
       <p className="empty-state">{platform(active)?.name ?? (active || '全部平台')} · {allTime ? '全部时间' : recentLabel}暂无作品记录。</p>}</div>
-    {selected && <AnalysisDialog {...selected} onClose={closeAnalysis} />}
+    {selectedRow && <AnalysisDialog key={selected.key} row={selectedRow} initialView={selected.initialView} opener={selected.opener} adviceFor={adviceFor} onClose={closeAnalysis} />}
     <details className="panel review-history" onToggle={event => {
       if (event.target === event.currentTarget) setHistoryOpen(event.currentTarget.open)
     }}>

@@ -17,11 +17,19 @@ $cli = Join-Path $skillDir 'scripts/desk_queue.mjs'
 
 - 自动会话执行 `node $cli show $env:CREATOR_DESK_TASK`。只处理分配的任务。`CREATOR_DESK_PHASE=receipt` 时直接进入回执核对。
 - 手动会话执行 `node $cli list --active`，用 `node $cli show <taskId>` 核对指定任务。根据用户要求可用 `enqueue --work <workId> --platforms <p1,p2>` 入队，对准备处理的 `queued` 任务执行 `claim <taskId>`。
-- 准备表单前确认任务为 `running`。读取 `details.blocked`、平台账号和作品管理页，已有发布或审核记录时停止。读取 `details.platform.upload`、`details.assets[].path`、`details.materials` 以及任务备注，确认素材齐全。
+- 准备表单前确认任务为 `running`。读取 `details.blocked`、平台账号和作品管理页，已有发布或审核记录时停止。读取 `details.platform.upload`、`details.assets[].path`、`details.materials` 以及任务备注，确认素材齐全后执行下列发布前检查。
+
+## 发布前检查成片和公开文案
+
+所有系列的视频任务都执行本节。自动派发、手动接单、登录后恢复均适用。完成任务与素材核对后，在上传成片或填写文案前检查，交还前再回读。回执核对沿用只读流程。
+
+1. **片头**。查看本次实际要上传的成片，从开头看到正片开始，确认画面默认省略「AI 画面演绎」等制作提示。用户明确要求或平台明确规定显示时，按该次要求保留。发现旧提示时，若当前任务素材中已有同一作品、同一平台版本并经核对的更新成片，使用该成片。否则用 `fail <taskId> --message` 记录具体素材、字样和出现时间，等更新素材后重新派发。恢复任务遇到平台草稿已上传旧版时，从实际预览确认版本。有可用的更新成片且平台提供替换入口时，替换后重新回读。旧版仍在草稿且无法替换时，回写 `fail` 说明情况，避免把旧成片交给用户提交。
+2. **文案**。核对 `details.materials.title`、`body`、`topics` 和本次准备使用的首评。默认省略纯制作说明，例如「AI 画面演绎」「使用 AI 生成画面或配音」。若旧文案带有明确独立的制作说明，在本次平台填表时去掉该说明，保留已经确定的标题、正文含义、话题与史料出处。作品以 AI 为主题时保留相关内容。用户明确要求或平台明确规定公开标注时，按该次要求填写。
+3. **平台声明和回读**。根据素材事实和平台要求，填写发布页上独立的合成内容声明。填好后核对平台草稿预览、公开文案和声明状态。登录恢复时用最新任务素材重新核对，避免把已去掉的说明从旧草稿带回来。
 
 ## 填写与交还
 
-1. 阅读当前安装的 `ego-browser` 技能。首次执行时打开任务给出的上传入口。若 `result.resumeAfterLogin=true`，先用 `result.taskSpaceId` 取回原空间，定位 `result.pageLabel`，核对平台、账号、作品、已填字段和上传进度。
+1. 阅读当前安装的 `ego-browser` 技能。首次执行时打开任务给出的上传入口。若 `result.resumeAfterLogin=true`，先用 `result.taskSpaceId` 取回原空间，定位 `result.pageLabel`，核对平台、账号、作品、已填字段和上传进度，按发布前检查结果更新旧草稿。
 2. 遇到登录、扫码或验证码时记录当前空间 ID 和原标签，执行 `await task.handOff()`。交还成功后用 `await-login <taskId> --space <spaceId> --page <label> --message "请在原页面完成验证，然后回工作台继续"` 回写并退出。
 3. 确认目标账号后，按平台要求补齐成片、封面、标题、正文、话题，以及用户指定的合集、可见范围和 AI 声明。等待已有上传或转码完成，逐项回读核对。无法确认账号、原页、素材或填写结果时，用 `fail <taskId> --message "具体原因"` 回写并退出。
 4. 保留页面并执行 `await task.handOff()`，用 `await-user <taskId> --space <spaceId> --page <label> --message "已核对的内容和待用户确认事项"` 回写。最终的发布、投稿、发表或预约发布均由用户操作。

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -117,6 +117,36 @@ test('concurrent requests reuse one watch and report existing tasks and channel 
   }
 })
 
+test('local sticker records distinguish approval from review and listing', async () => {
+  const data = join(dir, '自媒体工作台', 'data')
+  mkdirSync(data, { recursive: true })
+  writeFileSync(join(data, 'catalog-legacy.json'), JSON.stringify({ stickers: {
+    directory: '专辑', series: '表情包', sourcePath: '表情.md',
+  } }))
+  const statuses = ['审核通过', '审核通过 · 待上架', '待上架', '审核中', '待审核', '已上架']
+  writeFileSync(join(dir, '表情.md'), statuses.map((status, i) => `| ${i + 1}期 | 表情${i} | ${status} | 20 | — | — | — |`).join('\n'))
+  const { works } = await fetch(origin + '/api/catalog').then(res => res.json())
+  const actual = statuses.map((_, i) => works.find(work => work.id === `stickers-${i + 1}期`).channels.stickers.status)
+  assert.deepEqual(actual, ['approved', 'approved', 'approved', 'review', 'queued', 'listed'])
+})
+
+test('approved is a sticker-only manual state and blocks a second upload or watch', async () => {
+  const workId = 'approved-album'
+  work(workId)
+  for (const platform of ['xhs', 'channels', 'stickers']) {
+    const { code } = await request('/api/plans', { workId, platform, status: 'approved' })
+    assert.equal(code, platform === 'stickers' ? 200 : 400)
+  }
+  assert.equal((await request('/api/plans', { workId, platform: 'xhs', status: ['approved'] })).code, 400)
+  assert.equal((await request('/api/publish-receipt', { workId, platform: 'stickers', status: 'queued', submittedAt: '2025-01-01T12:00' })).code, 409)
+  const draft = await fetch(`${origin}/api/publish?workId=${workId}&platform=stickers`).then(res => res.json())
+  assert.equal(draft.channel.status, 'approved')
+  assert.match(draft.blocked, /上架/)
+  const { data } = await watch(workId, { platform: 'stickers' })
+  assert.deepEqual([data.status, data.watching, data.taskId], ['approved', false, null])
+  assert.equal((await request('/api/plans', { workId, platform: 'stickers', status: 'listed' })).code, 400)
+})
+
 test('trusted account selection respects channel configuration, series, platform, and conflicting published evidence', async () => {
   const series = 'series'
   for (const id of ['previous', 'draft', 'same', 'current', 'configured', 'direct-conflict', 'ambiguous']) work(id, series)
@@ -182,4 +212,41 @@ test('cancelling an active watch revokes its token and permits a new watch', asy
   assert.equal((await update(taskId, { status: 'done', receipt }, { 'x-desk-run': launch.token })).code, 409)
   assert.equal(row(taskId).status, 'cancelled')
   assert.notEqual((await watch('cancel')).data.taskId, taskId)
+})
+
+test('immediate check-receipt wakes backed-off or manual tasks and manualPublished allows earlier platform timestamps', async () => {
+  work('manual-check', 'manual series')
+  work('manual-prior', 'manual series')
+  plan('manual-prior', { status: 'published', account: '手动账号' })
+  // 1. Trigger manualPublished check on a channel that has no task yet.
+  const first = await request('/api/agent/check-receipt', { workId: 'manual-check', platform: 'youtube', manualPublished: true })
+  assert.equal(first.code, 200)
+  const taskId = first.data.task.id
+  assert.equal(first.data.task.status, 'awaiting_user')
+  assert.equal(first.data.task.autoStart, true)
+  assert.equal(first.data.task.result.manualPublished, true)
+  assert.ok(first.data.task.result.receiptNextCheckAt <= Date.now() + 1000)
+  // Wait briefly for the mock runner to launch receipt phase and verify YouTube Studio hint is present.
+  await new Promise(resolve => setTimeout(resolve, 120))
+  const launch = JSON.parse(readFileSync(join(dir, 'launch.json')))
+  assert.equal(launch.id, taskId)
+  assert.equal(launch.phase, 'receipt')
+  assert.match(launch.args.at(-1), /studio\.youtube\.com\/video\//)
+  // Even though submittedAt is earlier than handedOffAt, manualPublished allows completion while enforcing account & URL.
+  const headers = { 'x-desk-run': launch.token }
+  assert.equal((await update(taskId, { status: 'done', receipt: { account: '手动账号', status: 'published', submittedAt: '2025-01-01T08:00', url: 'https://bad.example/x', evidence: 'Studio' } }, headers)).code, 409)
+  assert.equal((await update(taskId, { status: 'done', receipt: { account: '手动账号', status: 'published', submittedAt: '2025-01-01T08:00', url: 'https://youtube.com/shorts/AbCdEfGhIjK', evidence: 'YouTube Studio 核实发布时间' } }, headers)).code, 200)
+  assert.equal(row(taskId).status, 'done')
+
+  // 2. Existing manual awaiting_user task (autoStart: false) can be woken via { id }.
+  work('wake-me')
+  const { data: { created: [wakeId] } } = await request('/api/agent/tasks', { workId: 'wake-me', platform: 'xhs' })
+  assert.equal((await request('/api/agent/check-receipt', { id: wakeId })).code, 409)
+  await update(wakeId, { status: 'running' })
+  await update(wakeId, { status: 'awaiting_user' })
+  const woken = await request('/api/agent/check-receipt', { id: wakeId })
+  assert.equal(woken.code, 200)
+  assert.equal(woken.data.task.autoStart, true)
+  assert.ok(woken.data.task.result.receiptNextCheckAt <= Date.now() + 1000)
+  await update(wakeId, { status: 'cancelled' })
 })

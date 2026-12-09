@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { editionForPlatform } from '../work-editions.mjs'
 import { CatalogContext, todayBeijing } from './shared'
 import Overview from './Overview'
+import useStickerSync from './useStickerSync'
 import { Distribution, Archive, Calendar, Review, AgentQueue } from './Views'
 import Dialogs from './Dialogs'
 import { registerPublishWatch } from '../chrome-extension/desk-api'
@@ -15,8 +17,16 @@ async function request(path, body, signal) {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
   })
   const payload = await res.json()
-  if (!res.ok) throw new Error(payload.error || '工作台暂时无法读取资料。')
+  if (!res.ok) {
+    const error = new Error(payload.error || '工作台暂时无法读取资料。')
+    error.status = res.status
+    throw error
+  }
   return payload
+}
+
+function hasEditingFocus() {
+  return document.activeElement?.closest('input, select, textarea, [contenteditable=true], [data-filter], .filter-select-content')
 }
 
 function Clock() {
@@ -118,6 +128,7 @@ export default function Workbench() {
   const setDialog = useCallback(next => updateDialog(previous => {
     const target = typeof next === 'function' ? next(previous) : next
     if (!target) return previous?.parent ?? null
+    if (target.type === 'detail' && !target.edition && previous?.parent?.type === 'detail' && previous.parent.workId === target.workId) return previous.parent
     if (target === previous || target.type === 'detail') return target
     if (previous?.type === 'detail' || previous?.type === 'publish') return { ...target, parent: previous }
     return target
@@ -149,6 +160,9 @@ export default function Workbench() {
     }
   }, [])
 
+  const stickerSync = useStickerSync(request, refresh)
+  const unreadChanges = stickerSync.job?.reminders?.unreadCount ?? 0
+
   useEffect(() => {
     function navigate() {
       reportError('')
@@ -170,7 +184,8 @@ export default function Workbench() {
   useEffect(() => {
     if (dialog || syncing) return
     let disposed = false, busy = false
-    const idle = () => !document.hidden && !document.activeElement?.matches('input,select,textarea,[contenteditable=true]') && window.getSelection()?.isCollapsed !== false
+    const idle = () => !document.hidden && !hasEditingFocus() && window.getSelection()?.isCollapsed !== false &&
+      !document.querySelector('[role="listbox"][data-state="open"]')
     async function poll(checkVersion) {
       if (busy || !idle()) return
       busy = true
@@ -258,29 +273,43 @@ export default function Workbench() {
     if (!button || event.defaultPrevented || button.disabled || !catalog) return
     reportError('')
     const data = button.dataset
-    if (data.close) setDialog(null)
-    else if (data.work) setDialog({ type: 'detail', workId: data.work })
-    else if (data.edit || 'openPlan' in data) setDialog({ type: 'plan', workId: data.edit, platformId: data.channel, returnDetail: dialog?.type === 'detail' })
+    if (data.work) setDialog({ type: 'detail', workId: data.work, edition: data.edition })
+    else if (data.edit || 'openPlan' in data) setDialog({ type: 'plan', workId: data.edit, platformId: data.channel || data.defaultPlatform, returnDetail: dialog?.type === 'detail' })
+    else if ('openReminders' in data) setDialog({ type: 'reminders' })
     else if ('create' in data) setDialog({ type: 'work' })
-    else if (data.choosePublish) setDialog({ type: 'publish', workId: data.choosePublish })
+    else if (data.choosePublish) setDialog({ type: 'publish', workId: data.choosePublish, edition: data.edition })
     else if (data.launch) setDialog({ type: 'help', workId: data.launch, platformId: data.channel })
-    else if (data.agentPick) setDialog({ type: 'enqueue', workId: data.agentPick })
+    else if (data.agentPick) setDialog({ type: 'enqueue', workId: data.agentPick, edition: data.edition })
     else if (data.agentModel) setDialog({ type: 'model', id: data.agentModel })
     else if (data.agentStart) await act(data.agentStart, '/api/agent/start', {})
-    else if (data.agentResume) await act(data.agentResume, '/api/agent/resume', {})
+    else if (data.agentResume) await act(data.agentResume, '/api/agent/resume', data.refreshMaterials ? { refreshMaterials: true } : {})
+    else if (data.agentCheck) await act(data.agentCheck, '/api/agent/check-receipt', {})
+    else if (data.checkPublished) await act(`${data.checkPublished}:${data.channel}`, '/api/agent/check-receipt', { workId: data.checkPublished, platform: data.channel, manualPublished: true })
     else if (data.agentCancel) await act(data.agentCancel, '/api/agent/tasks/update', { status: 'cancelled', message: '用户在工作台取消任务' })
     else if (data.agentRemove) await act(data.agentRemove, '/api/agent/tasks/remove', {})
     else if (data.hero) setHero(data.hero)
     else if (data.goto) go(data.goto, data.gotoStatus ? { status: data.gotoStatus } : {})
     else if (data.platform) go('distribution', { platform: data.platform })
     else if ('copyAgentPrompt' in data || data.copy) {
-      const text = data.copy ? catalog.works.find(w => w.id === data.copyWork)?.channels[data.copy]?.copyText : document.getElementById('agent-prompt-code')?.textContent
+      let text
+      if (data.copy) {
+        const work = catalog.works.find(item => item.id === data.copyWork)
+        const config = work?.editions?.[editionForPlatform(data.copy)]
+        if (config?.paths?.copy || config?.copy) {
+          try {
+            const query = new URLSearchParams({ workId: work.id, platform: data.copy })
+            const draft = await request(`/api/publish?${query}`)
+            if (!draft.materials?.sourceText || draft.materialError) throw new Error(draft.materialError || '当前版本缺少平台文案。')
+            text = draft.materials.sourceText
+          } catch (error) { reportError(error.message); return }
+        } else text = work?.channels[data.copy]?.copyText
+      } else text = document.getElementById('agent-prompt-code')?.textContent
       try { await navigator.clipboard.writeText(text || '') }
       catch { reportError('无法访问剪贴板。') }
     }
   }
   function preserveEditingFocus(event) {
-    if (document.activeElement?.matches('input, textarea, select, [contenteditable=true]') || window.getSelection()?.isCollapsed === false) {
+    if (hasEditingFocus() || window.getSelection()?.isCollapsed === false) {
       event.preventDefault()
     }
   }
@@ -312,7 +341,8 @@ export default function Workbench() {
             <nav className="nav-pills" aria-label="工作台导航">
               {Object.entries(views).map(([name, label]) => (
                 <a key={name} href={`#${name}`} data-view={name} aria-current={view === name ? 'page' : undefined}>
-                  {label}{name === 'agent' && <span className="nav-badge" id="agent-badge" hidden={!count}>{count}</span>}
+                  {label}
+                  {name === 'agent' && <span className="nav-badge" id="agent-badge" hidden={!count}>{count}</span>}
                 </a>
               ))}
             </nav>
@@ -324,6 +354,11 @@ export default function Workbench() {
                 </span>
               </div>
               <div className="top-actions">
+                <button id="reminders-btn" type="button" className="btn btn-pill reminders-trigger" data-open-reminders=""
+                  disabled={!catalog} onMouseDown={preserveEditingFocus}
+                  aria-label={unreadChanges > 0 ? `页面提醒，${unreadChanges} 条未读` : '页面提醒'}>
+                  提醒{unreadChanges > 0 && <span className="nav-badge" aria-hidden="true">{unreadChanges}</span>}
+                </button>
                 <button id="refresh" className="btn btn-pill" disabled={syncing} onMouseDown={preserveEditingFocus} onClick={syncManually}>
                   {syncing ? '同步中…' : '同步作品'}
                 </button>
@@ -338,12 +373,12 @@ export default function Workbench() {
               {catalog ? (
                 <Section catalog={catalog} filter={filter} setFilter={setFilter} calendarMonth={calendarMonth}
                   setCalendarMonth={setCalendarMonth} heroWorkId={heroWorkId}
-                  pendingAgentActions={pendingAgentActions} request={request} refresh={refresh} preserveEditingFocus={preserveEditingFocus} />
+                  pendingAgentActions={pendingAgentActions} stickerSync={stickerSync} request={request} refresh={refresh} preserveEditingFocus={preserveEditingFocus} />
               ) : <p className="empty-state">{error || '正在读取工作区记录…'}</p>}
             </div>
           </main>
         </div>
-        {catalog && <Dialogs dialog={dialog} setDialog={setDialog} refresh={refresh} actionError={actionError} reportError={reportError} request={request} />}
+        {catalog && <Dialogs dialog={dialog} setDialog={setDialog} refresh={refresh} actionError={actionError} reportError={reportError} request={request} stickerSync={stickerSync} preserveEditingFocus={preserveEditingFocus} />}
       </div>
     </CatalogContext.Provider>
   )

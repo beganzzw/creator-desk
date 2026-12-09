@@ -3,6 +3,12 @@
  * POST {action:'start', mode:'works'|'account', platform, account?, workIds?:string[]}.
  * Omit workIds for all eligible works of this platform/account. Explicit [] is invalid.
  * POST {action:'resume'|'cancel', taskId} or {action:'settings', autoTrack:boolean}.
+ * POST {action:'retry',batchId,taskId?,version?} queues failed entries of the current, non-running batch only.
+ * Omit taskId for all failures. Include the displayed version to reject delayed duplicate requests (409).
+ * Parked/previous batches and standalone tasks cannot be retried. A manual retry of an unattended failure is interactive.
+ * Entries expose attempts (reader launches), autoRetries (automatic retries scheduled), lastFailure (null or
+ * {reason,message,at}) and canRetry. Old tasks infer one attempt if already started. Each manual retry resets
+ * the one-retry budget for a verified transient reader error or expired lease. Counters and faults survive restart.
  * POST {action:'start',scope:'all',mode:'works'|'account',accounts?:[{platform,account}]}.
  * Omitting platform also selects all. accounts initializes additional manual account inventories.
  * State.batch is null for a legacy single task, otherwise {id,automatic,status,entries,...}.
@@ -44,6 +50,7 @@ import { promisify } from 'node:util'
 import { liveStates, platforms } from './catalog.mjs'
 import { beijingDay, createFollowerStore } from './follower-store.mjs'
 import { publishMaterial } from './publish-material.mjs'
+import { readerReason, temporaryReaderReasons } from './scripts/traffic-reader-errors.mjs'
 import { app } from './runtime-paths.mjs'
 
 const executeFile = promisify(execFile)
@@ -53,6 +60,25 @@ const platformIds = new Set(platforms.map(p => p.id))
 const hour = 3_600_000
 const day = 24 * hour
 const leaseMs = 10 * 60_000
+const failureLabels = {
+  browser_error: '浏览器读取失败，未提供可核验的具体原因。', browser_timeout: '浏览器读取超时。',
+  browser_disconnected: '浏览器连接中断。', browser_context_lost: '页面导航导致读取上下文失效。',
+  permission_denied: '平台或浏览器拒绝访问。', account_mismatch: '平台账号不符。', account_changed: '平台账号已切换。',
+  login_required: '需要登录。', reader_unavailable: '本机读取脚本不可用。', unverified_result: '平台未返回可核验的数据。',
+  account_unverified: '无法核验登录账号。', work_owner_mismatch: '平台作品与当前账号不符。',
+  list_unverified: '无法核验平台作品列表。', unreadable_metrics: '平台指标格式无效。',
+  invalid_follower_observation: '粉丝读数未通过校验。', login_handoff_failed: '登录窗口交接失败，请手动重试。',
+  lease_expired: '读取任务超时，原读取结果已失效。',
+}
+class ObservationError extends Error {}
+const attemptsOf = t => t.attempts ?? Number(Boolean(t.startedAt || ['running', 'done', 'failed', 'awaiting_login', 'cancelled'].includes(t.status)))
+function latestFailure(t) {
+  if (t.lastFailure || t.status !== 'failed') return t.lastFailure ?? null
+  const reason = readerReason(t.message)
+  const message = Object.hasOwn(failureLabels, t.message) ? failureLabels[t.message] : t.message
+  return { reason, message, at: t.updatedAt ?? t.startedAt ?? null }
+}
+
 const text = value => typeof value === 'string' ? value.trim() : ''
 const validAccount = value => typeof value === 'string' && value.length <= 128 && text(value) && !/[\u0000-\u001f\u007f]/u.test(value)
 const composite = (...fields) => JSON.stringify(fields)
@@ -91,10 +117,11 @@ async function readPlatform(job) {
     const specifier = script.href.replaceAll("'", '%27').replaceAll('$', '%24')
     const { stdout, stderr } = await executeFile(process.platform === 'win32' ? 'ego-browser.exe' : 'ego-browser',
       ['nodejs', '-e', `await import('${specifier}')`], { timeout: 240_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true })
+      .catch(e => { throw Error(e.killed && e.signal && typeof e.code !== 'string' ? 'browser_timeout' : readerReason(e)) })
     const prefix = 'TRAFFIC_PLATFORM_JSON='
     const lines = [stdout, stderr].flatMap(s => s.split(/\r?\n/)).filter(s => s.startsWith(prefix))
-    if (lines.length !== 1) throw Error('平台没有返回唯一的读取结果。')
-    return JSON.parse(lines[0].slice(prefix.length))
+    if (lines.length !== 1) throw Error('unverified_result')
+    try { return JSON.parse(lines[0].slice(prefix.length)) } catch { throw Error('unverified_result') }
   } finally { await rm(dir, { recursive: true, force: true }) }
 }
 
@@ -291,7 +318,7 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
   let stopped = false, inFlight = false, timer
   function read() {
     const s = payload(stateRow.get()) || { status: 'idle', task: null, login: null, message: '', version: '0', autoTrack: false }
-    if (!s.batch && s.task) Object.assign(s.task, { status: s.status, message: s.message, login: s.login })
+    if (!s.batch && s.task && !s.task.status) Object.assign(s.task, { status: s.status, message: s.message, login: s.login })
     return s
   }
   function save(s) { s.version = randomUUID(); writeState.run(JSON.stringify(s)) }
@@ -372,13 +399,14 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
       return { ...a, schedule: scheduled.get(key) ?? null, history: histories.get(key) ?? [] }
     })
   }
-  function taskView(t) {
+  function taskView(t, batch) {
     if (!t) return null
-    const { targets, lease, claim, ...view } = t
-    return { ...view, workIds: targets.map(i => i.workId) }
+    const { targets, lease, claim, retryUsed, manualRetry, ...view } = t
+    return { ...view, workIds: targets.map(i => i.workId), attempts: attemptsOf(t), autoRetries: t.autoRetries ?? 0,
+      lastFailure: latestFailure(t), canRetry: Boolean(batch && t.batchId === batch.id && t.status === 'failed' && batch.status !== 'running') }
   }
-  function batchView(batch) {
-    return batch ? { ...batch, entries: batch.entries.map(taskView) } : null
+  function batchView(batch, current = false) {
+    return batch ? { ...batch, entries: batch.entries.map(t => taskView(t, current && batch)) } : null
   }
   function focused(s) {
     if (!s.batch) return s.task
@@ -389,7 +417,7 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
   function state() {
     const s = read(), { status, message, version, autoTrack } = s
     const t = focused(s), items = candidates(inventory()).filter(i => !i.conflict)
-    return { status, task: taskView(t), batch: batchView(s.batch), login: s.batch ? t?.login ?? null : s.login, message, version, autoTrack,
+    return { status, task: taskView(t, s.batch), batch: batchView(s.batch, true), login: s.batch ? t?.login ?? null : s.login, message, version, autoTrack,
       ...(s.waiting && { waitingBatch: batchView(s.waiting.batch), waitingTask: taskView(focused(s.waiting)) }),
       ...(s.lastAutomaticBatch && { lastAutomaticBatch: batchView(s.lastAutomaticBatch) }),
       eligible: items.map(({ workId, title, platformTitle, platform, account, publishedAt }) => ({ workId, title, platformTitle, platform, account, publishedAt })),
@@ -415,7 +443,7 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
 
   function saveFollowers(task, reply) {
     const { platform, account } = task, f = reply.follower
-    if (!f) return { followerError: reply.followerError || 'followers_unavailable' }
+    if (!f) return { followerError: reply.followerError ? readerReason(reply.followerError) : 'followers_unavailable' }
     const pinned = [accountIdRow.get(platform, account), followerId.get(platform, account)].filter(Boolean)
     const id = identifier(f.accountId)
     if (f.account !== account || (f.accountId != null && !id) || pinned.some(p => p.native_id !== id) ||
@@ -432,29 +460,29 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
   }
 
   function applyReply(task, reply, accountHints) {
-    if (reply.platform !== task.platform || reply.account !== task.account || !Array.isArray(reply.rows) || typeof reply.complete !== 'boolean') throw Error('平台或登录账号身份未核实。')
+    if (reply.platform !== task.platform || reply.account !== task.account || !Array.isArray(reply.rows) || typeof reply.complete !== 'boolean') throw new ObservationError('平台或登录账号身份未核实。')
     const { platform, account } = task
     const accountId = identifier(reply.accountId)
     const pinned = accountIdRow.get(platform, account)
-    if ((reply.accountId != null && !accountId) || (pinned && pinned.native_id !== accountId)) throw Error('平台账号 ID 与原绑定不一致，已保留原记录。')
+    if ((reply.accountId != null && !accountId) || (pinned && pinned.native_id !== accountId)) throw new ObservationError('平台账号 ID 与原绑定不一致，已保留原记录。')
     if (task.mode === 'followers') {
       const report = saveFollowers(task, reply)
-      if (report.followerError) throw Error(report.followerError)
+      if (report.followerError) throw new ObservationError(report.followerError)
       return report
     }
     if (accountId) pinAccountId.run(platform, account, accountId)
     const completedAt = now()
     const captured = reply.capturedAt == null ? completedAt : instant(reply.capturedAt)
-    if (!Number.isFinite(captured)) throw Error('平台采集时间无效。')
+    if (!Number.isFinite(captured)) throw new ObservationError('平台采集时间无效。')
     const capturedAt = beijing(captured)
     const all = candidates(inventory(), accountHints).filter(i => i.platform === platform && (!i.account || i.account === account))
     const currentCandidates = new Map(all.map(i => [i.workId, i.candidate]))
     const selected = new Map(task.targets.filter(t => !task.batchId || currentCandidates.get(t.workId) === account).map(t => [t.workId, t]))
     const rows = reply.rows.map(raw => {
-      if (!raw || (raw.account != null && raw.account !== account) || (raw.platform != null && raw.platform !== platform)) throw Error('平台列表包含未核实的账号记录。')
+      if (!raw || (raw.account != null && raw.account !== account) || (raw.platform != null && raw.platform !== platform)) throw new ObservationError('平台列表包含未核实的账号记录。')
       const id = identifier(raw.id), url = text(raw.url), fromLink = linkId(platform, url)
       const fields = metricFields(raw, true)
-      if (raw.metrics != null && !fields && Object.keys(raw.metrics).length) throw Error('平台指标格式有误。')
+      if (raw.metrics != null && !fields && Object.keys(raw.metrics).length) throw new ObservationError('平台指标格式有误。')
       const article = platform === 'wechat' ? articleKey(url) : ''
       return { raw, id: id || fromLink, article, url: article ? `https://mp.weixin.qq.com${article}` : fromLink ? url : '',
         invalid: Boolean(id && fromLink && id !== fromLink), title: text(raw.title), body: text(raw.body).replace(/\s+/gu, ''), fields }
@@ -520,6 +548,14 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
     delete t.claim
     delete t.lease
     if (status !== 'awaiting_login') t.login = null
+  }
+  function failAttempt(t, reason, message = failureLabels[reason] ?? `读取失败（${reason}）。`, temporary = false) {
+    t.lastFailure = { reason, message, at: beijing(now()) }
+    if (temporary && !t.retryUsed) {
+      t.retryUsed = true
+      t.autoRetries = (t.autoRetries ?? 0) + 1
+      setStatus(t, 'queued', `${message} 等待自动重试。`)
+    } else setStatus(t, 'failed', message)
   }
   function plan(body, items, automatic, lastMode, works) {
     const { mode, accounts: extra } = body
@@ -598,7 +634,7 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
   function reconcile(s, changed) {
     const b = s.batch
     if (!b) {
-      if (s.task) Object.assign(s, { status: s.task.status, message: s.task.message, login: s.task.login })
+      if (s.task) Object.assign(s, { status: s.task.status === 'queued' ? 'running' : s.task.status, message: s.task.message, login: s.task.login })
       return
     }
     if (changed) b.focusId = changed.id
@@ -631,7 +667,7 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
   function claim(s, t, targets) {
     const works = targets.map(i => ({ workId: i.workId, title: i.title, platformTitle: i.platformTitle,
       ...(i.body && t.platform === 'channels' ? { body: i.body } : {}), ...(i.id ? { id: i.id } : {}), ...(i.url ? { url: i.url } : {}) }))
-    const job = { platform: t.platform, mode: t.mode, account: t.account, interactive: !t.automatic, works,
+    const job = { platform: t.platform, mode: t.mode, account: t.account, interactive: !t.automatic || Boolean(t.manualRetry), works,
       ...(t.login && { taskSpaceId: t.login.taskSpaceId, pageLabel: t.login.pageLabel }) }
     const day = beijingDay(now())
     if (followerPlatforms.has(t.platform)) {
@@ -642,6 +678,7 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
         markFollowerAttempt.run(t.platform, t.account, day)
       }
     }
+    t.attempts = attemptsOf(t) + 1
     t.startedAt ??= beijing(now())
     Object.assign(t, { updatedAt: beijing(now()), status: 'running', message: '正在读取创作者后台。', lease: now() + leaseMs, claim: randomUUID() })
     if (t.automatic && t.mode !== 'followers') s.lastAutomaticMode = t.mode
@@ -658,20 +695,28 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
     const entries = s.batch?.entries ?? [s.task]
     const active = entries.find(t => t.status === 'running')
     if (active && active.lease > now()) return
+    if (active) {
+      active.attempts = attemptsOf(active)
+      failAttempt(active, 'lease_expired', failureLabels.lease_expired, true)
+      reconcile(s, active)
+      save(s)
+      if (s.status !== 'running') return
+    }
     items ??= candidates(inventory(), s.batch?.accounts)
     const queued = entries.filter(t => t.status === 'queued')
-    if (active) queued.unshift(active)
     for (const t of queued) {
       let reason
-      if (t.automatic && !s.autoTrack) reason = '自动采集已关闭。'
-      if (t.automatic && blockedAccount.get(t.platform, t.account)) reason = '此账号需要登录，已暂停自动采集。'
+      if (t.automatic && !t.manualRetry && !s.autoTrack) reason = '自动采集已关闭。'
+      if (t.automatic && !t.manualRetry && blockedAccount.get(t.platform, t.account)) reason = '此账号需要登录，已暂停自动采集。'
       let targets = resolveTargets(t, items)
       if (targets.some(i => !i)) reason = '所选作品的发布记录或账号已变化，已跳过。'
       if (!reason && t.automatic && t.mode === 'works') {
         targets = targets.filter(i => { const { start, end } = trackingWindow(i); return start <= now() && now() < end })
-        if (!targets.length) reason = '所选作品已超出自动跟踪期限。'
-        const ids = new Set(targets.map(i => i.workId))
-        t.targets = t.targets.filter(i => ids.has(i.workId))
+        if (!targets.length || (t.attempts && targets.length !== t.targets.length)) reason = '原范围内有作品已超出自动跟踪期限。'
+        if (!reason && !t.attempts) {
+          const ids = new Set(targets.map(i => i.workId))
+          t.targets = t.targets.filter(i => ids.has(i.workId))
+        }
       }
       if (!reason) return claim(s, t, targets)
       setStatus(t, s.batch ? 'skipped' : 'failed', reason)
@@ -696,32 +741,37 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
       })
     }
     try {
-      const reply = await probe(job)
+      let reply
+      try { reply = await probe(job) } catch (e) { reply = { status: 'error', reason: readerReason(e) } }
       update((t, accountHints) => {
+        if ((reply?.platform != null && reply.platform !== t.platform) || (reply?.account != null && reply.account !== t.account)) {
+          failAttempt(t, 'account_mismatch')
+          return
+        }
         if (reply?.status === 'awaiting_login' || reply?.status === 'login_required') {
           if (t.mode !== 'followers') block.run(t.platform, t.account)
-          if (!t.automatic && reply.status === 'awaiting_login' && Number.isSafeInteger(reply.taskSpaceId) && reply.taskSpaceId > 0 && reply.pageLabel === 'p1' &&
+          if (job.interactive && reply.status === 'awaiting_login' && Number.isSafeInteger(reply.taskSpaceId) && reply.taskSpaceId > 0 && reply.pageLabel === 'p1' &&
               (!t.login || (reply.taskSpaceId === t.login.taskSpaceId && reply.pageLabel === t.login.pageLabel))) {
+            t.lastFailure = { reason: 'login_required', message: failureLabels.login_required, at: beijing(now()) }
             setStatus(t, 'awaiting_login', '请在保留的页面登录，再继续此任务。')
             t.login = { taskSpaceId: reply.taskSpaceId, pageLabel: reply.pageLabel, platform: t.platform, account: t.account }
-          } else setStatus(t, 'failed', t.mode === 'followers' ? '读取粉丝需要登录。' : '需要手动登录。此账号已暂停自动采集，请手动同步一次。')
+          } else failAttempt(t, 'login_required', t.mode === 'followers' ? '读取粉丝需要登录。' : '需要手动登录。此账号已暂停自动采集，请手动同步一次。')
           return
         }
         if (reply?.status !== 'ok') {
-          const message = text(reply?.reason).slice(0, 200) || '平台未返回可核验的数据。'
-          if (reply?.follower && reply.platform === t.platform && reply.account === t.account && !/account|owner|identity/.test(message)) {
+          const reason = ['error', 'failed'].includes(reply?.status) && typeof reply.reason === 'string' ? readerReason(reply.reason) : 'unverified_result'
+          if (reply?.follower && reply.platform === t.platform && reply.account === t.account && !/account|owner|identity/.test(reason)) {
             t.report = saveFollowers(t, reply)
-            setStatus(t, 'failed', message)
-            return
           }
-          throw Error(message)
+          failAttempt(t, reason, undefined, temporaryReaderReasons.has(reason))
+          return
         }
         t.report = applyReply(t, reply, accountHints)
         if (t.mode !== 'followers') unblock.run(t.platform, t.account)
         setStatus(t, 'done', t.mode === 'followers' ? `已核验账号粉丝，写入 ${t.report.followerSnapshots} 份每日快照。` : `读取 ${t.report.observed} 条平台记录，匹配 ${t.report.matched} 件作品，新增 ${t.report.snapshots} 份快照。${reply.complete ? '' : '平台只返回了部分结果。'}`)
       })
     } catch (e) {
-      update(t => setStatus(t, 'failed', e.code || e.cmd ? '无法运行平台读取脚本，请检查本机浏览器。' : text(e.message).slice(0, 250) || '采集失败。'))
+      update(t => failAttempt(t, 'unverified_result', e instanceof ObservationError ? e.message : '平台读取结果无法保存。'))
     } finally {
       inFlight = false
       pump()
@@ -736,6 +786,25 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
       if (body?.action === 'settings' && typeof body.autoTrack === 'boolean') {
         s.autoTrack = body.autoTrack
         save(s)
+        return
+      }
+      if (body?.action === 'retry') {
+        if (!text(body.batchId) || (body.taskId !== undefined && !text(body.taskId)) || (body.version !== undefined && !text(body.version))) return error('请提供有效的批次和任务标识。')
+        const b = s.batch
+        if (b?.id !== body.batchId || (body.version !== undefined && body.version !== s.version)) return error('采集批次已变化，请刷新。', 409)
+        if (s.status === 'running' || inFlight) return error('已有采集任务正在执行。', 409)
+        const failed = b.entries.filter(t => t.batchId === b.id && t.status === 'failed' && (body.taskId === undefined || body.taskId === t.id))
+        if (!failed.length) return error('所选范围没有可重试的失败项。', 409)
+        for (const t of failed) {
+          t.lastFailure = latestFailure(t)
+          t.attempts = attemptsOf(t)
+          t.retryUsed = false
+          t.manualRetry = true
+          setStatus(t, 'queued', '等待手动重试。')
+        }
+        reconcile(s)
+        save(s)
+        launch = advance(s)
         return
       }
       if (!['start', 'resume', 'cancel'].includes(body?.action)) return error('未知同步操作。')

@@ -1,4 +1,5 @@
 import React from 'react'
+import { editionForPlatform, editionLabels } from '../work-editions.mjs'
 
 export const CatalogContext = React.createContext(null)
 
@@ -7,10 +8,10 @@ const platformShortNames = {
   bilibili: 'B站', kuaishou: '快手', youtube: 'YouTube', zhihu: '知乎',
 }
 const statusMarks = {
-  published: '✓', listed: '✓', planned: '◷', prepared: '•', queued: '…', review: '…', pending: '○', skipped: '–',
+  approved: '✓', published: '✓', listed: '✓', planned: '◷', prepared: '•', queued: '…', review: '…', pending: '○', skipped: '–',
 }
 const live = new Set(['published', 'listed'])
-const publishBlocked = new Set(['published', 'listed', 'queued', 'review', 'uploaded', 'skipped'])
+const publishBlocked = new Set(['published', 'listed', 'approved', 'queued', 'review', 'uploaded', 'skipped'])
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 const videoClock = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
@@ -40,6 +41,7 @@ function workPriority(work) {
   const channels = Object.values(work.channels)
   if (channels.some(c => c.status === 'planned')) return 0
   if (channels.some(c => c.status === 'prepared' || c.status === 'pending')) return 1
+  if (work.channels.stickers?.status === 'approved') return 1
   if (channels.some(c => c.status === 'queued' || c.status === 'review')) return 2
   return 3
 }
@@ -180,13 +182,43 @@ export function allChannelsAwaitReview(work) {
   return channels.length > 0 && channels.every(({ status }) => status === 'queued' || status === 'review')
 }
 
-export function WorkProgressTag({ work }) {
-  if (allChannelsAwaitReview(work)) return <span className="work-progress">已提交</span>
-  const entries = channelEntries(work)
-  const done = liveCount(work)
+export function platformStateChoices(states, platformId) {
+  return Object.entries(states).filter(([status]) => status !== 'approved' || !platformId || platformId === 'stickers')
+}
+
+const stickerCenter = 'https://sticker.weixin.qq.com/'
+const stickerManagePrefix = stickerCenter + 'cgi-bin/mmemoticonwebnode-bin/pages/stickerPage/setting?stikerid='
+
+export function StickerListingLink({ work, className = 'text-button' }) {
+  const channel = work?.channels.stickers
+  if (channel?.status !== 'approved') return null
+  const url = channel.stickerSync?.manageUrl
+  const id = typeof url === 'string' && url.startsWith(stickerManagePrefix) ? url.slice(stickerManagePrefix.length) : ''
+  const href = /^stiker_[A-Za-z0-9]+$/.test(id) && id === id.trim() ? url : stickerCenter
+  return <a className={className} href={href} target="_blank" rel="noopener noreferrer">去上架</a>
+}
+
+export function WorkProgressTag({ work, edition }) {
+  const entries = channelEntries(work).filter(({ id }) => !edition || editionForPlatform(id) === edition)
+  if (entries.length === 1 && entries[0].id === 'stickers' && entries[0].channel.status === 'approved') return <span className="work-progress todo">待上架</span>
+  if (entries.length && entries.every(({ channel }) => channel.status === 'queued' || channel.status === 'review')) return <span className="work-progress">已提交</span>
+  if (edition && !entries.length) return <span className="work-progress">未关联平台</span>
+  const done = entries.filter(({ channel }) => live.has(channel.status)).length
   const hasTodo = entries.some(({ channel }) => !publishBlocked.has(channel.status))
   const tone = entries.length && done === entries.length ? 'done' : hasTodo ? 'todo' : ''
   return <span className={`work-progress ${tone}`}>{done}/{entries.length} 已发</span>
+}
+
+export function PlanProgress({ work }) {
+  const ids = Object.keys(work.channels)
+  const overseas = work.editions?.overseas
+  if (ids.length <= 1 && !ids.some(id => editionForPlatform(id) === 'overseas') && !Object.values(overseas?.paths ?? {}).some(Boolean)) {
+    return <WorkProgressTag work={work} />
+  }
+  return <div className="edition-progress">{Object.entries(editionLabels).map(([edition, label]) =>
+    <button type="button" key={edition} data-work={work.id} data-edition={edition} aria-label={`${work.title} · ${label}详情`}>
+      {label}<WorkProgressTag work={work} edition={edition} />
+    </button>)}</div>
 }
 
 export function WorkChannelPills({ work }) {
@@ -209,16 +241,16 @@ export function WorkChannelPills({ work }) {
     }
     const state = catalog.states[status]
     if (live.has(status)) {
-      return <button key={id} type="button" className="ch-pill is-live" data-work={work.id} aria-label={`${p.name} · ${state} ${when(channel.publishedAt)} · 作品详情`}>
+      return <button key={id} type="button" className="ch-pill is-live" data-work={work.id} data-edition={editionForPlatform(id)} aria-label={`${p.name} · ${state} ${when(channel.publishedAt)} · 作品详情`}>
         {label}<small>{state}{channel.publishedAt && ` · ${shortDate(channel.publishedAt)}`}</small>
       </button>
     }
-    if (status === 'queued' || status === 'review') {
-      return <button key={id} type="button" className="ch-pill is-queued" data-work={work.id}>
+    if (status === 'queued' || status === 'review' || status === 'approved') {
+      return <button key={id} type="button" className="ch-pill is-queued" data-work={work.id} data-edition={editionForPlatform(id)}>
         {label}<small>{state}</small>
       </button>
     }
-    return <button key={id} type="button" className="ch-pill is-skipped" data-work={work.id}>{label}<small>{state}</small></button>
+    return <button key={id} type="button" className="ch-pill is-skipped" data-work={work.id} data-edition={editionForPlatform(id)}>{label}<small>{state}</small></button>
   })}</div>
 }
 

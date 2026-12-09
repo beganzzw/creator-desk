@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -47,7 +47,7 @@ function fixture(t, works, savedState) {
     pending.delete(job)
     await setImmediate()
   }
-  return { service, connect, jobs, supplementalJobs, data, reply, advance(hours) { time += hours * hour },
+  return { service, connect, db: connections[0].db, jobs, supplementalJobs, data, reply, advance(hours) { time += hours * hour },
     start(platform, body = {}) { return service.request({ action: 'start', mode: 'works', platform, account: 'fixture', ...body }) },
     startAll(mode) { return service.request({ action: 'start', scope: 'all', mode }) },
     tick() { service.request({ action: 'start' }, true) },
@@ -487,6 +487,9 @@ test('a waiting manual batch survives an automatic round for another account', a
   assert.equal(f.jobs[2].account, other)
   assert.equal(f.jobs[2].interactive, false)
   assert.equal(f.service.state().waitingBatch.id, batch.id)
+  const beforeRetry = f.service.state().version
+  assert.equal(f.service.request({ action: 'retry', batchId: batch.id }).errorStatus, 409)
+  assert.equal(f.service.state().version, beforeRetry)
   await f.ok([row(other, other)])
   const restored = f.service.state()
   assert.equal(restored.batch.id, batch.id)
@@ -540,4 +543,224 @@ test('competing clients cannot replace an active or waiting task, and stale cata
   await f.ok([row('native', 'post')])
   assert.equal(other.state().task.report.matched, 0)
   assert.deepEqual(other.mergeSnapshots(f.data), [])
+})
+
+test('a persisted pre-retry partial batch retries only its original six Channels works', async t => {
+  const works = Array.from({ length: 6 }, (_, n) => work(`video-${n}`, 'channels', { platformWorkId: String(n) }))
+  works.push(work('other', 'douyin', { platformWorkId: 'other' }))
+  const f = fixture(t, works)
+  // A previous observation exists at the same timestamp as the retry result.
+  f.start('channels', { workIds: ['video-0'] })
+  await f.ok([row('0', 'video-0')])
+  const { batch } = f.startAll('works')
+  for (let n = 0; n < 2; n++) {
+    if (f.jobs.at(-1).platform === 'channels') await f.reply({ status: 'error', reason: 'browser_error' })
+    else await f.ok([row('other', 'other')])
+  }
+  f.service.stop()
+  const legacy = JSON.parse(f.db.prepare('SELECT payload FROM traffic_state').get().payload)
+  const failed = legacy.batch.entries.find(e => e.status === 'failed')
+  failed.message = 'browser_error'
+  for (const e of legacy.batch.entries) {
+    for (const key of ['attempts', 'autoRetries', 'lastFailure', 'retryUsed', 'manualRetry']) delete e[key]
+  }
+  f.db.prepare('UPDATE traffic_state SET payload=?').run(JSON.stringify(legacy))
+  works.push(work('new-arrival', 'channels'))
+  const svc = f.connect(), before = svc.state(), retry = { action: 'retry', batchId: batch.id }
+  assert.equal(before.batch.status, 'partial')
+  const previous = before.batch.entries.find(e => e.id === failed.id)
+  assert.deepEqual([previous.attempts, previous.autoRetries, previous.lastFailure.reason, previous.canRetry], [1, 0, 'browser_error', true])
+  for (const platform of ['kuaishou', 'zhihu']) {
+    const skipped = before.batch.entries.find(e => e.platform === platform)
+    assert.deepEqual([skipped.status, skipped.workIds, skipped.attempts], ['skipped', [], 0])
+    assert.equal(svc.request({ ...retry, taskId: skipped.id }).errorStatus, 409)
+  }
+  const count = f.jobs.length
+  const started = svc.request({ ...retry, version: before.version })
+  assert.deepEqual([started.task.id, started.task.attempts], [failed.id, 2])
+  const job = f.jobs.at(-1)
+  assert.deepEqual([job.mode, job.platform, job.account, job.works.map(w => w.workId)], ['works', 'channels', 'fixture', previous.workIds])
+  assert.equal(f.connect().request(retry).errorStatus, 409)
+  await f.ok(job.works.map(w => row(w.id, w.title)))
+  const after = svc.state().batch, result = after.entries.find(e => e.id === failed.id)
+  assert.equal(after.id, batch.id)
+  assert.equal(after.status, 'done')
+  assert.deepEqual(result.lastFailure, previous.lastFailure)
+  assert.deepEqual([result.attempts, result.autoRetries, result.report.snapshots, result.canRetry], [2, 0, 5, false])
+  assert.deepEqual(after.entries.filter(e => e.id !== failed.id), before.batch.entries.filter(e => e.id !== failed.id))
+  assert.equal(svc.mergeSnapshots(f.data).length, 7)
+  assert.equal(svc.request(retry).errorStatus, 409)
+  assert.equal(f.jobs.length, count + 1)
+})
+
+test('retry accepts only current failed IDs, leaves login/cancelled entries alone, and fences replays by version', async t => {
+  const f = fixture(t, ['A', 'B', 'C', 'D'].map(account => work(account, 'xhs', { account })))
+  const { batch } = f.startAll('works'), retry = { action: 'retry', batchId: batch.id }
+  const [a, b, c, d] = batch.entries.filter(e => e.platform === 'xhs')
+  for (const taskSpaceId of [10, 11]) await f.reply({ status: 'awaiting_login', taskSpaceId, pageLabel: 'p1' })
+  for (const reason of ['permission_denied', 'account_mismatch']) await f.reply({ status: 'error', reason })
+  f.service.request({ action: 'cancel', taskId: b.id })
+  const before = f.service.state()
+  for (const bad of [{ action: 'retry' }, { ...retry, taskId: '' }, { ...retry, taskId: null }]) assert.equal(f.service.request(bad).errorStatus, 400)
+  for (const bad of [{ ...retry, batchId: 'old' }, { ...retry, taskId: 'other' }, { ...retry, taskId: a.id }, { ...retry, taskId: b.id }]) assert.equal(f.service.request(bad).errorStatus, 409)
+  assert.equal(f.service.state().version, before.version)
+  const one = { ...retry, taskId: d.id, version: before.version }
+  f.service.request(one)
+  assert.equal(f.jobs.at(-1).account, d.account)
+  await f.reply({ status: 'error', reason: 'list_unverified' })
+  assert.equal(f.service.request(one).errorStatus, 409)
+  f.service.request(retry)
+  assert.equal(f.jobs.at(-1).account, c.account)
+  await f.ok([])
+  assert.equal(f.jobs.at(-1).account, d.account)
+  await f.ok([])
+  const after = f.service.state().batch
+  assert.equal(after.status, 'awaiting_login')
+  for (const e of [a, b]) assert.deepEqual(after.entries.find(i => i.id === e.id), before.batch.entries.find(i => i.id === e.id))
+  assert.equal(f.jobs.length, 7)
+})
+
+test('queued automatic retry survives restart once, and explicit retry renews its budget', async t => {
+  const f = fixture(t, [work('post', 'xhs')])
+  const { batch, task } = f.startAll('works'), retry = { action: 'retry', batchId: batch.id, taskId: task.id }
+  f.service.stop()
+  await f.reply({ status: 'error', reason: 'browser_context_lost' })
+  assert.equal(f.jobs.length, 1)
+  const svc = f.connect()
+  svc.start()
+  assert.deepEqual(f.jobs[1], f.jobs[0])
+  assert.equal(svc.state().task.attempts, 2)
+  await f.reply({ status: 'error', reason: 'browser_disconnected' })
+  let entry = svc.state().task
+  assert.deepEqual([entry.status, entry.autoRetries, entry.lastFailure.reason, f.jobs.length], ['failed', 1, 'browser_disconnected', 2])
+  f.connect().start()
+  svc.request(retry)
+  await f.reply({ status: 'error', reason: 'browser_timeout' })
+  await f.ok([])
+  entry = svc.state().task
+  assert.deepEqual([entry.status, entry.attempts, entry.autoRetries, entry.lastFailure.reason], ['done', 4, 2, 'browser_timeout'])
+  assert.equal(f.jobs.length, 4)
+})
+
+test('a second expired lease exhausts the retry budget and late readers cannot commit', async t => {
+  const f = fixture(t, [work('post', 'xhs')])
+  const { batch } = f.startAll('works')
+  f.advance(1)
+  const restarted = f.connect()
+  assert.equal(restarted.request({ action: 'retry', batchId: 'old' }).errorStatus, 409)
+  assert.equal(f.jobs.length, 1)
+  restarted.start()
+  assert.equal(f.jobs.length, 2)
+  f.advance(1)
+  const current = f.connect()
+  current.start()
+  const entry = current.state().task
+  assert.deepEqual([entry.status, entry.attempts, entry.autoRetries, entry.lastFailure.reason], ['failed', 2, 1, 'lease_expired'])
+  for (const job of f.jobs) await f.reply({ status: 'ok', platform: 'xhs', account: 'fixture', complete: true, rows: [row('n', 'post')] }, job)
+  assert.deepEqual(current.state().task, entry)
+  assert.equal(current.state().batch.id, batch.id)
+  assert.deepEqual(current.mergeSnapshots(f.data), [])
+})
+
+test('a parked batch rejects retry until restored, and a standalone task rejects any batch identity', async t => {
+  const f = fixture(t, ['A', 'B'].map(account => work(account, 'xhs', { account })))
+  const { batch } = f.startAll('works'), retry = { action: 'retry', batchId: batch.id }
+  await f.reply({ status: 'awaiting_login', taskSpaceId: 3, pageLabel: 'p1' })
+  await f.reply({ status: 'error', reason: 'browser_error' })
+  const original = f.service.state().batch
+  f.service.request({ action: 'settings', autoTrack: true })
+  f.advance(6)
+  f.tick()
+  const auto = f.service.state().batch
+  assert.equal(f.service.state().waitingBatch.entries.some(e => e.canRetry), false)
+  assert.equal(f.connect().request(retry).errorStatus, 409)
+  await f.ok([])
+  assert.deepEqual(f.service.state().batch, original)
+  assert.equal(f.service.request({ action: 'retry', batchId: auto.id }).errorStatus, 409)
+  f.service.request(retry)
+  await f.ok([])
+  f.service.request({ action: 'cancel', taskId: original.entries.find(e => e.status === 'awaiting_login').id })
+  const single = f.start('xhs', { account: 'B' })
+  await f.reply({ status: 'error', reason: 'browser_error' })
+  for (const batchId of [batch.id, single.task.id]) assert.equal(f.service.request({ action: 'retry', batchId }).errorStatus, 409)
+  assert.equal(f.service.state().task.canRetry, false)
+  assert.equal(f.jobs.length, 5)
+})
+
+test('manual retry of an automatic login failure can resume the delegated page in the same batch', async t => {
+  const f = fixture(t, [work('post', 'xhs')])
+  f.service.request({ action: 'settings', autoTrack: true })
+  f.tick()
+  await f.reply({ status: 'login_required' })
+  const { batch, task } = f.service.state()
+  assert.equal(task.autoRetries, 0)
+  const retry = { action: 'retry', batchId: batch.id, taskId: task.id }
+  f.service.request(retry)
+  assert.deepEqual(f.jobs[1], { ...f.jobs[0], interactive: true })
+  await f.reply({ status: 'awaiting_login', taskSpaceId: 77, pageLabel: 'p1' })
+  assert.equal(f.service.request(retry).errorStatus, 409)
+  f.service.request({ action: 'resume', taskId: task.id })
+  assert.equal(f.jobs[2].taskSpaceId, 77)
+  await f.ok([])
+  assert.equal(f.service.state().batch.id, batch.id)
+  assert.equal(f.service.state().status, 'done')
+  assert.equal(f.service.state().schedule[0].needsLogin, false)
+})
+
+test('a standalone reader retries transient failure once and stops on an unverifiable reply', async t => {
+  const f = fixture(t, [work('post', 'xhs')])
+  const { task } = f.start('xhs')
+  await f.reply({ status: 'error', reason: 'browser_timeout' })
+  assert.deepEqual(f.jobs[1], f.jobs[0])
+  await f.ok([], { capturedAt: 'invalid' })
+  const done = f.service.state()
+  assert.equal(done.batch, null)
+  assert.deepEqual([done.task.id, done.task.attempts, done.task.autoRetries, done.task.canRetry, done.status], [task.id, 2, 1, false, 'failed'])
+  assert.equal(done.task.lastFailure.reason, 'unverified_result')
+  assert.equal(f.jobs.length, 2)
+  for (const reply of [{ status: 'unrecognized', reason: 'browser_timeout' },
+    { status: 'error', reason: 'browser_timeout', account: 'wrong' }, { status: 'error', reason: 'list_unverified' },
+    { status: 'error', reason: 'permission_denied' }, { status: 'error', reason: 'account_unverified' }]) {
+    f.start('xhs')
+    await f.reply(reply)
+    const entry = f.service.state().task
+    assert.deepEqual([entry.status, entry.attempts, entry.autoRetries], ['failed', 1, 0])
+  }
+})
+
+test('changed catalog revisions prevent retry from collecting a different work', async t => {
+  const post = work('post', 'xhs'), f = fixture(t, [post])
+  const { batch } = f.startAll('works')
+  await f.reply({ status: 'error', reason: 'browser_error' })
+  post.channels.xhs.platformWorkId = 'replacement'
+  const state = f.service.request({ action: 'retry', batchId: batch.id })
+  const entry = state.batch.entries.find(e => e.platform === 'xhs')
+  assert.deepEqual([entry.status, entry.attempts, entry.workIds], ['skipped', 1, ['post']])
+  assert.equal(f.jobs.length, 1)
+})
+
+test('reader protocol redacts browser diagnostics, retaining the primary cause even if cleanup fails', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'traffic-reader-fixture-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const results = []
+  t.mock.method(console, 'log', line => results.push(JSON.parse(line.slice('TRAFFIC_PLATFORM_JSON='.length))))
+  let failure
+  const page = { goto: async () => { throw failure } }
+  const original = globalThis.taskSpace
+  globalThis.taskSpace = async () => ({ page: () => page, finish: async () => { throw Error('Timeout in cleanup with private path') } })
+  t.after(() => { if (original === undefined) delete globalThis.taskSpace; else globalThis.taskSpace = original })
+  for (const [platform, cause, reason] of [
+    ['channels', Error('Execution context was destroyed while reading https://private.invalid/?token=secret'), 'browser_context_lost'],
+    ['xhs', Object.assign(Error('socket at private path'), { code: 'ECONNRESET' }), 'browser_disconnected'],
+    ['xhs', Error('permission denied in private account'), 'permission_denied'],
+    ['channels', Error('private opaque exception'), 'browser_error'],
+  ]) {
+    failure = cause
+    const file = join(dir, `job-${results.length}.json`)
+    writeFileSync(file, JSON.stringify({ platform, mode: 'works', account: 'fixture', works: [{ workId: 'w', title: 'w' }], interactive: false }), { mode: 0o600 })
+    const script = new URL('../scripts/traffic-platform.mjs', import.meta.url)
+    script.searchParams.set('job', file)
+    await import(script.href)
+    assert.deepEqual(results.at(-1), { status: 'error', reason })
+  }
 })

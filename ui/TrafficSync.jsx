@@ -94,6 +94,19 @@ const skipLabels = {
   account_changed: '采集期间账号发生变化。', account_unverified: '无法核实登录账号。',
   invalid_resume: '原登录页面已失效。', creator_page_unverified: '无法核实创作者后台页面。',
   list_changed: '读取期间作品清单发生变化。', list_unverified: '无法核实平台作品清单。',
+  browser_timeout: '浏览器读取超时', browser_disconnected: '浏览器连接中断', browser_context_lost: '浏览器页面会话中断',
+  reader_unavailable: '本机采集器不可用', permission_denied: '当前账号没有读取权限',
+  browser_error: '浏览器读取失败', creator_navigation_failed: '无法打开创作者后台',
+  creator_read_failed: '创作者后台读取失败', creator_route_unverified: '无法核实创作者后台地址',
+  login_required: '账号需要登录', resume_page_missing: '原登录窗口已关闭',
+  read_time_limit: '后台读取超时', publication_list_missing: '未找到已发布作品列表',
+  list_filter_unverified: '无法核实作品列表的筛选条件', pagination_unverified: '无法核实翻页结果',
+  '此账号或平台没有已发布或已上架的作品。': '无已发或已上架作品',
+}
+
+function reasonText(reason) {
+  const value = typeof reason === 'string' ? reason : reason?.message || reason?.reason
+  return typeof value === 'string' ? skipLabels[value] ?? value : ''
 }
 
 function AccountResults({ record, historical = false }) {
@@ -130,13 +143,18 @@ function AccountHistory({ records }) {
   </details>
 }
 
-function TaskDetail({ entry, eligible, disabled, update, folded = false }) {
-  const { platform } = useDesk()
-  const { id, status, message, report, login } = entry
+function TaskDetail({ entry, eligible }) {
+  const { status, message, report } = entry
   const coverage = report?.snapshots > 0 ? Object.entries(report.metricCoverage ?? {}).filter(([, count]) => Number.isInteger(count) && count > 0) : []
-  const account = login?.account || entry.account || '账号未知'
-  const content = <>
-    {status !== 'awaiting_login' && message && <p>{skipLabels[message] ?? message}</p>}
+  const lastFailure = reasonText(entry.lastFailure)
+  const attempts = [entry.mode === 'works' && entry.workIds?.length > 0 && `目标作品 ${entry.workIds.length} 件`,
+    Number.isInteger(entry.attempts) && `已尝试 ${entry.attempts} 次`,
+    Number.isInteger(entry.autoRetries) && `自动补采 ${entry.autoRetries} 次`].filter(Boolean).join(' · ')
+  return <div className="traffic-detail">
+    <strong>{[entry.account, modeNames[entry.mode], statusNames[status] ?? status].filter(Boolean).join(' · ')}</strong>
+    {attempts && <p className="work-sub">{attempts}</p>}
+    {message && <p>{reasonText(message)}</p>}
+    {lastFailure && lastFailure !== reasonText(message) && <p className="work-sub">最近失败 · {lastFailure}</p>}
     {report && entry.mode !== 'followers' && <p className="work-sub">{[['observed', '读取记录'], ['matched', '匹配作品'], ['snapshots', '新增快照']]
       .filter(([key]) => Number.isFinite(report[key])).map(([key, label]) => `${label} ${report[key]}`).join(' · ')}</p>}
     {entry.mode !== 'followers' && Number.isInteger(report?.followerSnapshots) && <p className="work-sub">已核对账号粉丝 · 写入 {report.followerSnapshots} 份每日记录</p>}
@@ -145,38 +163,83 @@ function TaskDetail({ entry, eligible, disabled, update, folded = false }) {
     {report?.skipped?.length > 0 && <details><summary>跳过 {report.skipped.length} 件作品</summary>
       <ul>{report.skipped.map(row => <li key={row.workId}>{eligible.find(work => work.workId === row.workId && work.platform === entry.platform)?.title || row.workId} · {skipLabels[row.reason] || row.reason}</li>)}</ul>
     </details>}
-    {status === 'awaiting_login' && <div className="traffic-controls">
-      {login?.taskSpaceId && <span className="work-sub">登录窗口 {login.taskSpaceId} {login.pageLabel}</span>}
-      <button type="button" className="btn btn-soft btn-sm" disabled={disabled} onClick={() => void update({ action: 'resume', taskId: id })}>登录后继续</button>
-      <button type="button" className="text-button" disabled={disabled} onClick={() => void update({ action: 'cancel', taskId: id })}>取消此项</button>
-    </div>}
-  </>
-  const label = `${modeNames[entry.mode]} · ${statusNames[status] ?? status}`
-  return folded ? <details className="traffic-detail"><summary>{account} · {label}</summary>{content}</details> :
-    <div className="traffic-detail"><strong>{platform(entry.platform)?.name ?? entry.platform} · {account}</strong><span className="work-sub">{label}</span>{content}</div>
+  </div>
 }
 
-function BatchStatus({ batch, eligible, disabled, update }) {
+function TaskSummary({ entries, batchId, version, update, disabled }) {
   const { platform } = useDesk()
+  const issues = entries.filter(e => e.status === 'failed' || e.status === 'awaiting_login')
+  const failed = issues.filter(e => e.status === 'failed' && e.canRetry !== false)
+  const retry = taskId => update({ action: 'retry', batchId, version, taskId })
+  const skips = new Map()
+  for (const entry of entries) {
+    const name = [platform(entry.platform)?.name ?? entry.platform, entry.account].filter(Boolean).join(' · ')
+    const reasons = new Set((entry.report?.skipped ?? []).map(row => reasonText(row.reason)))
+    if (entry.status === 'skipped') reasons.add(reasonText(entry.message))
+    for (const reason of reasons) {
+      if (!skips.has(reason)) skips.set(reason, new Set())
+      skips.get(reason).add(name)
+    }
+  }
+  return <>
+    {issues.map(entry => {
+      const waiting = entry.status === 'awaiting_login'
+      const label = [platform(entry.platform)?.name ?? entry.platform, entry.account || entry.login?.account, modeNames[entry.mode]].filter(Boolean).join(' · ')
+      const reason = (!waiting && reasonText(entry.lastFailure)) || reasonText(entry.message)
+      return <div className="traffic-issue" key={entry.id}>
+        <strong>{label}</strong><span>{statusNames[entry.status]}{reason && ` · ${reason}`}</span>
+        {waiting && entry.login?.taskSpaceId && <span>登录窗口 {entry.login.taskSpaceId} {entry.login.pageLabel}</span>}
+        {update && (waiting || (batchId && entry.canRetry !== false)) && <button type="button" className="text-button" disabled={disabled}
+          aria-label={`${waiting ? '登录后继续' : '重试'} · ${label}`}
+          onClick={() => void (waiting ? update({ action: 'resume', taskId: entry.id }) : retry(entry.id))}>
+          {waiting ? '登录后继续' : '重试此项'}</button>}
+        {waiting && update && <button type="button" className="text-button traffic-options" disabled={disabled}
+          aria-label={`取消此项 · ${label}`} onClick={() => void update({ action: 'cancel', taskId: entry.id })}>取消此项</button>}
+      </div>
+    })}
+    {failed.length > 1 && batchId && update && <button type="button" className="text-button" disabled={disabled}
+      onClick={() => void retry()}>重试全部失败项（{failed.length}）</button>}
+    {[...skips].map(([reason, names]) => <p className="work-sub traffic-skips" key={reason}>已跳过{reason && ` · ${reason}`} · {[...names].join('、')}</p>)}
+  </>
+}
+
+function BatchStatus({ batch, eligible, disabled, update, version, title, history = false }) {
+  const { platform, when } = useDesk()
   const entries = batch.entries ?? []
   const platforms = [...new Set(entries.map(entry => entry.platform))]
   const counts = new Map()
   for (const entry of entries) counts.set(entry.status, (counts.get(entry.status) ?? 0) + 1)
-  return <div>
+  let headline = statusNames[batch.status] ?? batch.status
+  let counted = batch.status
+  if (['partial', 'failed', 'cancelled'].includes(batch.status)) {
+    if (counts.has('failed')) {
+      const canRetry = update && entries.every(e => e.status !== 'failed' || e.canRetry !== false)
+      headline = `${counts.get('failed')} 项${canRetry ? '待重试' : '失败'}`
+      counted = 'failed'
+    } else if (counts.has('cancelled')) {
+      headline = `已结束，${counts.get('cancelled')} 项已取消`
+      counted = 'cancelled'
+    } else headline = '已结束'
+  } else if (batch.status === 'awaiting_login' && counts.has('awaiting_login')) {
+    headline = `${counts.get('awaiting_login')} 项待登录`
+  }
+  const heading = `${title ?? (batch.automatic ? '自动采集' : '手动采集')} · ${headline}`
+  const headingIncludesTotal = ['failed', 'cancelled', 'awaiting_login'].includes(counted) && counts.get(counted) === entries.length
+  const Container = history ? 'details' : 'div'
+  return <Container className={history ? 'traffic-history traffic-options' : undefined}>
+    {history && <summary>{heading}</summary>}
     <div className="traffic-status" role="status">
-      <strong>{batch.automatic ? '自动' : '手动'}采集 · {statusNames[batch.status] ?? batch.status}</strong>
-      <span>{platforms.length} 个平台 · {entries.length} 项</span>
-      {[...counts].map(([status, count]) => <span key={status}>{statusNames[status] ?? status} {count}</span>)}
+      {!history && <strong>{heading}</strong>}
+      <span>{platforms.length} 个平台{!headingIncludesTotal && ` · ${entries.length} 项`}</span>
+      {batch.startedAt && <span className="traffic-options">开始于 <time>{when(batch.startedAt)}</time></span>}
+      {[...counts].filter(([status]) => status !== counted).map(([status, count]) => <span key={status}>{statusNames[status] ?? status} {count}</span>)}
     </div>
-    {platforms.map(id => {
-      const items = entries.filter(entry => entry.platform === id)
-      const waiting = items.filter(entry => entry.status === 'awaiting_login').length
-      return <details className={`traffic-history${waiting ? '' : ' traffic-options'}`} key={id}><summary>{platform(id)?.name ?? id}（{items.length} 项）{waiting > 0 && ` · 处理待登录（${waiting}）`}</summary>
-        {items.map(entry => <TaskDetail key={entry.id} entry={entry} eligible={eligible} update={update}
-          folded={items.length > 1} disabled={disabled || batch.status === 'running'} />)}
-      </details>
-    })}
-  </div>
+    <TaskSummary entries={entries} batchId={batch.id} version={version} update={update} disabled={disabled || batch.status === 'running'} />
+    {platforms.map(id => <section className="traffic-options traffic-history" key={id}>
+      <strong>{platform(id)?.name ?? id}</strong>
+      {entries.filter(entry => entry.platform === id).map(entry => <TaskDetail key={entry.id} entry={entry} eligible={eligible} />)}
+    </section>)}
+  </Container>
 }
 
 function CaptureForm({ disabled, update }) {
@@ -224,25 +287,25 @@ export default function TrafficSync({ request, refresh }) {
     .map(row => row?.nextAt).filter(Boolean).sort()[0]
   const disabled = !state || pending || !!readError
   const busy = isActive(batch?.status) || isActive(state?.status)
-  const legacy = task && !batch
+  const legacy = task && !batch && { ...task, status: state.status, login: state.login, message: state.message }
   return <section className="panel traffic-sync" aria-labelledby="traffic-heading">
     <div className="traffic-heading"><h2 id="traffic-heading">流量采集</h2>
       <label className="traffic-auto"><input type="checkbox" role="switch" checked={state?.autoTrack ?? false} disabled={disabled}
         onChange={e => void update({ action: 'settings', autoTrack: e.target.checked })} />全平台自动采集到期项</label></div>
     <CaptureForm disabled={disabled || busy} update={update} />
     {nextAt && <p className="work-sub traffic-options">下次到期 {when(nextAt)}</p>}
-    {batch && <BatchStatus key={batch.id} {...{ batch, eligible, disabled, update }} />}
+    {batch && <BatchStatus key={batch.id} batch={batch} eligible={eligible} version={state.version} disabled={disabled || state.status === 'running'} update={update} />}
     {!batch && <div className="traffic-status" role="status"><strong>{state ? statusNames[state.status] ?? state.status : '读取状态中…'}</strong>
       {task ? <span>{modeNames[task.mode]} · {task.account}</span> : <span>{new Set(eligible.map(row => row.workId)).size} 件已发作品 · {accounts.length} 个已盘点账号</span>}
       {!task && state?.message && <span>{state.message}</span>}
     </div>}
-    {legacy && <details className="traffic-history" key={task.id}><summary>单任务记录 · {statusNames[state.status]}{state.status === 'awaiting_login' && ' · 处理登录'}</summary>
-      <TaskDetail entry={{ ...task, status: state.status, login: state.login, message: state.message }} {...{ eligible, disabled, update }} />
-    </details>}
-    {(waitingBatch || waitingTask) && <p className="work-sub">手动采集 · 待登录</p>}
-    {lastAutomaticBatch && lastAutomaticBatch.id !== batch?.id && <details className="traffic-history traffic-options"><summary>上次自动采集 · {statusNames[lastAutomaticBatch.status]}</summary>
-      <BatchStatus batch={lastAutomaticBatch} eligible={eligible} disabled update={update} />
-    </details>}
+    {legacy && <>
+      <TaskSummary entries={[legacy]} disabled={disabled} update={update} />
+      <div className="traffic-options"><TaskDetail entry={legacy} eligible={eligible} /></div>
+    </>}
+    {waitingBatch ? <BatchStatus batch={waitingBatch} eligible={eligible} title="暂存的手动采集" /> : waitingTask &&
+      <div><strong>暂存的手动采集</strong><TaskSummary entries={[waitingTask]} /></div>}
+    {lastAutomaticBatch && lastAutomaticBatch.id !== batch?.id && <BatchStatus batch={lastAutomaticBatch} eligible={eligible} title="上次自动采集" history />}
     {accounts.length > 0 && <AccountHistory records={accounts} />}
     {error && <p role="alert" className="traffic-error">{error} {readError && <button type="button" className="text-button" onClick={() => void update()}>重读状态</button>}</p>}
   </section>

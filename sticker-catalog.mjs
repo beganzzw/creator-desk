@@ -29,10 +29,10 @@ export function scanStickerAlbums({ root, read, directories, link, save, snapsho
     const coverDir = archiveIndex && coverDirs.find(path => basename(path).startsWith(`0${archiveIndex}_`))
     const cover = (folder && link(join(folder, '封面.png'), '专辑封面')) || (coverDir && link(join(coverDir, '专辑封面_240x240.png'), '专辑封面')) || null
     const assets = [...gifs, ...files.filter(f => /^(横幅|图标)\.(png|jpe?g)$/i.test(f))].map(f => link(join(folder, f), f)).filter(Boolean)
-    const status = rawStatus?.startsWith('已上传') ? 'uploaded' : normalizeStatus(rawStatus)
+    const status = rawStatus?.startsWith('已上传') ? 'uploaded' : normalizeStatus(rawStatus, 'stickers')
     const id = `stickers-${episode}`
     const note = row ? [rawStatus, /^\d+$/.test(count) ? `${count} 款表情` : count].join(' · ') : `本地已生成 ${gifs.length} 款 GIF，平台状态待登记`
-    save({ id, series, title, episode, cover, source: row ? source : assets[0], channels: { stickers: { status, ...(account ? { account, configuredAccount: account } : {}), publishedAt: released && released !== '—' ? released : '', note, assets } } })
+    save({ id, series, title, episode, cover, source: row ? source : assets[0], channels: { stickers: { status, ...(account ? { account, configuredAccount: account } : {}), publishedAt: status !== 'approved' && released && released !== '—' ? released : '', note, assets } } })
     if (/^\d+$/.test(downloads) && /^\d+$/.test(sends)) snapshot(id, 'stickers', { capturedAt, metrics: { 累计下载: Number(downloads), 累计发送: Number(sends) } }, source)
   }
 }

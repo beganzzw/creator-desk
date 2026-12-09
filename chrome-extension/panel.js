@@ -149,7 +149,7 @@ function render() {
   syncButtons()
   const isLive = live.has(channel.status)
   find('receipt').hidden = isLive || channel.status === 'skipped'
-  if (isLive || channel.status === 'skipped') feedback('feedback', draft.blocked)
+  if (draft.blocked) feedback('feedback', draft.blocked, 'error')
   const option = find('live-option')
   option.value = platform.id === 'stickers' ? 'listed' : 'published'
   option.textContent = platform.id === 'stickers' ? '已上架' : '已发布'
@@ -177,7 +177,11 @@ async function runAction(action, starting) {
   const task = current
   feedback('feedback', starting)
   try {
-    await action(task, draft, abortController.signal)
+    const latest = await fetchDraft(task.origin, task.workId, task.platform)
+    if (latest.blocked) throw new Error(latest.blocked)
+    if (latest.materialKey !== task.materialKey) throw new Error('发布素材已变更，请从工作台重新打开发布页。')
+    if (current !== task || abortController.signal.aborted) return
+    await action(task, latest, abortController.signal)
   } catch (error) {
     if (current === task) feedback('feedback', error.message, 'error')
   } finally {

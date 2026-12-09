@@ -34,7 +34,7 @@ async function startPublish({ workId, platform }, origin, windowId, workbenchTab
   const key = slot(windowId)
   const stored = (await chrome.storage.session.get(key))[key]
   let tab
-  if (stored?.workId === workId && stored.platform === platform && stored.origin === origin) {
+  if (stored?.workId === workId && stored.platform === platform && stored.origin === origin && stored.materialKey === draft.materialKey) {
     const previous = await chrome.tabs.get(stored.tabId).catch(() => null)
     if (previous?.url && new URL(previous.url).origin === new URL(draft.platform.upload).origin) {
       tab = await chrome.tabs.update(previous.id, { active: true }).catch(() => null)
@@ -44,7 +44,7 @@ async function startPublish({ workId, platform }, origin, windowId, workbenchTab
   tab ??= await chrome.tabs.create({ url: draft.platform.upload, windowId, active: true })
   const watch = await registerPublishWatch(origin, { workId, platform })
   const opened = await panelOpened
-  await chrome.storage.session.set({ [key]: { workId, platform, origin, tabId: tab.id, workbenchTabId, freshTab: freshTab && opened, watch } })
+  await chrome.storage.session.set({ [key]: { workId, platform, origin, materialKey: draft.materialKey, tabId: tab.id, workbenchTabId, freshTab: freshTab && opened, watch } })
   const message = opened ? `已打开${draft.platform.name}发布页和侧栏。` : `已打开${draft.platform.name}发布页。请点击工具栏的洞察发布助手。`
   return { ok: true, watch, message: message + watch.message }
 }

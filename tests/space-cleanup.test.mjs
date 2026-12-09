@@ -61,16 +61,17 @@ test('receipt phase exit cleans up leaked receipt space without closing user pub
   runner.stop()
 })
 
-test('preparation phase failure does not auto-close the user publishing space', async () => {
+test('preparation phase failure hands off recorded space without auto-closing the user publishing space', async () => {
   const db = makeDb()
   db.prepare('INSERT INTO agent_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
     'task-beef5678', 'work-1', 'douyin', 'prepare', 'queued', '',
-    JSON.stringify({ autoStart: true, taskSpaceId: 67, pageLabel: 'p1' }),
+    JSON.stringify({ autoStart: true, taskSpaceId: 67, pageLabel: 'p2' }),
     '2026-12-07 12:00:00', '2026-12-07 12:00:00',
   )
 
   const spawned = []
   const cleanups = []
+  const handoffs = []
   const runner = createAgentRunner({
     db,
     workspace: process.cwd(),
@@ -84,6 +85,7 @@ test('preparation phase failure does not auto-close the user publishing space', 
       return child
     },
     cleanupSpaces: (payload) => cleanups.push(payload),
+    handOffSpace: (payload) => handoffs.push(payload),
   })
 
   runner.start()
@@ -91,5 +93,46 @@ test('preparation phase failure does not auto-close the user publishing space', 
   assert.equal(spawned[0].env.CREATOR_DESK_PHASE, 'preparation')
   spawned[0].child.emit('close', 1)
   assert.deepEqual(cleanups, [])
+  assert.deepEqual(handoffs, [{ spaceId: 67, pageLabel: 'p2' }])
+  runner.stop()
+})
+
+test('preparation phase timeout kills hung child, marks failed, hands off space and frees slot', async () => {
+  const db = makeDb()
+  db.prepare('INSERT INTO agent_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+    'task-dead0001', 'work-1', 'wechat', 'prepare', 'queued', '',
+    JSON.stringify({ autoStart: true, taskSpaceId: 5, pageLabel: 'p3' }),
+    '2026-12-09 09:00:00', '2026-12-09 09:00:00',
+  )
+
+  let killed = false
+  const handoffs = []
+  const runner = createAgentRunner({
+    db,
+    workspace: process.cwd(),
+    address: () => 'http://127.0.0.1:8789',
+    now: () => '2026-12-09 09:10:00',
+    prepareTimeoutMs: 40,
+    spawnPi: () => {
+      const child = new EventEmitter()
+      child.stderr = new EventEmitter()
+      child.kill = () => {
+        killed = true
+        setImmediate(() => child.emit('close', null))
+      }
+      return child
+    },
+    cleanupSpaces: () => {},
+    handOffSpace: (payload) => handoffs.push(payload),
+  })
+
+  runner.start()
+  await new Promise(resolve => setTimeout(resolve, 120))
+  const row = db.prepare('SELECT status, result_json FROM agent_tasks WHERE id = ?').get('task-dead0001')
+  assert.equal(killed, true)
+  assert.equal(row.status, 'failed')
+  assert.match(JSON.parse(row.result_json).message, /超过时限/)
+  assert.deepEqual(handoffs, [{ spaceId: 5, pageLabel: 'p3' }])
+  assert.equal(runner.activeTaskId(), null)
   runner.stop()
 })

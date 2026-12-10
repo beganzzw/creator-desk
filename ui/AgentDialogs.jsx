@@ -60,7 +60,7 @@ export function ModelDialog({ task, ...props }) {
         <FormError id="agent-model-error" message={error} />
       </div>
       <footer className="dialog-footer"><Cancel id="agent-model-dialog" />
-        <button type="submit" className="btn btn-primary" disabled={busy}>{resume ? '已登录，继续填写' : '启动 Agent'}</button>
+        <button type="submit" className="btn btn-primary" disabled={busy}>{resume ? (task.result?.resumeFromCheckpoint ? '继续原草稿' : '已登录，继续填写') : '启动 Agent'}</button>
       </footer>
     </form>
   </Modal>
@@ -75,6 +75,7 @@ export function EnqueueDialog({ work, ...props }) {
   const ready = id => work.channels[id]?.status === 'prepared'
   const [selection, setSelection] = useState(() => new Set(available.filter(({ id }) => ready(id)).map(item => item.id)))
   const selected = available.filter(({ id }) => selection.has(id)).map(item => item.id)
+  const bot = desk.catalog.agentBots?.find(bot => bot.id === 'pi-local')
   function select(ids) {
     setSelection(new Set(ids))
     setError('')
@@ -89,9 +90,10 @@ export function EnqueueDialog({ work, ...props }) {
       return { catalog }
     })
   }
-  return <Modal id="agent-enqueue" titleId="agent-enqueue-title" className="dialog-md" setDialog={props.setDialog}>
+  const close = next => props.setDialog(next ?? props.dialog?.returnHandoff ?? null)
+  return <Modal id="agent-enqueue" titleId="agent-enqueue-title" className="dialog-md" setDialog={close}>
     <form id="agent-enqueue-form" data-work-id={work.id} onSubmit={submit}>
-      <DialogHeader id="agent-enqueue" titleId="agent-enqueue-title" title="入队并启动 Agent" subtitleId="agent-enqueue-work">{work.series}｜{work.title}</DialogHeader>
+      <DialogHeader id="agent-enqueue" titleId="agent-enqueue-title" title="交接给 Pi 发布 Bot" subtitleId="agent-enqueue-work">{work.series}｜{work.title}</DialogHeader>
       <div className="dialog-body fields">
         <div className="wide"><div className="field-caption-row">
           <span className="field-caption" id="agent-pick-summary">{available.length ? `选择平台（已选 ${selected.length} / ${available.length}）` : '这件作品当前没有可入队的待发平台'}</span>
@@ -109,13 +111,14 @@ export function EnqueueDialog({ work, ...props }) {
             {active.has(id) ? <span className="agent-plat-tag queued">队列中</span> : ready(id) && <span className="agent-plat-tag ready">已备稿</span>}
           </label>)}
         </div></div>
+        {bot?.binding && selected.includes('youtube') && <p className="wide work-sub">YouTube 执行器 · {bot.name} · {bot.binding.account}</p>}
         <p className="wide dialog-lead">核对后，请你在平台页面手动点击最终的「发布」。</p>
         <ModelPicker id="enqueue-model-field" request={props.request} />
-        <label className="wide">给 Agent 的额外要求（可选）<textarea name="note" maxLength={500} rows={2} /></label>
+        <label className="wide">发布准备要求（可选）<textarea name="note" maxLength={500} rows={2} defaultValue={props.dialog?.note ?? ''} /></label>
         <FormError id="agent-enqueue-error" message={error} />
       </div>
-      <footer className="dialog-footer"><Cancel id="agent-enqueue" />
-        <button type="submit" className="btn btn-primary" id="agent-enqueue-submit" disabled={busy || !selected.length}>入队并启动 Agent{selected.length ? `（${selected.length}）` : ''}</button>
+      <footer className="dialog-footer"><Cancel id="agent-enqueue">{props.dialog?.returnHandoff ? '返回交接' : '取消'}</Cancel>
+        <button type="submit" className="btn btn-primary" id="agent-enqueue-submit" disabled={busy || !selected.length}>入队并启动 Bot{selected.length ? `（${selected.length}）` : ''}</button>
       </footer>
     </form>
   </Modal>

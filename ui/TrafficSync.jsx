@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { useDesk } from './shared'
+import { Logo, useDesk } from './shared'
 
 const endpoint = '/api/traffic-sync'
 const sweepPlatforms = ['bilibili', 'douyin', 'xhs']
@@ -85,7 +85,7 @@ function InlineMetrics({ row }) {
 }
 
 const skipLabels = {
-  work_missing: '后台清单中未找到', ambiguous_work: '多个候选作品，无法唯一匹配',
+  work_missing: '后台清单中未找到', work_not_found: '后台清单中未找到', ambiguous_work: '多个候选作品，无法唯一匹配',
   work_unmatched_or_ambiguous: '未找到唯一匹配', list_incomplete: '未读到完整清单',
   metrics_unavailable: '平台未显示可读取的指标', unsupported_list_layout: '后台页面结构未识别',
   followers_unavailable: '后台未提供可核实的账号粉丝总数', invalid_follower_observation: '粉丝记录缺少有效日期、总数或来源',
@@ -132,8 +132,8 @@ function AccountHistory({ records }) {
   return <details className="traffic-history traffic-options" onToggle={event => {
     if (event.target === event.currentTarget) setOpen(event.currentTarget.open)
   }}><summary>账号盘点记录（{records.length} 个账号）</summary>
-    {open && records.map(record => <div className="traffic-detail" key={`${record.platform}/${record.account}`}>
-      <strong>{platform(record.platform)?.name ?? record.platform} · {record.account}</strong>
+    {open && records.map(record => <div className="traffic-account-record" key={`${record.platform}/${record.account}`}>
+      <div className="traffic-account-identity"><Logo id={record.platform} small /><strong>{platform(record.platform)?.name ?? record.platform} · {record.account}</strong></div>
       <AccountResults record={record.partial ?? record} />
       {record.partial && <AccountResults record={record} historical />}
       {record.history?.length > 0 && <details className="traffic-account"><summary>每日记录（{record.history.length}）</summary>
@@ -143,102 +143,171 @@ function AccountHistory({ records }) {
   </details>
 }
 
-function TaskDetail({ entry, eligible }) {
-  const { status, message, report } = entry
+function TaskDetail({ entry, eligible, visibleReason = '' }) {
+  const { when } = useDesk()
+  const { message, report } = entry
   const coverage = report?.snapshots > 0 ? Object.entries(report.metricCoverage ?? {}).filter(([, count]) => Number.isInteger(count) && count > 0) : []
   const lastFailure = reasonText(entry.lastFailure)
+  const detailMessage = reasonText(message)
   const attempts = [entry.mode === 'works' && entry.workIds?.length > 0 && `目标作品 ${entry.workIds.length} 件`,
     Number.isInteger(entry.attempts) && `已尝试 ${entry.attempts} 次`,
     Number.isInteger(entry.autoRetries) && `自动补采 ${entry.autoRetries} 次`].filter(Boolean).join(' · ')
   return <div className="traffic-detail">
-    <strong>{[entry.account, modeNames[entry.mode], statusNames[status] ?? status].filter(Boolean).join(' · ')}</strong>
     {attempts && <p className="work-sub">{attempts}</p>}
-    {message && <p>{reasonText(message)}</p>}
-    {lastFailure && lastFailure !== reasonText(message) && <p className="work-sub">最近失败 · {lastFailure}</p>}
-    {report && entry.mode !== 'followers' && <p className="work-sub">{[['observed', '读取记录'], ['matched', '匹配作品'], ['snapshots', '新增快照']]
-      .filter(([key]) => Number.isFinite(report[key])).map(([key, label]) => `${label} ${report[key]}`).join(' · ')}</p>}
-    {entry.mode !== 'followers' && Number.isInteger(report?.followerSnapshots) && <p className="work-sub">已核对账号粉丝 · 写入 {report.followerSnapshots} 份每日记录</p>}
-    {report?.followerError && <p className="work-sub">账号粉丝读取失败 · {skipLabels[report.followerError] ?? report.followerError}</p>}
-    {coverage.length > 0 && <p className="work-sub">新快照指标覆盖 · {coverage.map(([name, count]) => `${name} ${count}/${report.snapshots}`).join(' · ')}</p>}
-    {report?.skipped?.length > 0 && <details><summary>跳过 {report.skipped.length} 件作品</summary>
-      <ul>{report.skipped.map(row => <li key={row.workId}>{eligible.find(work => work.workId === row.workId && work.platform === entry.platform)?.title || row.workId} · {skipLabels[row.reason] || row.reason}</li>)}</ul>
-    </details>}
+    {detailMessage && detailMessage !== visibleReason && <p>{detailMessage}</p>}
+    {lastFailure && lastFailure !== visibleReason && lastFailure !== detailMessage && <p className="work-sub">最近失败 · {lastFailure}</p>}
+    {(entry.startedAt || entry.updatedAt) && <p className="work-sub">
+      {entry.startedAt && <>开始于 <time>{when(entry.startedAt)}</time></>}
+      {entry.startedAt && entry.updatedAt && ' · '}
+      {entry.updatedAt && <>更新于 <time>{when(entry.updatedAt)}</time></>}
+    </p>}
+    {report?.complete === true && entry.mode !== 'followers' && <p className="work-sub">已读取完整列表</p>}
+    {coverage.length > 0 && <div className="traffic-coverage"><h4>新快照指标覆盖</h4>
+      <dl>{coverage.map(([name, count]) => <div key={name}><dt>{name}</dt><dd>{number.format(count)} / {number.format(report.snapshots)}</dd></div>)}</dl>
+    </div>}
+    {report?.skipped?.length > 0 && <div className="traffic-skipped-works"><h4>跳过 {report.skipped.length} 件作品</h4>
+      <ul>{report.skipped.map((row, index) => <li key={`${row.workId}/${index}`}><span>{eligible.find(work => work.workId === row.workId && work.platform === entry.platform)?.title || row.workId}</span><span>{reasonText(row.reason)}</span></li>)}</ul>
+    </div>}
   </div>
 }
 
-function TaskSummary({ entries, batchId, version, update, disabled }) {
+function TaskIdentity({ entry }) {
+  const { platform } = useDesk()
+  return <span className="traffic-entry-identity"><strong>{[platform(entry.platform)?.name ?? entry.platform, entry.account || entry.login?.account].filter(Boolean).join(' · ')}</strong>
+    <span>{modeNames[entry.mode] ?? entry.mode}</span></span>
+}
+
+function TaskMetrics({ entry }) {
+  const report = entry.report
+  if (!report) return null
+  const fields = entry.mode === 'followers' ? [] : [['observed', '读取'], ['matched', '匹配'], ['snapshots', '快照']]
+  if (Number.isFinite(report.followerSnapshots)) fields.push(['followerSnapshots', '粉丝日记录'])
+  return <span className="traffic-result-metrics">{fields.filter(([key]) => Number.isFinite(report[key])).map(([key, label]) => <span key={key}>{label} <b>{number.format(report[key])}</b></span>)}</span>
+}
+
+function TaskResult({ entry, eligible }) {
+  const stage = entry.status === 'running' || entry.status === 'queued'
+  const folded = entry.status === 'skipped' || entry.status === 'cancelled'
+  const visibleReason = stage || folded ? reasonText(entry.message) : ''
+  return <details className="traffic-result-entry" data-status={entry.status}>
+    <summary className="traffic-result-summary">
+      <Logo id={entry.platform} small />
+      <TaskIdentity entry={entry} />
+      <span className="traffic-result-values">
+        {visibleReason ? <span className="traffic-stage-message">{visibleReason}</span> : <TaskMetrics entry={entry} />}
+        {entry.report?.complete === false && entry.mode !== 'followers' && <span className="traffic-coverage-label">部分列表</span>}
+        {entry.report?.followerError && <span className="traffic-follower-error">粉丝读取失败 · {reasonText(entry.report.followerError)}</span>}
+      </span>
+      <span className="traffic-outcome" data-status={entry.status}>{statusNames[entry.status] ?? entry.status}</span>
+    </summary>
+    <TaskDetail entry={entry} eligible={eligible} visibleReason={visibleReason} />
+  </details>
+}
+
+function TaskSummary({ entries, batchId, version, update, disabled, eligible = [] }) {
   const { platform } = useDesk()
   const issues = entries.filter(e => e.status === 'failed' || e.status === 'awaiting_login')
   const failed = issues.filter(e => e.status === 'failed' && e.canRetry !== false)
   const retry = taskId => update({ action: 'retry', batchId, version, taskId })
-  const skips = new Map()
-  for (const entry of entries) {
-    const name = [platform(entry.platform)?.name ?? entry.platform, entry.account].filter(Boolean).join(' · ')
-    const reasons = new Set((entry.report?.skipped ?? []).map(row => reasonText(row.reason)))
-    if (entry.status === 'skipped') reasons.add(reasonText(entry.message))
-    for (const reason of reasons) {
-      if (!skips.has(reason)) skips.set(reason, new Set())
-      skips.get(reason).add(name)
-    }
-  }
-  return <>
+  if (!issues.length) return null
+  return <section className="traffic-attention" aria-label="待处理采集">
+    <div className="traffic-section-heading"><h3>待处理 <span>{issues.length}</span></h3>
+      {failed.length > 1 && batchId && update && <button type="button" className="text-button" disabled={disabled}
+        onClick={() => void retry()}>重试全部失败项（{failed.length}）</button>}
+    </div>
     {issues.map(entry => {
       const waiting = entry.status === 'awaiting_login'
       const label = [platform(entry.platform)?.name ?? entry.platform, entry.account || entry.login?.account, modeNames[entry.mode]].filter(Boolean).join(' · ')
       const reason = (!waiting && reasonText(entry.lastFailure)) || reasonText(entry.message)
-      return <div className="traffic-issue" key={entry.id}>
-        <strong>{label}</strong><span>{statusNames[entry.status]}{reason && ` · ${reason}`}</span>
-        {waiting && entry.login?.taskSpaceId && <span>登录窗口 {entry.login.taskSpaceId} {entry.login.pageLabel}</span>}
-        {update && (waiting || (batchId && entry.canRetry !== false)) && <button type="button" className="text-button" disabled={disabled}
-          aria-label={`${waiting ? '登录后继续' : '重试'} · ${label}`}
-          onClick={() => void (waiting ? update({ action: 'resume', taskId: entry.id }) : retry(entry.id))}>
-          {waiting ? '登录后继续' : '重试此项'}</button>}
-        {waiting && update && <button type="button" className="text-button traffic-options" disabled={disabled}
-          aria-label={`取消此项 · ${label}`} onClick={() => void update({ action: 'cancel', taskId: entry.id })}>取消此项</button>}
-      </div>
+      return <article className="traffic-issue" data-status={entry.status} key={entry.id}>
+        <Logo id={entry.platform} small />
+        <div className="traffic-issue-body">
+          <TaskIdentity entry={entry} />
+          <p className="traffic-issue-reason"><span className="traffic-outcome" data-status={entry.status}>{statusNames[entry.status]}</span>{reason && ` · ${reason}`}</p>
+          {waiting && entry.login?.taskSpaceId && <p className="traffic-login-location">登录窗口 {entry.login.taskSpaceId} {entry.login.pageLabel}</p>}
+          {entry.report && <TaskMetrics entry={entry} />}
+          <details className="traffic-entry-details"><summary>采集明细</summary><TaskDetail entry={entry} eligible={eligible} visibleReason={reason} /></details>
+        </div>
+        {update && <div className="traffic-issue-actions">
+          {(waiting || (batchId && entry.canRetry !== false)) && <button type="button" className="btn btn-pill" disabled={disabled}
+            aria-label={`${waiting ? '登录后继续' : '重试'} · ${label}`}
+            onClick={() => void (waiting ? update({ action: 'resume', taskId: entry.id }) : retry(entry.id))}>
+            {waiting ? '登录后继续' : '重试此项'}</button>}
+          {waiting && <button type="button" className="text-button" disabled={disabled}
+            aria-label={`取消此项 · ${label}`} onClick={() => void update({ action: 'cancel', taskId: entry.id })}>取消此项</button>}
+        </div>}
+      </article>
     })}
-    {failed.length > 1 && batchId && update && <button type="button" className="text-button" disabled={disabled}
-      onClick={() => void retry()}>重试全部失败项（{failed.length}）</button>}
-    {[...skips].map(([reason, names]) => <p className="work-sub traffic-skips" key={reason}>已跳过{reason && ` · ${reason}`} · {[...names].join('、')}</p>)}
-  </>
+  </section>
+}
+
+function ReportTotals({ entries }) {
+  const workEntries = entries.filter(entry => entry.mode !== 'followers')
+  const fields = [['snapshots', '新增快照', workEntries], ['matched', '匹配平台记录', workEntries], ['followerSnapshots', '粉丝日记录', entries]]
+  const totals = fields.flatMap(([key, label, scope]) => {
+    const known = scope.filter(entry => Number.isFinite(entry.report?.[key]))
+    if (!known.length) return []
+    return [{ key, label, count: known.length, total: scope.length, value: known.reduce((sum, entry) => sum + entry.report[key], 0) }]
+  })
+  if (!totals.length) return null
+  return <dl className="traffic-report-totals">{totals.map(({ key, label, count, total, value }) => <div key={key}>
+    <dt>{count < total ? `已知${label}` : label}</dt><dd>{number.format(value)}</dd>
+    {count < total && <small>{count} / {total} 项有数值</small>}
+  </div>)}</dl>
 }
 
 function BatchStatus({ batch, eligible, disabled, update, version, title, history = false }) {
-  const { platform, when } = useDesk()
+  const { when } = useDesk()
   const entries = batch.entries ?? []
-  const platforms = [...new Set(entries.map(entry => entry.platform))]
+  const platforms = new Set(entries.map(entry => entry.platform))
   const counts = new Map()
   for (const entry of entries) counts.set(entry.status, (counts.get(entry.status) ?? 0) + 1)
+  const ended = entries.filter(entry => ['done', 'partial', 'failed', 'skipped', 'cancelled'].includes(entry.status)).length
+  const successful = counts.get('done') ?? 0
   let headline = statusNames[batch.status] ?? batch.status
-  let counted = batch.status
   if (['partial', 'failed', 'cancelled'].includes(batch.status)) {
     if (counts.has('failed')) {
       const canRetry = update && entries.every(e => e.status !== 'failed' || e.canRetry !== false)
       headline = `${counts.get('failed')} 项${canRetry ? '待重试' : '失败'}`
-      counted = 'failed'
-    } else if (counts.has('cancelled')) {
-      headline = `已结束，${counts.get('cancelled')} 项已取消`
-      counted = 'cancelled'
-    } else headline = '已结束'
+    } else if (counts.has('cancelled')) headline = `已结束，${counts.get('cancelled')} 项已取消`
+    else headline = counts.has('partial') ? `${counts.get('partial')} 项部分完成` : '已结束'
   } else if (batch.status === 'awaiting_login' && counts.has('awaiting_login')) {
     headline = `${counts.get('awaiting_login')} 项待登录`
   }
   const heading = `${title ?? (batch.automatic ? '自动采集' : '手动采集')} · ${headline}`
-  const headingIncludesTotal = ['failed', 'cancelled', 'awaiting_login'].includes(counted) && counts.get(counted) === entries.length
+  const stages = entries.filter(entry => entry.status === 'running' || entry.status === 'queued')
+  const results = entries.filter(entry => entry.status === 'done' || entry.status === 'partial')
+  const folded = entries.filter(entry => entry.status === 'skipped' || entry.status === 'cancelled')
+  const other = entries.filter(entry => !['failed', 'awaiting_login', 'running', 'queued', 'done', 'partial', 'skipped', 'cancelled'].includes(entry.status))
   const Container = history ? 'details' : 'div'
-  return <Container className={history ? 'traffic-history traffic-options' : undefined}>
+  return <Container className={history ? 'traffic-history traffic-options traffic-batch-history' : 'traffic-batch'}>
     {history && <summary>{heading}</summary>}
-    <div className="traffic-status" role="status">
-      {!history && <strong>{heading}</strong>}
-      <span>{platforms.length} 个平台{!headingIncludesTotal && ` · ${entries.length} 项`}</span>
-      {batch.startedAt && <span className="traffic-options">开始于 <time>{when(batch.startedAt)}</time></span>}
-      {[...counts].filter(([status]) => status !== counted).map(([status, count]) => <span key={status}>{statusNames[status] ?? status} {count}</span>)}
+    <div className="traffic-report">
+      <div className="traffic-status" role="status">
+        <div className="traffic-report-title">{!history && <strong>{heading}</strong>}
+          <span>{platforms.size} 个平台 · {entries.length} 项{batch.startedAt && <> · <time>{when(batch.startedAt).replace(/\.\d{3}$/, '')}</time></>}</span>
+        </div>
+        {entries.length > 0 && <div className="traffic-progress"><span>已结束 {ended} / {entries.length} 项 <span>成功 {successful} 项</span></span>
+          <progress value={ended} max={entries.length} aria-label={`已结束 ${ended} / ${entries.length} 项`} />
+        </div>}
+      </div>
+      <ReportTotals entries={entries} />
+      <TaskSummary entries={entries} eligible={eligible} batchId={batch.id} version={version} update={update} disabled={disabled || batch.status === 'running'} />
+      {stages.length > 0 && <section className="traffic-stage" aria-label="进行中的采集">
+        <div className="traffic-section-heading"><h3>进行中 <span>{stages.length}</span></h3></div>
+        {stages.map(entry => <TaskResult key={entry.id} entry={entry} eligible={eligible} />)}
+      </section>}
+      {results.length > 0 && <section className="traffic-results" aria-label="采集结果">
+        <div className="traffic-section-heading"><h3>采集结果 <span>{results.length}</span></h3></div>
+        {results.map(entry => <TaskResult key={entry.id} entry={entry} eligible={eligible} />)}
+      </section>}
+      {folded.length > 0 && <details className="traffic-folded"><summary>{[
+        counts.has('skipped') && `已跳过 ${counts.get('skipped')} 项`, counts.has('cancelled') && `已取消 ${counts.get('cancelled')} 项`,
+      ].filter(Boolean).join(' · ')}</summary>
+        {folded.map(entry => <TaskResult key={entry.id} entry={entry} eligible={eligible} />)}
+      </details>}
+      {other.map(entry => <TaskResult key={entry.id} entry={entry} eligible={eligible} />)}
     </div>
-    <TaskSummary entries={entries} batchId={batch.id} version={version} update={update} disabled={disabled || batch.status === 'running'} />
-    {platforms.map(id => <section className="traffic-options traffic-history" key={id}>
-      <strong>{platform(id)?.name ?? id}</strong>
-      {entries.filter(entry => entry.platform === id).map(entry => <TaskDetail key={entry.id} entry={entry} eligible={eligible} />)}
-    </section>)}
   </Container>
 }
 
@@ -299,12 +368,12 @@ export default function TrafficSync({ request, refresh }) {
       {task ? <span>{modeNames[task.mode]} · {task.account}</span> : <span>{new Set(eligible.map(row => row.workId)).size} 件已发作品 · {accounts.length} 个已盘点账号</span>}
       {!task && state?.message && <span>{state.message}</span>}
     </div>}
-    {legacy && <>
-      <TaskSummary entries={[legacy]} disabled={disabled} update={update} />
-      <div className="traffic-options"><TaskDetail entry={legacy} eligible={eligible} /></div>
-    </>}
+    {legacy && <div className="traffic-report traffic-legacy-report">
+      <TaskSummary entries={[legacy]} eligible={eligible} disabled={disabled} update={update} />
+      {!['failed', 'awaiting_login'].includes(legacy.status) && <TaskResult entry={legacy} eligible={eligible} />}
+    </div>}
     {waitingBatch ? <BatchStatus batch={waitingBatch} eligible={eligible} title="暂存的手动采集" /> : waitingTask &&
-      <div><strong>暂存的手动采集</strong><TaskSummary entries={[waitingTask]} /></div>}
+      <div className="traffic-report"><strong>暂存的手动采集</strong><TaskSummary entries={[waitingTask]} eligible={eligible} /></div>}
     {lastAutomaticBatch && lastAutomaticBatch.id !== batch?.id && <BatchStatus batch={lastAutomaticBatch} eligible={eligible} title="上次自动采集" history />}
     {accounts.length > 0 && <AccountHistory records={accounts} />}
     {error && <p role="alert" className="traffic-error">{error} {readError && <button type="button" className="text-button" onClick={() => void update()}>重读状态</button>}</p>}

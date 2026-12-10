@@ -276,11 +276,14 @@ export default function Workbench() {
     if (data.work) setDialog({ type: 'detail', workId: data.work, edition: data.edition })
     else if (data.edit || 'openPlan' in data) setDialog({ type: 'plan', workId: data.edit, platformId: data.channel || data.defaultPlatform, returnDetail: dialog?.type === 'detail' })
     else if ('openReminders' in data) setDialog({ type: 'reminders' })
+    else if (data.manageAccounts) setDialog({ type: 'accounts', platform: data.manageAccounts })
     else if ('create' in data) setDialog({ type: 'work' })
     else if (data.choosePublish) setDialog({ type: 'publish', workId: data.choosePublish, edition: data.edition })
     else if (data.launch) setDialog({ type: 'help', workId: data.launch, platformId: data.channel })
-    else if (data.agentPick) setDialog({ type: 'enqueue', workId: data.agentPick, edition: data.edition })
+    else if (data.agentPick || data.handoffWork) setDialog({ type: 'handoff', workId: data.handoffWork || data.agentPick, edition: data.edition })
+    else if ('manageHandoffBots' in data) setDialog({ type: 'handoff-bots' })
     else if (data.agentModel) setDialog({ type: 'model', id: data.agentModel })
+    else if (data.agentBindBot) await act(data.agentBindBot, '/api/agent/bots/bind', {})
     else if (data.agentStart) await act(data.agentStart, '/api/agent/start', {})
     else if (data.agentResume) await act(data.agentResume, '/api/agent/resume', data.refreshMaterials ? { refreshMaterials: true } : {})
     else if (data.agentCheck) await act(data.agentCheck, '/api/agent/check-receipt', {})
@@ -288,7 +291,12 @@ export default function Workbench() {
     else if (data.agentCancel) await act(data.agentCancel, '/api/agent/tasks/update', { status: 'cancelled', message: '用户在工作台取消任务' })
     else if (data.agentRemove) await act(data.agentRemove, '/api/agent/tasks/remove', {})
     else if (data.hero) setHero(data.hero)
-    else if (data.goto) go(data.goto, data.gotoStatus ? { status: data.gotoStatus } : {})
+    else if (data.goto) {
+      const next = {}
+      if (data.gotoStatus) next.status = data.gotoStatus
+      if (data.gotoPlatform) next.platform = data.gotoPlatform
+      go(data.goto, next)
+    }
     else if (data.platform) go('distribution', { platform: data.platform })
     else if ('copyAgentPrompt' in data || data.copy) {
       let text

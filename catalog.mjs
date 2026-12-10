@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { registerMaterial } from './work-edition-assets.mjs'
+import { canonicalAccount } from './accounts.mjs'
 import { scanAiDeliveries } from './ai-catalog.mjs'
 import { discoverVlogs, discoverInvestigations, discoverColab } from './series-deliveries.mjs'
 import { workspace as root } from './runtime-paths.mjs'
@@ -184,6 +185,7 @@ export function loadCatalog(overrides, manualWorks = [], applyStickerSources) {
     const work = works.get(plan.workId)
     const channel = work.channels[plan.platform] ?? {}
     const edits = { ...plan }
+    if (edits.account) edits.account = canonicalAccount(plan.platform, edits.account)
     if (!edits.account) delete edits.account
     if (!edits.url) delete edits.url
     if (!edits.note) delete edits.note

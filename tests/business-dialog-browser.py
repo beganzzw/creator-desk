@@ -33,6 +33,7 @@ class BusinessDialogs(unittest.TestCase):
         self.task = dict(id='task', workId='one', platform='douyin', status='queued', autoStart=False)
         self.platforms = [dict(id='xhs', name='小红书'), dict(id='douyin', name='抖音')]
         self.catalog = dict(works=[self.work], platforms=self.platforms, snapshots=[], agentTasks=[self.task],
+                            agentBots=[dict(id='pi-local', name='Pi 发布 Bot', status='ready', binding=None)],
                             states={'prepared': '已备稿', 'published': '已发布'})
         self.context.route('**/api/**', self.api)
 
@@ -49,6 +50,7 @@ class BusinessDialogs(unittest.TestCase):
             result = self.catalog
         else:
             result = {'agent/models': {'models': [{'provider': 'test', 'id': 'local'}]},
+                      'agent/handoff-bots': {'bots': []}, 'agent/handoffs': {'handoffs': []},
                       'publish': {'platform': self.platforms[0]}, 'traffic-sync': {'status': 'idle'}}.get(endpoint, {})
         route.fulfill(json=result)
 
@@ -100,16 +102,42 @@ class BusinessDialogs(unittest.TestCase):
         form.locator('[name=title]').fill('样片')
         form.locator('[name=series]').fill('系列')
         form.locator('[name=series]').press('Enter')
-        self.dialog('detail').locator('[data-agent-pick]').click()
+        self.dialog('detail').locator('[data-handoff-work=one]').click()
+        handoff = self.dialog('handoff')
+        handoff.get_by_role('combobox', name='接收 Bot', exact=True).click()
+        self.page.get_by_role('option', name='Pi 发布 Bot', exact=True).click()
+        instructions = handoff.locator('[name=instructions]')
+        expect(instructions).not_to_have_attribute('required', '')
+        expect(handoff.get_by_role('button', name='选择发布平台', exact=True)).to_be_enabled()
+        instructions.fill('  核对字幕  ')
+        for close in ('back', 'escape'):
+            handoff.get_by_role('button', name='选择发布平台', exact=True).click()
+            enqueue = self.dialog('agent-enqueue')
+            expect(enqueue).to_have_accessible_name('交接给 Pi 发布 Bot')
+            expect(enqueue.locator('[name=note]')).to_have_value('核对字幕')
+            if close == 'back':
+                enqueue.get_by_role('button', name='返回交接', exact=True).click()
+            else:
+                enqueue.press('Escape')
+            handoff = self.dialog('handoff')
+            expect(handoff.get_by_role('combobox', name='接收 Bot', exact=True)).to_contain_text('Pi 发布 Bot')
+            expect(handoff.locator('[name=instructions]')).to_have_value('  核对字幕  ')
+        handoff.get_by_role('button', name='选择发布平台', exact=True).click()
         enqueue = self.dialog('agent-enqueue')
+        expect(enqueue.locator('[value=xhs]')).to_be_checked()
         enqueue.locator('[data-agent-select=none]').click()
         expect(enqueue.locator('[type=submit]')).to_be_disabled()
         enqueue.locator('[data-agent-select=all]').click()
+        expect(enqueue.locator('[value=xhs]')).to_be_checked()
         expect(enqueue.locator('[value=douyin]')).to_be_disabled()
-        enqueue.locator('[name=note]').fill('核对字幕')
+        enqueue.locator('[data-agent-select=ready]').click()
+        expect(enqueue.locator('[value=xhs]')).to_be_checked()
+        expect(enqueue.locator('[name=note]')).to_have_value('核对字幕')
         enqueue.locator('[name=model]').select_option(label='test / local')
         enqueue.locator('[type=submit]').click()
-        self.dialog('detail').press('Escape')
+        detail = self.dialog('detail')
+        expect(detail).to_have_attribute('data-work-id', 'one')
+        detail.press('Escape')
         expect(trigger).to_be_focused()
         self.assertEqual(self.posts, [('works', {'title': '样片', 'series': '系列'}), ('agent/tasks',
             dict(workId='one', platforms=['xhs'], note='核对字幕', autoStart=True, model={'provider': 'test', 'id': 'local'}))])
@@ -124,6 +152,57 @@ class BusinessDialogs(unittest.TestCase):
             model.locator('[type=submit]').click()
             expect(trigger).to_be_focused()
             self.assertEqual(self.posts[-1], ('agent/' + action, {'id': 'task', 'model': {'provider': 'test', 'id': 'local'}}))
+
+    def test_handoff_entry_points_and_edition_context(self):
+        self.platforms.append(dict(id='youtube', name='YouTube'))
+        self.catalog['agentBots'][0]['binding'] = dict(account='测试频道', channelId='UC' + 'a' * 22)
+        for status in ('prepared', 'published', None):
+            self.work['channels'] = {item['id']: {'status': status} for item in self.platforms} if status else {}
+            for view in ('overview', 'distribution', 'archive'):
+                with self.subTest(status=status, view=view):
+                    self.visit(view)
+                    self.page.reload()
+                    trigger = self.page.locator('[data-handoff-work=one]')
+                    expect(trigger).to_have_count(1)
+                    expect(trigger).to_have_text('交接给 Bot')
+                    expect(trigger).to_be_enabled()
+                    expect(self.page.locator('[data-agent-pick]')).to_have_count(0)
+                    trigger.click()
+                    handoff = self.dialog('handoff')
+                    expect(handoff).to_have_accessible_name('交接给 Bot')
+                    expect(handoff.locator('.dialog-header')).to_contain_text(self.work['title'])
+                    handoff.locator('[name=instructions]').fill('更新文案')
+                    expect(handoff.get_by_role('button', name='创建交接', exact=True)).to_be_enabled()
+                    handoff.get_by_role('button', name='返回作品', exact=True).click()
+                    expect(self.page.get_by_role('dialog')).to_have_count(0)
+                    expect(trigger).to_be_focused()
+        self.assertEqual(self.posts, [])
+
+        self.page.locator('[data-work=one]').click()
+        detail = self.dialog('detail')
+        for edition in ('domestic', 'overseas'):
+            detail.locator(f'[name=work-edition][value={edition}]').check()
+            expect(detail.locator('[data-handoff-work]')).to_have_count(1)
+            expect(detail.locator('[data-handoff-work]')).to_have_attribute('data-edition', edition)
+            expect(detail.locator('[data-agent-pick]')).to_have_count(0)
+        detail.locator('[data-handoff-work]').click()
+        handoff = self.dialog('handoff')
+        handoff.get_by_role('combobox', name='接收 Bot', exact=True).click()
+        self.page.get_by_role('option', name='Pi 发布 Bot', exact=True).click()
+        handoff.get_by_role('button', name='选择发布平台', exact=True).click()
+        enqueue = self.dialog('agent-enqueue')
+        expect(enqueue).to_have_accessible_name('交接给 Pi 发布 Bot')
+        expect(enqueue.locator('[name=platforms]')).to_have_count(1)
+        expect(enqueue.locator('[name=platforms]')).to_have_value('youtube')
+        expect(enqueue.locator('[name=note]')).to_have_value('')
+        expect(enqueue.locator('[type=submit]')).to_be_disabled()
+        enqueue.locator('[value=youtube]').check()
+        enqueue.locator('[type=submit]').click()
+        detail = self.dialog('detail')
+        expect(detail).to_have_attribute('data-work-id', 'one')
+        expect(detail.locator('[name=work-edition][value=overseas]')).to_be_checked()
+        self.assertEqual(self.posts, [('agent/tasks', dict(workId='one', platforms=['youtube'], note='',
+                                                         autoStart=True, model=None))])
 
     def test_help_cancel_and_escape_pop_one_level(self):
         self.visit('archive')

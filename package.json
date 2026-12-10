@@ -1,6 +1,6 @@
 {
   "name": "creator-desk",
-  "version": "1.4.2",
+  "version": "1.4.26",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/beganzzw/creator-desk.git"
@@ -17,8 +17,13 @@
     "auto-update.mjs",
     "agent-models.mjs",
     "agent-runner.mjs",
+    "bot-handoffs.mjs",
+    "bot-contracts.mjs",
+    "media-quality.mjs",
+    "scripts/bot-handoff.mjs",
     "ai-catalog.mjs",
     "catalog.mjs",
+    "accounts.mjs",
     "delivery-catalog.mjs",
     "publish-material.mjs",
     "work-editions.mjs",
@@ -41,15 +46,22 @@
     "scripts/traffic-reader-errors.mjs",
     "scripts/sticker-platform.mjs",
     "scripts/sticker-albums.mjs",
+    "scripts/youtube-receipt.mjs",
+    "scripts/published-receipt.mjs",
+    "scripts/youtube-bot-account.mjs",
     "scripts/close-task-space.mjs",
     "scripts/handoff-task-space.mjs",
     "scripts/prepare-release.mjs",
+    "scripts/frontend-cache.mjs",
     "RELEASING.md",
     "pages/_app.jsx",
     "pages/_document.jsx",
     "pages/index.jsx",
     "ui/AgentDialogs.jsx",
     "ui/AgentQueue.jsx",
+    "ui/HandoffDialog.jsx",
+    "ui/QualityReport.jsx",
+    "ui/ResultContent.jsx",
     "ui/Calendar.jsx",
     "ui/DialogParts.jsx",
     "ui/Dialogs.jsx",
@@ -104,6 +116,8 @@
     "@radix-ui/react-tabs": "1.2.4",
     "next": "16.4.6",
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "react-markdown": "10.1.0",
+    "remark-gfm": "4.0.1"
   }
 }

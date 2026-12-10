@@ -34,6 +34,8 @@ class PublishBrowser(unittest.TestCase):
         self.addCleanup(self.context.close)
         self.page = self.context.new_page()
         self.posts = []
+        self.account_posts = []
+        self.accounts = []
         self.reply = WATCH
         self.http_status = 200
         self.draft = DRAFT.copy()
@@ -46,6 +48,19 @@ class PublishBrowser(unittest.TestCase):
             self.assertEqual(route.request.method, 'POST')
             self.posts.append(route.request.post_data_json)
             route.fulfill(status=self.http_status, json=self.reply)
+        elif path == 'accounts':
+            if route.request.method == 'POST':
+                body = route.request.post_data_json
+                self.account_posts.append(body)
+                if body['action'] == 'add':
+                    self.accounts.append({'platform': body['platform'], 'account': body['account'], 'canonical': body['account'], 'sources': ['手动登记'], 'registered': True})
+                elif body['action'] == 'merge':
+                    for row in self.accounts:
+                        if row['platform'] == body['platform'] and row['account'] in body['aliases']:
+                            row['canonical'] = body['canonical']
+                route.fulfill(json={'catalog': CATALOG, 'accounts': {'accounts': self.accounts, 'aliases': []}})
+            else:
+                route.fulfill(json={'accounts': self.accounts, 'aliases': []})
         else:
             payload = {'catalog': CATALOG, 'publish': self.draft, 'update': {'currentVersion': 'test'}}.get(path, {})
             route.fulfill(json=payload)
@@ -70,6 +85,76 @@ class PublishBrowser(unittest.TestCase):
         bars.last.click()
         self.assertEqual(chart.inner_text(), before)
         expect(chart.locator('button, select, [tabindex], [title], [role=tooltip], .fan-data')).to_have_count(0)
+
+    def test_overview_shows_accounts_inside_platform_cards_and_navigates(self):
+        day = self.page.evaluate("new Date().toLocaleDateString('sv-SE', {timeZone:'Asia/Shanghai'})")
+        catalog = {
+            'platforms': [PLATFORM, {'id': 'douyin', 'name': '抖音'}, {'id': 'kuaishou', 'name': '快手'}],
+            'states': {'published': '已发布', 'prepared': '已备稿'},
+            'works': [
+                {'id': 'w1', 'title': '测试作品1', 'series': '测试系列',
+                 'channels': {'xhs': {'status': 'published', 'account': '小红书测试号', 'publishedAt': day + ' 09:00'}}},
+                {'id': 'w2', 'title': '测试作品2', 'series': '测试系列',
+                 'channels': {'douyin': {'status': 'published', 'account': '抖音测试号', 'publishedAt': day + ' 10:00'}}},
+                {'id': 'w3', 'title': '测试作品3', 'series': '测试系列',
+                 'channels': {'kuaishou': {'status': 'prepared'}}},
+            ],
+            'snapshots': [
+                {'workId': 'w1', 'platform': 'xhs', 'account': '小红书测试号', 'capturedAt': day + ' 11:00', 'metrics': {'观看数': 320}},
+            ],
+            'followerSnapshots': [
+                {'platform': 'xhs', 'account': '小红书测试号', 'date': day, 'total': 25, 'capturedAt': day + 'T11:00:00+08:00', 'source': '后台'},
+                {'platform': 'douyin', 'account': '抖音测试号', 'date': day, 'total': 0, 'capturedAt': day + 'T11:00:00+08:00', 'source': '后台'},
+            ],
+        }
+        self.context.route('**/api/catalog', lambda route: route.fulfill(json=catalog))
+        self.page.goto(os.environ['DESK_TEST_URL'] + '/#overview')
+        summary = self.page.get_by_role('region', name='账号概况')
+        expect(summary).to_contain_text('2 个账号 · 2 个平台')
+        expect(summary).to_contain_text('1 / 2 个已发渠道有快照')
+        grid = self.page.get_by_role('region', name='各平台与账号')
+        xhs = grid.locator('[data-platform="xhs"]')
+        expect(xhs).to_contain_text('小红书测试号')
+        expect(xhs.locator('.pac-num')).to_contain_text('25')
+        expect(xhs.locator('.pac-foot')).to_contain_text('已发 1')
+        douyin = grid.locator('[data-platform="douyin"]')
+        expect(douyin.locator('.pac-account')).to_have_text('抖音测试号')
+        expect(douyin.locator('.pac-num')).to_contain_text('0')
+        kuaishou = grid.locator('[data-platform="kuaishou"]')
+        expect(kuaishou.locator('.pac-account')).to_have_text('未登记')
+        expect(kuaishou.locator('.pac-pending')).to_have_text('待发 1')
+        xhs.get_by_role('button', name='复盘').click()
+        expect(self.page).to_have_url(os.environ['DESK_TEST_URL'] + '/#review')
+        expect(self.page.locator('[data-review-plat="xhs"]')).to_have_attribute('aria-pressed', 'true')
+        self.page.goto(os.environ['DESK_TEST_URL'] + '/#overview')
+        grid.locator('[data-platform="douyin"]').get_by_role('button', name='作品').click()
+        expect(self.page).to_have_url(os.environ['DESK_TEST_URL'] + '/#distribution')
+        expect(self.page.locator('#results tbody tr')).to_have_count(1)
+        expect(self.page.locator('#results')).to_contain_text('测试作品2')
+
+    def test_accounts_dialog_adds_and_merges_accounts(self):
+        self.accounts = [
+            {'platform': 'xhs', 'account': '示例创作者', 'canonical': '示例创作者', 'sources': ['粉丝快照'], 'registered': True},
+            {'platform': 'xhs', 'account': '示例', 'canonical': '示例', 'sources': ['作品回执'], 'registered': False},
+        ]
+        self.page.goto(os.environ['DESK_TEST_URL'] + '/#overview')
+        self.page.get_by_role('button', name='管理小红书账号').click()
+        dialog = self.page.get_by_role('dialog')
+        expect(dialog).to_have_attribute('id', 'accounts')
+        expect(dialog.locator('.accounts-group')).to_have_count(2)
+        dialog.get_by_role('textbox', name='账号名称').fill('示例讲师')
+        dialog.get_by_role('button', name='添加账号').click()
+        self.assertEqual(self.account_posts[-1], {'action': 'add', 'platform': 'xhs', 'account': '示例讲师'})
+        expect(dialog.locator('.accounts-group')).to_have_count(3)
+        dialog.locator('.account-choice input[type=checkbox]').nth(0).check()
+        dialog.locator('.account-choice input[type=checkbox]').nth(1).check()
+        dialog.get_by_role('button', name='合并所选').click()
+        self.assertEqual(self.account_posts[-1]['action'], 'merge')
+        self.assertEqual(self.account_posts[-1]['platform'], 'xhs')
+        self.assertEqual(len(self.account_posts[-1]['aliases']), 2)
+        expect(dialog.locator('.accounts-group')).to_have_count(2)
+        dialog.get_by_role('button', name='关闭账号管理').click()
+        expect(dialog).to_have_count(0)
 
     def test_legacy_bare_event_uses_successful_click(self):
         # 1.1.0 owns the document capture listener, disables the button and replies asynchronously.

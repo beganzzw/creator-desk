@@ -1,10 +1,11 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { cp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { reserveFrontend } from './frontend-cache.mjs'
 
 function userCache() {
   if (process.env.CREATOR_DESK_CACHE_DIR) return resolve(process.env.CREATOR_DESK_CACHE_DIR)
@@ -36,7 +37,7 @@ export async function ensureFrontend(app) {
 
   const manifest = JSON.parse(await readFile(join(app, 'package.json'), 'utf8'))
   const require = createRequire(join(app, 'package.json'))
-  const inputs = manifest.files.filter(file => /^(pages\/|ui\/|style\.css$)/.test(file) || file === 'chrome-extension/desk-api.js' || file === 'traffic-metrics.mjs' || file === 'work-editions.mjs')
+  const inputs = manifest.files.filter(file => /^(pages\/|ui\/|style\.css$)/.test(file) || file === 'chrome-extension/desk-api.js' || file === 'traffic-metrics.mjs' || file === 'work-editions.mjs' || file === 'accounts.mjs')
   const files = await Promise.all(inputs.map(async file => [file, await readFile(join(app, file))]))
   // A package can expose its entry point while keeping package.json private via exports.
   const packages = Object.keys(manifest.dependencies).map(name => {
@@ -49,15 +50,8 @@ export async function ensureFrontend(app) {
   for (const [file, contents] of files) hash.update(file).update('\0').update(contents)
   for (const [, path] of packages) hash.update(await readFile(join(path, 'package.json')))
 
-  const cache = join(frontendCache, 'frontend', hash.digest('hex').slice(0, 24))
-  await mkdir(cache, { recursive: true, mode: 0o700 })
-  // Concurrent launches can build independently. Only completed projects are reused.
-  for (const name of (await readdir(cache)).sort()) {
-    const project = join(cache, name)
-    if (name.startsWith('build-') && existsSync(join(project, '.ready')) && existsSync(join(project, '.next', 'BUILD_ID'))) return project
-  }
-
-  const project = await mkdtemp(join(cache, 'build-'))
+  const { project, reusable } = reserveFrontend(join(frontendCache, 'frontend'), hash.digest('hex').slice(0, 24))
+  if (reusable) return project
   console.error(`正在构建工作台界面：${project}`)
   try {
     await mkdir(join(project, 'node_modules'))

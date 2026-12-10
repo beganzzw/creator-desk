@@ -10,6 +10,7 @@ import { after, before, test } from 'node:test'
 import { fetchDraft } from '../chrome-extension/desk-api.js'
 import { adaptable, pickCoverAsset } from '../chrome-extension/creator-page.js'
 import { editionForPlatform, editionLabels } from '../work-editions.mjs'
+import { avMp4, silentMp4 } from './fixtures/media.mjs'
 
 const temp = mkdtempSync(join(tmpdir(), 'desk-editions-'))
 const workspace = join(temp, 'workspace')
@@ -19,7 +20,7 @@ const paths = (prefix, copy = `${prefix}/发布.md`) => ({ video: `${prefix}/成
 const domestic = paths('国内素材')
 const overseas = paths('海外素材')
 const blank = { video: '', cover: '', copy: '' }
-const mp4 = Buffer.from('000000186674797069736f6d0000020069736f6d69736f32', 'hex')
+const mp4 = avMp4
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1RkAAAAASUVORK5CYII=', 'base64')
 let child, origin
 function put(path, data) {
@@ -164,6 +165,25 @@ test('invalid input is atomic, including private files, directories, false exten
   assert.deepEqual(work.editions.overseas.paths, blank)
 })
 
+test('a video without an audio track or with a truncated container is refused before it can be published', async () => {
+  const id = await createWork('音轨校验')
+  put('无声/成片.mp4', silentMp4)
+  put('截断/成片.mp4', avMp4.subarray(0, Math.floor(avMp4.length * 0.6)))
+  for (const video of ['无声/成片.mp4', '截断/成片.mp4']) {
+    const saved = await save(id, 'domestic', { ...blank, video }, 400)
+    assert.match(saved.error, /成片/)
+  }
+  const work = (await api('/api/catalog')).works.find(w => w.id === id)
+  assert.deepEqual(work.editions.domestic.paths, blank)
+  // A real video with both tracks still passes and stays usable.
+  await save(id, 'domestic', { ...blank, video: '正常/成片.mp4' }, 400)
+  put('正常/成片.mp4', avMp4)
+  await save(id, 'domestic', { ...blank, video: '正常/成片.mp4' })
+  const draft = await publish(id, 'xhs')
+  assert.equal(draft.blocked, '')
+  assert.equal(draft.assets[0].path, resolve(workspace, '正常/成片.mp4'))
+})
+
 test('prepared material changes prevent stale handoff and retain the copy used for receipt verification', async () => {
   const id = await createWork('回执文案')
   const copy = '回执/备稿.md'
@@ -232,4 +252,47 @@ test('invalidated links block prepare at enqueue, manual claim, automatic launch
   assert.equal(existsSync(join(workspace, 'launch.json')), false)
   await save(id, 'domestic', blank)
   assert.equal((await publish(id, 'xhs')).blocked, '')
+})
+
+test('quality evidence uses scoped range previews and changed assets require a fresh report', async () => {
+  const workId = await createWork('质检素材引用')
+  put('质检/成片.mp4', mp4)
+  await save(workId, 'overseas', { ...blank, video:'质检/成片.mp4' })
+  const registry = '/api/agent/handoff-bots'
+  const jobs = '/api/agent/handoffs'
+  const registered = await api(registry, {action:'register',name:'素材检查器'}, 201)
+  const botId = registered.bot.id
+  const all = await api(registry)
+  const quality = all.bots.find(item => item.id === 'local-quality').profile
+  await api(registry, {action:'configure',id:botId,expectedRevision:0,profile:quality})
+  await api(registry, {action:'configure',id:botId,expectedRevision:0,profile:quality}, 409)
+  const {handoff:job} = await api(jobs, {workId,botId,platform:'youtube',instructions:'核对成片'}, 201)
+  assert.equal(job.packet.assets[0].fingerprint.size,mp4.length)
+  const worker = async (action,body,code=200) => {
+    const response = await fetch(origin+`/api/agent/handoff-worker/${action}`,{method:'POST',headers:{'Content-Type':'application/json',authorization:`Bearer ${registered.token}`},body:JSON.stringify(body)})
+    const result = await response.json()
+    assert.equal(response.status,code,JSON.stringify(result))
+    return result
+  }
+  const lease = await worker('claim',{})
+  const report = {type:'media-quality',version:1,summary:'音轨和素材可读，画面待核对。',checks:[
+    {id:'audio',label:'音轨',status:'passed',detail:'AAC',assetIndex:0},
+    {id:'visual',label:'画面',status:'unverified',detail:'人工核对'}],issues:[]}
+  const finished = await worker('finish',{id:job.id,leaseToken:lease.leaseToken,status:'done',result:report.summary,report})
+  assert.equal(finished.handoff.review,null)
+  const url=origin+`/api/agent/handoffs/${job.id}/assets/0`
+  const part=await fetch(url,{headers:{Range:'bytes=0-31'}})
+  assert.equal(part.status,206)
+  assert.deepEqual(Buffer.from(await part.arrayBuffer()),mp4.subarray(0,32))
+  assert.equal((await fetch(url,{headers:{Range:'bytes=999999999-'}})).status,416)
+  assert.equal((await fetch(origin+`/api/agent/handoffs/${job.id}/assets/8`)).status,404)
+  await api(`${jobs}/update`,{id:job.id,action:'review',decision:'accepted'},400)
+  put('质检/成片.mp4',Buffer.concat([mp4,Buffer.from('changed')]))
+  assert.equal((await fetch(url)).status,409)
+  await api(`${jobs}/update`,{id:job.id,action:'review',decision:'accepted',note:'人工已核对'},409)
+  const {handoff:next}=await api(`${jobs}/recheck`,{id:job.id,requestId:'quality-new-version'},201)
+  assert.notEqual(next.id,job.id)
+  // The rejected changed media cannot be silently replaced in the original snapshot.
+  assert.equal(next.packet.previousHandoffId,job.id)
+  assert.equal((await api(`${jobs}?workId=${workId}`)).handoffs.find(item=>item.id===job.id).packet.assets[0].fingerprint.size,mp4.length)
 })

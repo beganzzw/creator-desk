@@ -69,16 +69,16 @@ export function StickerSyncControl({ stickerSync, preserveEditingFocus }) {
   </div>
 }
 
-export function FilterSelect({ name, label, choices, filter, setFilter }) {
+export function FilterSelect({ name, label, choices, filter, setFilter, disabled, menuClassName = '' }) {
   const value = filter[name] ?? ''
   // Radix reserves the empty string. Prefix every value so series names cannot collide.
-  return <Select.Root value={`:${value}`} onValueChange={item => setFilter({ ...filter, [name]: item.slice(1) })}>
+  return <Select.Root value={`:${value}`} onValueChange={item => setFilter({ ...filter, [name]: item.slice(1) })} disabled={disabled}>
     <Select.Trigger className="filter-select filter-select-trigger" aria-label={label} data-filter={name}>
       <Select.Value>{choices.find(([key]) => key === value)?.[1] ?? value}</Select.Value>
       <Select.Icon aria-hidden="true">▾</Select.Icon>
     </Select.Trigger>
     <Select.Portal>
-      <Select.Content className="filter-select-content" position="popper" sideOffset={4} collisionPadding={8} aria-label={label}>
+      <Select.Content className={`filter-select-content ${menuClassName}`} position="popper" sideOffset={4} collisionPadding={8} aria-label={label}>
         <Select.Viewport>
           {choices.map(([key, text]) => <Select.Item className="filter-select-item" key={key} value={`:${key}`}>
             <Select.ItemText>{text}</Select.ItemText>

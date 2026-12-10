@@ -3,8 +3,9 @@ import { CatalogContext, latestSnapshots, Logo, StatusChip, StickerListingLink, 
 import { editionForPlatform, editionLabels } from '../work-editions.mjs'
 import { metricText } from './TrafficSync'
 import { Cancel, DialogHeader, FormError, Modal, publishPlatforms, useDialogSave } from './DialogParts'
-import { Action, StickerChanges, stickerSyncSummary } from './ViewParts'
+import { Action, FilterSelect, StickerChanges, stickerSyncSummary } from './ViewParts'
 import { EnqueueDialog, ModelDialog } from './AgentDialogs'
+import { HandoffBotDialog, HandoffDialog } from './HandoffDialog'
 import { PlanDialog, WorkDialog } from './RecordDialogs'
 import { registerPublishWatch } from '../chrome-extension/desk-api'
 
@@ -216,10 +217,8 @@ function DetailDialog({ work, dialog, setDialog, actionError, request }) {
           <div>{editionLabels[edition]}发布进度 <WorkProgressTag work={work} edition={edition} /></div>
           {work.source && <div className="assets">作品来源 <AssetLinks assets={[work.source]} /></div>}
           <div className="row-actions">
-            {showPrimaryPublish ? <>
-              <button type="button" className="btn btn-primary btn-sm" data-choose-publish={work.id} data-edition={edition}>选择平台发布</button>
-              <button type="button" className="btn btn-soft btn-sm" data-agent-pick={work.id} data-edition={edition}>交给 Agent 填好</button>
-            </> : available.length > 0 && <button type="button" className="btn btn-pill btn-sm" data-agent-pick={work.id} data-edition={edition}>分发到其他平台</button>}
+            {showPrimaryPublish && <button type="button" className="btn btn-primary btn-sm" data-choose-publish={work.id} data-edition={edition}>选择平台发布</button>}
+            <Action className="btn btn-soft btn-sm" data-handoff-work={work.id} data-edition={edition} aria-haspopup="dialog">交接给 Bot</Action>
             {platformId && <button type="button" className="btn btn-pill btn-sm" data-edit={work.id} data-default-platform={platformId}>添加平台记录</button>}
           </div>
           <p className="publish-feedback" role="status" aria-live="polite">{actionError || feedback}</p>
@@ -295,6 +294,106 @@ function PublishHelp({ dialog: { workId, platformId }, request, setDialog }) {
   </Modal>
 }
 
+function AccountsDialog({ dialog, setDialog, request, refresh }) {
+  const { catalog, platform: platformInfo } = useDesk()
+  const initial = dialog.platform || catalog.platforms[0]?.id || ''
+  const [platformId, setPlatformId] = useState(initial)
+  const [state, setState] = useState(null)
+  const [account, setAccount] = useState('')
+  const [selected, setSelected] = useState(() => new Set())
+  const [canonical, setCanonical] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => { if (dialog.platform) setPlatformId(dialog.platform) }, [dialog.platform])
+  useEffect(() => {
+    let current = true
+    request('/api/accounts').then(data => { if (current) setState(data) }).catch(e => { if (current) setError(e.message) })
+    return () => { current = false }
+  }, [request])
+
+  const rows = (state?.accounts ?? []).filter(row => row.platform === platformId)
+  const groups = new Map()
+  for (const row of rows) {
+    const group = groups.get(row.canonical) ?? { canonical: row.canonical, aliases: [] }
+    group.aliases.push(row)
+    groups.set(row.canonical, group)
+  }
+  const options = selected.size > 0 ? [...selected] : [...groups.keys()]
+  const currentCanonical = options.includes(canonical) ? canonical : options[0] ?? ''
+
+  async function write(body) {
+    setBusy(true)
+    setError('')
+    try {
+      const result = await request('/api/accounts', body)
+      if (result.catalog) await refresh({ saved: result.catalog })
+      if (result.accounts) setState(result.accounts)
+      setAccount('')
+      setSelected(new Set())
+      setCanonical('')
+    } catch (e) { setError(e.message) }
+    finally { setBusy(false) }
+  }
+
+  function toggle(value) {
+    setSelected(current => {
+      const next = new Set(current)
+      if (next.has(value)) next.delete(value)
+      else next.add(value)
+      return next
+    })
+  }
+
+  return <Modal id="accounts" titleId="accounts-title" className="dialog-lg" setDialog={setDialog}>
+    <form onSubmit={event => { event.preventDefault(); if (account.trim()) void write({ action: 'add', platform: platformId, account }) }}>
+      <DialogHeader id="accounts" titleId="accounts-title" title="账号管理" closeLabel="关闭账号管理">
+        {platformInfo(platformId)?.name ?? platformId}
+      </DialogHeader>
+      <div className="dialog-body accounts-body fields">
+        <label className="wide">平台<FilterSelect name="platform" label="平台" choices={catalog.platforms.map(item => [item.id, item.name])}
+          filter={{ platform: platformId }} setFilter={next => {
+            setPlatformId(next.platform)
+            setSelected(new Set())
+            setCanonical('')
+          }} /></label>
+        <label className="wide accounts-add">账号名称
+          <span className="accounts-add-row">
+            <input maxLength={128} value={account} disabled={busy}
+              onChange={event => setAccount(event.target.value)} />
+            <Action className="btn btn-primary" type="submit" disabled={busy || !account.trim()}>添加账号</Action>
+          </span>
+        </label>
+        <FormError message={error} />
+        {groups.size === 0 ? <p className="empty-state">这个平台还没有账号记录。</p> : <div className="accounts-groups">
+          {[...groups.values()].map(group => <section className="accounts-group" key={group.canonical}>
+            <h3>{group.canonical}<small>{group.aliases.length} 个名称</small></h3>
+            <ul>{group.aliases.map(row => <li key={`${row.platform}:${row.account}`}>
+              <label className="account-choice">
+                <input type="checkbox" checked={selected.has(row.account)} disabled={busy} onChange={() => toggle(row.account)} />
+                <span>{row.account}</span>
+              </label>
+              <span className="work-sub">{row.sources.join(' · ') || (row.registered ? '手动登记' : '已发现')}</span>
+              {row.account !== row.canonical && <Action className="text-button" disabled={busy}
+                onClick={() => write({ action: 'reset', platform: platformId, account: row.account })}>恢复默认</Action>}
+            </li>)}
+            </ul>
+          </section>)}
+        </div>}
+      </div>
+      <footer className="dialog-footer">
+        <Cancel id="accounts">关闭</Cancel>
+        {options.length > 0 && <label className="accounts-merge">统一为
+          <FilterSelect name="canonical" label="统一为" choices={options.map(value => [value, value])}
+            filter={{ canonical: currentCanonical }} setFilter={next => setCanonical(next.canonical)} />
+        </label>}
+        {options.length > 0 && <Action className="btn btn-primary" disabled={busy || selected.size < 2 || !currentCanonical}
+          onClick={() => write({ action: 'merge', platform: platformId, aliases: [...selected], canonical: currentCanonical })}>合并所选</Action>}
+      </footer>
+    </form>
+  </Modal>
+}
+
 function RemindersDialog({ stickerSync, preserveEditingFocus, setDialog }) {
   const { catalog } = useDesk()
   const { job, pending, readError, actionError, run } = stickerSync ?? {}
@@ -344,6 +443,8 @@ export default function Dialogs({ dialog, setDialog, refresh, reportError, actio
     case 'plan': content = !!catalog?.works.length && <PlanDialog {...props} />; break
     case 'work': content = catalog && <WorkDialog {...props} />; break
     case 'enqueue': content = work && <EnqueueDialog work={work} {...props} />; break
+    case 'handoff': content = work && <HandoffDialog work={work} dialog={dialog} request={request} setDialog={setDialog} />; break
+    case 'handoff-bots': content = <HandoffBotDialog request={request} setDialog={setDialog} />; break
     case 'model':
       if (task && (task.status === 'awaiting_login' || (task.status === 'queued' && task.autoStart !== true))) {
         content = <ModelDialog task={task} {...props} />
@@ -352,6 +453,7 @@ export default function Dialogs({ dialog, setDialog, refresh, reportError, actio
     case 'publish': content = work && <PublishTarget work={work} setDialog={setDialog} actionError={actionError} />; break
     case 'help': content = <PublishHelp {...props} />; break
     case 'reminders': content = catalog && <RemindersDialog stickerSync={stickerSync} preserveEditingFocus={preserveEditingFocus} setDialog={setDialog} />; break
+    case 'accounts': content = catalog && <AccountsDialog dialog={dialog} setDialog={setDialog} request={request} refresh={refresh} />; break
   }
   if (content && dialog.edition && ['enqueue', 'publish'].includes(dialog.type)) {
     const platforms = catalog.platforms.filter(({ id }) => editionForPlatform(id) === dialog.edition)
@@ -370,5 +472,5 @@ export default function Dialogs({ dialog, setDialog, refresh, reportError, actio
   }, [showing])
   const unavailable = Boolean(dialog && catalog && !content)
   useLayoutEffect(() => { if (unavailable) setDialog(null) }, [unavailable, setDialog])
-  return content ? <React.Fragment key={JSON.stringify([dialog.type, dialog.workId, dialog.platformId, dialog.id])}>{content}</React.Fragment> : null
+  return content ? <React.Fragment key={JSON.stringify([dialog.type, dialog.workId, dialog.platformId, dialog.platform, dialog.id])}>{content}</React.Fragment> : null
 }

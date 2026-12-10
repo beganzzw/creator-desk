@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { analyzedWork, followerReport, releaseComparison } from '../ui/audience-metrics.mjs'
+import { aliasMap, accountOverview, analyzedWork, followerReport, releaseComparison } from '../ui/audience-metrics.mjs'
 
 const today = '2026-12-08'
 const point = (account, date, total, extra = {}) => ({ platform: 'xhs', account, date, total, capturedAt: `${date}T10:00:00+08:00`, source: '账号后台', ...extra })
@@ -89,4 +89,143 @@ test('低样本、无实际日期和无播放快照分别给出可识别结果',
   const { sample } = analyzedWork(data(199), today)
   assert.equal(sample.date, undefined)
   assert.equal(sample.platforms[0].rate, null)
+})
+
+test('各账号一览按平台与账号独立汇总粉丝、作品与原生表现，保留零值与覆盖度', () => {
+  const catalog = {
+    works: [
+      { id: 'w1', title: '作品1', channels: {
+        xhs: { status: 'published', account: '小红书A', publishedAt: '2026-12-08 09:00' },
+        youtube: { status: 'published', account: 'YT-Main', publishedAt: '2026-12-07 10:00' },
+      } },
+      { id: 'w2', title: '作品2', channels: {
+        xhs: { status: 'published', account: '小红书A', publishedAt: '2026-12-01 09:00' },
+        youtube: { status: 'published', account: 'YT-Alt', publishedAt: '2026-12-06 10:00' },
+        channels: { status: 'published', publishedAt: '2026-12-05 08:00' },
+      } },
+      { id: 'w3', title: '表情1', channels: {
+        stickers: { status: 'listed', account: '表情号', publishedAt: '2026-11-06' },
+      } },
+      { id: 'w4', title: '表情2', channels: {
+        stickers: { status: 'approved', account: '表情号' },
+        douyin: { status: 'prepared' },
+      } },
+    ],
+    snapshots: [
+      snap('w1', 'xhs', { 观看数: 120 }, { account: '小红书A', capturedAt: '2026-12-08 10:00' }),
+      snap('w1', 'xhs', { 观看数: 999 }, { account: '别的号', capturedAt: '2026-12-08 11:00' }),
+      snap('w2', 'xhs', { 观看数: 0 }, { account: '小红书A', capturedAt: '2026-12-07 10:00', approximateMetrics: ['观看数'] }),
+      snap('w2', 'xhs', { 观看数: 50 }, { account: '小红书A', capturedAt: '2026-12-06 10:00' }),
+      snap('w2', 'channels', { 播放次数: 88 }, { account: '视频号A', capturedAt: '2026-12-08 09:30' }),
+      snap('w3', 'stickers', { 累计发送: 553 }, { account: '表情号', capturedAt: '2026-12-08 10:40' }),
+      snap('w4', 'stickers', { 累计发送: 999 }, { account: '表情号', capturedAt: '2026-12-08 10:45' }),
+    ],
+    followerSnapshots: [
+      point('小红书A', '2026-12-01', 18),
+      point('小红书A', today, 21),
+      point('B站号', today, 17, { platform: 'bilibili' }),
+      point('抖音号', today, 0, { platform: 'douyin' }),
+    ],
+  }
+  const { rows, summary } = accountOverview(catalog, today)
+  assert.deepEqual(rows.map(r => `${r.platform}:${r.account}`), [
+    'xhs:小红书A', 'bilibili:B站号', 'douyin:抖音号', 'stickers:表情号', 'channels:视频号A', 'youtube:YT-Alt', 'youtube:YT-Main',
+  ])
+  const xhs = rows[0]
+  assert.equal(xhs.followers, 21)
+  assert.deepEqual(xhs.weekDelta, { value: 3, approximate: false })
+  assert.equal(xhs.published, 2)
+  assert.equal(xhs.covered, 2)
+  assert.equal(xhs.primaryTotal, 120)
+  assert.equal(xhs.primaryApprox, true)
+  const dy = rows.find(r => r.platform === 'douyin')
+  assert.equal(dy.followers, 0)
+  assert.equal(dy.published, 0)
+  const ch = rows.find(r => r.platform === 'channels')
+  assert.equal(ch.account, '视频号A')
+  assert.equal(ch.published, 1)
+  assert.equal(ch.primaryTotal, 88)
+  const st = rows.find(r => r.platform === 'stickers')
+  assert.equal(st.followers, null)
+  assert.equal(st.published, 1)
+  assert.equal(st.approved, 1)
+  assert.equal(st.primaryTotal, 553)
+  assert.equal(summary.accountCount, 7)
+  assert.equal(summary.followerAccounts, 3)
+  assert.equal(summary.publishingAccounts, 5)
+  assert.equal(summary.liveChannels, 6)
+  assert.equal(summary.coveredChannels, 4)
+  assert.equal(summary.missingChannels, 2)
+  assert.deepEqual(summary.missingByPlatform, [{ platform: 'youtube', count: 2 }])
+  assert.equal(summary.recentPublishedCount, 4)
+  assert.equal(summary.pendingCounts.approved, 1)
+  assert.equal(summary.pendingCounts.prepared, 1)
+})
+
+test('同一频道的不同账号写法归为一行，保留无 handle 的写法与其它平台名称', () => {
+  const catalog = {
+    works: [
+      { id: 'a', title: 'A', channels: { youtube: { status: 'published', account: 'Demo Creator (@demo-channel)', publishedAt: '2026-12-08 00:00' } } },
+      { id: 'b', title: 'B', channels: { youtube: { status: 'published', account: 'Demo Creator', publishedAt: '2026-12-09 09:37' } } },
+    ],
+    snapshots: [],
+    followerSnapshots: [
+      { platform: 'youtube', account: 'Demo Creator (@demo-channel)', date: today, total: 12, capturedAt: `${today}T10:00:00+08:00`, source: '后台' },
+      { platform: 'xhs', account: '示例（讲师）', date: today, total: 21, capturedAt: `${today}T10:00:00+08:00`, source: '后台' },
+    ],
+  }
+  const { rows } = accountOverview(catalog, today)
+  const youtube = rows.filter(row => row.platform === 'youtube')
+  assert.equal(youtube.length, 1)
+  assert.equal(youtube[0].account, 'Demo Creator')
+  assert.equal(youtube[0].followers, 12)
+  assert.equal(youtube[0].published, 2)
+  assert.equal(rows.find(row => row.platform === 'xhs').account, '示例（讲师）')
+})
+
+test('自定义账号归属把同一平台的多个名称合并展示，也可恢复默认', () => {
+  const aliases = aliasMap([
+    { platform: 'xhs', account: '示例', canonical: '示例创作者' },
+    { platform: 'xhs', account: '示例创作者', canonical: '示例创作者' },
+    { platform: 'youtube', account: 'Demo Creator (@demo-channel)', canonical: 'Demo Creator' },
+  ])
+  const catalog = {
+    works: [
+      { id: 'a', title: 'A', channels: { xhs: { status: 'published', account: '示例', publishedAt: '2026-12-08 09:00' } } },
+      { id: 'b', title: 'B', channels: { xhs: { status: 'published', account: '示例创作者', publishedAt: '2026-12-07 09:00' } } },
+      { id: 'c', title: 'C', channels: { youtube: { status: 'published', account: 'Demo Creator', publishedAt: '2026-12-09 09:37' } } },
+    ],
+    snapshots: [
+      snap('a', 'xhs', { 观看数: 20 }, { account: '示例' }),
+      snap('b', 'xhs', { 观看数: 30 }, { account: '示例创作者' }),
+    ],
+    followerSnapshots: [
+      point('示例', '2026-12-01', 10),
+      point('示例创作者', today, 25),
+    ],
+    accountAliases: [
+      { platform: 'xhs', account: '示例', canonical: '示例创作者' },
+      { platform: 'xhs', account: '示例创作者', canonical: '示例创作者' },
+    ],
+    accountRegistry: [{ platform: 'xhs', account: '示例创作者', canonical: '示例创作者' }],
+  }
+  const report = followerReport(catalog.followerSnapshots, today, aliases)
+  assert.equal(report.accounts.length, 1)
+  assert.equal(report.accounts[0].account, '示例创作者')
+  assert.equal(report.gains[1].total, 15)
+  assert.equal(report.accounts[0].days.size, 2)
+  const { rows } = accountOverview(catalog, today, report, { aliases })
+  const xhs = rows.find(row => row.platform === 'xhs')
+  assert.equal(xhs.account, '示例创作者')
+  assert.equal(xhs.published, 2)
+  assert.equal(xhs.primaryTotal, 50)
+  assert.equal(rows.filter(row => row.platform === 'youtube').length, 1)
+})
+
+test('空目录时各账号一览返回空列表与零汇总', () => {
+  const { rows, summary } = accountOverview({ works: [], snapshots: [], followerSnapshots: [] }, today)
+  assert.deepEqual(rows, [])
+  assert.equal(summary.accountCount, 0)
+  assert.equal(summary.liveChannels, 0)
+  assert.equal(summary.coveredChannels, 0)
 })

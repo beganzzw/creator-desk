@@ -48,7 +48,7 @@ function DistributionRow({ work }) {
     <td><div className="row-actions">
       {ready.length === 1 && <Action className="text-button launch-btn" data-launch={work.id} data-channel={ready[0].id}>发布</Action>}
       {ready.length > 1 && <Action className="text-button launch-btn" data-choose-publish={work.id}>选择发布</Action>}
-      {ready.length > 0 && <Action data-agent-pick={work.id}>交给 Agent</Action>}
+      <Action data-handoff-work={work.id} aria-haspopup="dialog">交接给 Bot</Action>
       <StickerListingLink work={work} />
       <Action data-edit={work.id} data-channel={sticker?.status === 'approved' ? 'stickers' : undefined}>登记</Action>
       <Action data-work={work.id}>详情</Action>
@@ -134,7 +134,7 @@ function ArchiveCard({ work }) {
         <div className="row-actions">
           <StickerListingLink work={work} />
           {hasReady && <Action className="text-button launch-btn" data-choose-publish={work.id}>发布</Action>}
-          {hasReady && <Action data-agent-pick={work.id}>交给 Agent</Action>}
+          <Action data-handoff-work={work.id} aria-haspopup="dialog">交接给 Bot</Action>
           <Action data-work={work.id}>详情</Action>
         </div>
       </div>

@@ -21,6 +21,68 @@ function mediaHeader(fd, ext) {
   return header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff
 }
 
+function readAt(fd, offset, length) {
+  const buffer = Buffer.alloc(length)
+  return readSync(fd, buffer, 0, length, offset) === length ? buffer : null
+}
+
+// Walk ISO-BMFF boxes in [start, end). A truncated or overlapping layout fails.
+function forEachBox(fd, start, end, visit, depth = 0) {
+  if (depth > 6) return false
+  let offset = start
+  while (offset + 8 <= end) {
+    const header = readAt(fd, offset, 8)
+    if (!header) return false
+    let size = header.readUInt32BE(0)
+    const type = header.toString('latin1', 4, 8)
+    let payload = offset + 8
+    if (size === 1) {
+      const large = readAt(fd, offset + 8, 8)
+      if (!large) return false
+      const wide = large.readBigUInt64BE(0)
+      if (wide > BigInt(Number.MAX_SAFE_INTEGER)) return false
+      size = Number(wide)
+      payload = offset + 16
+    } else if (size === 0) {
+      size = end - offset
+    }
+    if (size < payload - offset || offset + size > end) return false
+    visit(type, payload, offset + size, depth)
+    offset += size
+  }
+  return offset === end
+}
+
+// A valid MP4 must expose a moov box with at least one video and one audio track.
+export function inspectVideoStructure(fd, size) {
+  const handlers = new Set()
+  let moov = false
+  let layout = true
+  layout = forEachBox(fd, 0, size, (type, start, end, depth) => {
+    if (type !== 'moov') return
+    moov = true
+    forEachBox(fd, start, end, (child, childStart, childEnd) => {
+      if (child !== 'trak') return
+      forEachBox(fd, childStart, childEnd, (mdia, mdiaStart, mdiaEnd) => {
+        if (mdia !== 'mdia') return
+        forEachBox(fd, mdiaStart, mdiaEnd, (box, boxStart) => {
+          if (box !== 'hdlr') return
+          const handler = readAt(fd, boxStart + 8, 4)
+          if (handler) handlers.add(handler.toString('latin1'))
+        }, depth + 3)
+      }, depth + 2)
+    }, depth + 1)
+  })
+  return { readable: layout && moov, hasVideo: handlers.has('vide'), hasAudio: handlers.has('soun') }
+}
+
+export function videoProblem(result) {
+  if (!result?.readable) return '成片文件不完整或已损坏，无法读取视频结构。'
+  if (!result.hasVideo) return '成片缺少视频轨。'
+  if (!result.hasAudio) return '成片缺少音轨，上传后观众将听不到声音。'
+  return ''
+}
+
 // Validate both names. A link may have a public name and point to private state.
 export function inspectMaterial(root, local, kind, scope = root, keepOpen = false) {
   if (typeof local !== 'string' || !publicRelative(local)) return null
@@ -42,6 +104,11 @@ export function inspectMaterial(root, local, kind, scope = root, keepOpen = fals
       result.text = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(fd)).trim()
       if (!result.text || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(result.text)) return null
     } else if (!mediaHeader(fd, ext)) return null
+    if (kind === 'video') {
+      const structure = inspectVideoStructure(fd, Number(stat.size))
+      if (videoProblem(structure)) return null
+      result.video = structure
+    }
     if (keepOpen) {
       result.fd = fd
       fd = undefined

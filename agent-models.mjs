@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { accessSync, constants, existsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { delimiter, extname, join, resolve } from 'node:path'
 
 const catalogs = new Map()
 const cacheMs = 60_000
@@ -10,6 +10,20 @@ const timeoutMs = 15_000
 function piExecutable() {
   const bundled = join(homedir(), '.bun', 'bin', 'pi.exe')
   return process.env.CREATOR_DESK_PI || (process.platform === 'win32' && existsSync(bundled) ? bundled : 'pi')
+}
+
+export function agentPiAvailable() {
+  const executable = piExecutable()
+  const windows = process.platform === 'win32'
+  const candidates = /[\\/]/.test(executable) ? [executable] : (process.env.PATH ?? '').split(delimiter)
+    .filter(Boolean).map(directory => join(directory, executable))
+  return candidates.some(candidate => {
+    const path = windows && !extname(candidate) ? `${candidate}.exe` : candidate
+    try {
+      accessSync(path, windows ? constants.F_OK : constants.X_OK)
+      return statSync(path).isFile()
+    } catch { return false }
+  })
 }
 
 export function spawnAgentPi(workspace, args, options) {

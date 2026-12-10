@@ -19,6 +19,12 @@ $cli = Join-Path $skillDir 'scripts/desk_queue.mjs'
 - 手动会话执行 `node $cli list --active`，用 `node $cli show <taskId>` 核对指定任务。根据用户要求可用 `enqueue --work <workId> --platforms <p1,p2>` 入队，对准备处理的 `queued` 任务执行 `claim <taskId>`。
 - 准备表单前确认任务为 `running`。读取 `details.blocked`、平台账号和作品管理页，已有发布或审核记录时停止。读取 `details.platform.upload`、`details.assets[].path`、`details.materials` 以及任务备注，确认素材齐全后执行下列发布前检查。
 
+## Pi 发布 Bot 的 YouTube 草稿交接
+
+任务有 `result.botBinding` 时，先核对当前 Studio 频道 ID。首次到达已核对的上传页面后，在选文件前执行 `node $cli checkpoint <taskId> --space <空间ID> --page <标签> --channel <频道ID>`。YouTube 显示作品 ID 后，立即用同一命令加 `--video <作品ID>` 更新记录，再继续填写。交还前确认登记的作品 ID 和当前页面一致。
+
+接单时已存在 `result.checkpoint` 表示继续原上传。回到其中记录的页签核实上传或转码状态。已登记作品 ID 且原页丢失时，可在同一频道打开该 ID 的 Studio 编辑页，再登记新页签。原页无法确认且作品 ID 未取得时，保留页面，用 `fail` 说明情况，等待用户确认。继续原草稿期间不再次选择或上传成片。
+
 ## 发布前检查成片和公开文案
 
 所有系列的视频任务都执行本节。自动派发、手动接单、登录后恢复均适用。完成任务与素材核对后，在上传成片或填写文案前检查，交还前再回读。回执核对沿用只读流程。

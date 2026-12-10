@@ -1,11 +1,31 @@
 import React from 'react'
 import { editionForPlatform } from '../work-editions.mjs'
-import { BarSvg, Cover, Logo, StickerListingLink, WorkChannelPills, PlanProgress, useDesk } from './shared'
+import { BarSvg, Logo, StickerListingLink, todayBeijing, useDesk } from './shared'
+import { aliasMap } from '../accounts.mjs'
+import { accountOverview, followerReport } from './audience-metrics.mjs'
 import AudienceCards from './AudienceCards'
 
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
+const clock = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+})
+const fmt = (n, approx = false) => n == null ? '—' : `${approx ? '约 ' : ''}${number.format(n)}`
+const net = (n, approx) => n == null ? '—' : `${approx ? '约 ' : ''}${n > 0 ? '+' : ''}${number.format(n)}`
 const isQueued = ({ channel }) => ['queued', 'review'].includes(channel.status)
 const isPendingRelease = ({ channel }) => ['prepared', 'pending'].includes(channel.status)
+
+function formatClock(value, parseTime) {
+  if (!value) return ''
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value.slice(5)
+  const stamp = parseTime(value)
+  return Number.isFinite(stamp) ? clock.format(stamp).slice(5) : value
+}
+
+function itemUnit(platform) {
+  if (platform === 'wechat') return '篇'
+  if (platform === 'stickers') return '套'
+  return '条'
+}
 
 function featuredCandidates(works, liveCount, byRecent) {
   const prepared = works.filter(work => Object.values(work.channels).some(channel => channel.status === 'prepared'))
@@ -114,7 +134,7 @@ function HeroCard({ catalog, heroWorkId }) {
             <div className="prog-wrap"><div className="prog-label">分发进度 {Math.round(ratio * 100)}%</div><BarSvg ratio={ratio} fill="#0071e3" className="prog-svg" /></div>
             <div className="hero-btns">
               <HeroPublishButton work={work} ready={ready} />
-              {ready.length > 0 && <button type="button" className="btn btn-soft btn-sm" data-agent-pick={work.id}>交给 Agent</button>}
+              <button type="button" className="btn btn-soft btn-sm" data-handoff-work={work.id} aria-haspopup="dialog">交接给 Bot</button>
               {!reviewing && <button type="button" className="btn btn-pill btn-sm" data-work={work.id}>查看档案</button>}
             </div>
           </div>
@@ -124,54 +144,42 @@ function HeroCard({ catalog, heroWorkId }) {
   )
 }
 
-function OverviewWorksCard({ catalog }) {
-  const { workPriority, byActivity, channelEntries, publishBlocked, episodeLabel, workHeadlineMetric } = useDesk()
-  const works = [...catalog.works].sort((a, b) => workPriority(a) - workPriority(b) || byActivity(a, b)).slice(0, 7)
-  return (
-    <section className="panel table-panel" aria-label="作品分发一览">
-      <div className="table-head-pad"><h3>作品分发一览</h3><a className="strip-link" href="#distribution">全部 {catalog.works.length} 件作品 ›</a></div>
-      <div className="table-wrap">
-        <table>
-          <thead><tr><th>作品</th><th>平台状态</th><th>已归档表现</th><th>操作</th></tr></thead>
-          <tbody>
-            {works.map(work => {
-              const ready = channelEntries(work).filter(({ channel }) => !publishBlocked.has(channel.status))
-              return (
-                <tr key={work.id}>
-                  <td>
-                    <div className="work-cell">
-                      {work.cover ? <Cover work={work} className="mini-cover" /> : <div className="mini-cover placeholder" aria-hidden="true">{work.episode ?? work.series.slice(0, 2)}</div>}
-                      <div>
-                        <button type="button" className="work-title-btn" data-work={work.id}>{work.title}</button>
-                        <div className="work-sub">{work.series}{work.episode ? ` · ${episodeLabel(work.episode)}` : ''}<PlanProgress work={work} /></div>
-                      </div>
-                    </div>
-                  </td>
-                  <td><WorkChannelPills work={work} /></td>
-                  <td><span className="work-sub">{workHeadlineMetric(work)}</span></td>
-                  <td>
-                    <div className="row-actions">
-                      <StickerListingLink work={work} />
-                      {ready.length === 1 && <button type="button" className="text-button launch-btn" data-launch={work.id} data-channel={ready[0].id}>发布</button>}
-                      {ready.length > 1 && <button type="button" className="text-button launch-btn" data-choose-publish={work.id}>发布</button>}
-                      {ready.length > 0 && <button type="button" className="text-button" data-agent-pick={work.id}>交给 Agent</button>}
-                      <button type="button" className="text-button" data-work={work.id}>详情</button>
-                    </div>
-                  </td>
-                </tr>
-              )
-            })}
-          </tbody>
-        </table>
-      </div>
-    </section>
-  )
+function Sparkline({ values, id }) {
+  const points = values.map((value, index) => [index, value]).filter(([, value]) => typeof value === 'number')
+  if (points.length < 2) return <div className="pac-spark is-empty" aria-hidden="true" />
+  const max = Math.max(...points.map(point => point[1]))
+  const min = Math.min(...points.map(point => point[1]))
+  const span = Math.max(1, max - min)
+  const step = 100 / Math.max(1, values.length - 1)
+  const coords = points.map(([index, value]) => [index * step, 26 - ((value - min) / span) * 22])
+  const line = coords.map(([x, y], i) => `${i ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ')
+  const area = `${line} L${coords.at(-1)[0].toFixed(1)},28 L${coords[0][0].toFixed(1)},28 Z`
+  const gradient = `spark-${id}`
+  return <svg className="pac-spark" viewBox="0 0 100 28" preserveAspectRatio="none" aria-hidden="true">
+    <defs><linearGradient id={gradient} x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stopColor={`var(--p-${id}, #737795)`} stopOpacity="0.24" />
+      <stop offset="100%" stopColor={`var(--p-${id}, #737795)`} stopOpacity="0" />
+    </linearGradient></defs>
+    <path d={area} fill={`url(#${gradient})`} />
+    <path d={line} fill="none" stroke={`var(--p-${id}, #737795)`} strokeWidth="1.4" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
+  </svg>
 }
 
-function PlatformStrip({ catalog, slots }) {
-  const { live, platformShortNames } = useDesk()
+function PlatformAccounts({ catalog, overview, report, slots }) {
+  const { live, platform, platformShortNames } = useDesk()
+  const name = id => platformShortNames[id] ?? platform(id)?.name ?? id
+  const accountsByPlatform = new Map()
+  for (const row of overview.rows) {
+    const list = accountsByPlatform.get(row.platform) ?? []
+    list.push(row)
+    accountsByPlatform.set(row.platform, list)
+  }
+  const seriesFor = id => report.trend.map(day => day.platforms.find(group => group.platform === id)?.value ?? null)
+  const viewTotal = platformId => overview.rows.filter(row => row.platform === platformId)
+    .reduce((sum, row) => sum + (row.primaryTotal ?? 0), 0)
+  const viewMetric = platformId => overview.rows.find(row => row.platform === platformId)?.primaryMetric ?? ''
   return (
-    <section aria-label="按平台筛选作品" className="plat-strip">
+    <section aria-label="各平台与账号" className="pac-grid">
       {catalog.platforms.map(item => {
         const rows = slots.filter(row => row.id === item.id)
         const published = rows.filter(({ channel }) => live.has(channel.status)).length
@@ -181,11 +189,41 @@ function PlatformStrip({ catalog, slots }) {
         const planned = rows.filter(({ channel }) => channel.status === 'planned').length
         const tone = planned ? ' info' : ready || queued || approved ? ' warn' : ''
         const badge = approved ? `待上架 ${approved}` : planned ? `排期 ${planned}` : ready ? `待发 ${ready}` : queued ? `待审 ${queued}` : published ? '已发' : '未发'
+        const accounts = accountsByPlatform.get(item.id) ?? []
+        const followers = accounts.length && accounts.every(row => row.followers !== null)
+          ? accounts.reduce((sum, row) => sum + row.followers, 0)
+          : null
+        const followersApprox = accounts.some(row => row.followersApprox)
+        const day = accounts.length && accounts.every(row => row.dayDelta) ? accounts.reduce((sum, row) => sum + row.dayDelta.value, 0) : null
+        const week = accounts.length && accounts.every(row => row.weekDelta) ? accounts.reduce((sum, row) => sum + row.weekDelta.value, 0) : null
+        const deltaTone = value => value == null ? '' : value > 0 ? ' up' : value < 0 ? ' down' : ''
+        const views = viewTotal(item.id)
+        const metric = viewMetric(item.id)
+        const accountLabel = accounts.length === 0 ? '未登记' : accounts.length === 1 ? accounts[0].account : `${accounts.length} 个账号`
         return (
-          <button key={item.id} type="button" className="pmini" data-platform={item.id}>
-            <div className="pmini-top"><Logo id={item.id} small /><span className="pmini-name">{platformShortNames[item.id] ?? item.name}</span></div>
-            <div className="pmini-nums"><strong className="pmini-val">{published}</strong><span className={`pmini-sub${tone}`}>{badge}</span></div>
-          </button>
+          <article key={item.id} className="pac" data-platform={item.id} aria-label={`${name(item.id)} ${accounts.length} 个账号`}>
+            <div className="pac-top">
+              <Logo id={item.id} small />
+              <span className="pac-name">{name(item.id)}</span>
+              <span className="pac-account">{accountLabel}</span>
+              <button type="button" className="pac-manage" data-manage-accounts={item.id} aria-label={`管理${name(item.id)}账号`}>账号</button>
+            </div>
+            <div className="pac-num">{fmt(followers, followersApprox)}<span className="pac-lab">粉丝</span></div>
+            <div className="pac-gains">
+              <span>今日 <b className={deltaTone(day)}>{net(day, followersApprox)}</b></span>
+              <span>7 天 <b className={deltaTone(week)}>{net(week, followersApprox)}</b></span>
+            </div>
+            <Sparkline values={seriesFor(item.id)} id={item.id} />
+            <div className="pac-foot">
+              <span>{item.id === 'stickers' ? '已上架' : '已发'} <b>{published}</b></span>
+              {views > 0 && <span>{(metric === '阅读人数' ? '阅读' : metric.replace(/数|次数|总量|量$/, '') || '播放')} <b>{number.format(views)}</b></span>}
+              <span className={`pac-pending${tone}`}>{badge}</span>
+            </div>
+            <div className="pac-actions">
+              <button type="button" className="text-button" data-goto="review" data-goto-platform={item.id}>复盘</button>
+              <button type="button" className="text-button" data-goto="distribution" data-goto-platform={item.id}>作品</button>
+            </div>
+          </article>
         )
       })}
     </section>
@@ -215,15 +253,24 @@ function BottomStrip({ catalog, slots }) {
 
 export default function Overview({ catalog, heroWorkId }) {
   const { channelEntries } = useDesk()
+  const [today, setToday] = React.useState(() => todayBeijing().iso)
+  React.useEffect(() => {
+    const tick = () => setToday(todayBeijing().iso)
+    const midnight = Date.parse(`${today}T00:00:00+08:00`) + 86400000
+    const timer = setTimeout(tick, Math.max(0, midnight - Date.now()))
+    return () => clearTimeout(timer)
+  }, [today])
+  const aliases = React.useMemo(() => aliasMap(catalog.accountAliases), [catalog.accountAliases])
+  const report = React.useMemo(() => followerReport(catalog.followerSnapshots, today, aliases), [catalog.followerSnapshots, today, aliases])
+  const overview = React.useMemo(() => accountOverview(catalog, today, report, { aliases }), [catalog, today, report, aliases])
   const slots = catalog.works.flatMap(channelEntries)
   return (
     <>
       <div className="r1">
         <HeroCard catalog={catalog} heroWorkId={heroWorkId} />
-        <AudienceCards catalog={catalog} />
+        <AudienceCards catalog={catalog} report={report} overview={overview} />
       </div>
-      <OverviewWorksCard catalog={catalog} />
-      <PlatformStrip catalog={catalog} slots={slots} />
+      <PlatformAccounts catalog={catalog} overview={overview} report={report} slots={slots} />
       <BottomStrip catalog={catalog} slots={slots} />
     </>
   )

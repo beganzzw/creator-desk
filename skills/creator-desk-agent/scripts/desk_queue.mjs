@@ -49,7 +49,7 @@ function printTasks(tasks) {
 const { command, rest, flags } = parseArgs(process.argv.slice(2))
 
 const receiptPhase = process.env.CREATOR_DESK_PHASE === 'receipt'
-const phaseCommands = receiptPhase ? ['show', 'complete'] : ['show', 'await-login', 'await-user', 'fail']
+const phaseCommands = receiptPhase ? ['show', 'complete'] : ['show', 'checkpoint', 'await-login', 'await-user', 'fail']
 if (process.env.CREATOR_DESK_TASK && (!phaseCommands.includes(command) || rest[0] !== process.env.CREATOR_DESK_TASK)) {
   console.error('当前自动会话只可在本次分配的任务和执行阶段内操作。')
   process.exit(1)
@@ -86,6 +86,17 @@ if (command === 'list') {
     message: typeof flags.message === 'string' ? flags.message : 'Agent 已接单，正在准备发布页',
   })
   console.log(JSON.stringify(data.task, null, 2))
+} else if (command === 'checkpoint') {
+  const id = rest[0]
+  const taskSpaceId = Number(flags.space)
+  const { page: pageLabel, channel: channelId, video: videoId } = flags
+  if (!id || !Number.isSafeInteger(taskSpaceId) || taskSpaceId < 1 || typeof pageLabel !== 'string' || !/^p\d+$/.test(pageLabel) ||
+      typeof channelId !== 'string' || !/^UC[\w-]{22}$/.test(channelId) || (videoId != null && (typeof videoId !== 'string' || !/^[\w-]{11}$/.test(videoId)))) {
+    console.error('用法: desk_queue.mjs checkpoint <taskId> --space <空间ID> --page <标签> --channel <Studio频道ID> [--video <作品ID>]')
+    process.exit(1)
+  }
+  const data = await api('/api/agent/tasks/update', { id, checkpoint: { taskSpaceId, pageLabel, channelId, videoId } })
+  console.log(JSON.stringify(data.task.result.checkpoint, null, 2))
 } else if (command === 'await-login') {
   const id = rest[0]
   const space = Number(flags.space)
@@ -158,6 +169,7 @@ if (command === 'list') {
   show <taskId>
   enqueue --work <workId> --platforms <p1,p2> [--note "..."]
   claim <taskId> [--message "..."]
+  checkpoint <taskId> --space <空间ID> --page <标签> --channel <Studio频道ID> [--video <作品ID>]
   await-login <taskId> --space <正整数> --page <label> --message "..."
   await-user <taskId> [--space <id>] [--page <label>] [--screenshot <path>] [--message "..."]
   complete <taskId> --status <published|listed|queued> --time <YYYY-MM-DDTHH:mm> [--url <url>] [--account <acc>] [--message <核对依据>]

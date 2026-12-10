@@ -12,7 +12,7 @@ cd "你的作品目录"
 creator-desk
 ```
 
-首次启动会在当前用户的缓存目录构建界面，下次启动会复用构建。首页就绪后会打开浏览器。默认地址为 [本地工作台](http://127.0.0.1:8789/)。新工作区可以直接点击「新建作品」，也可以按下方的交付目录结构放入已有成片，点击「同步作品」。从多个目录使用同一工作区时，可以将 `CREATOR_DESK_WORKSPACE` 设置为作品目录的绝对路径。数据库默认保存在工作区的 `自媒体工作台/data/desk.sqlite`，可用 `CREATOR_DESK_DB` 指定其他位置。
+首次启动会在当前用户的缓存目录构建界面，下次启动会复用构建。服务启动后及运行期间每小时会清理旧界面构建，保留运行中、已备妥的更新所引用的构建和最近一份可回滚的构建。未完成的构建超过一天且没有进程在使用时才会清理。作品文件、数据库、回执和安装包保持原样。首页就绪后会打开浏览器。默认地址为 [本地工作台](http://127.0.0.1:8789/)。新工作区可以直接点击「新建作品」，也可以按下方的交付目录结构放入已有成片，点击「同步作品」。从多个目录使用同一工作区时，可以将 `CREATOR_DESK_WORKSPACE` 设置为作品目录的绝对路径。数据库默认保存在工作区的 `自媒体工作台/data/desk.sqlite`，可用 `CREATOR_DESK_DB` 指定其他位置。
 
 ### 服务管理
 
@@ -29,7 +29,7 @@ creator-desk
 
 如果移动了工程，可以在 PowerShell 运行 `./desktop/install-shortcut.ps1` 创建桌面入口（旧位置的同名快捷方式需先移走）。在 Chrome 或 Edge 打开本地工作台，也可以从浏览器菜单选择「安装」获得 PWA 窗口。电脑重启后，用桌面启动快捷方式可同时启动服务。
 
-- **总览**展示焦点作品、跨平台粉丝与数据分析。粉丝卡按账号汇总最新已采集的粉丝或订阅者数量，列出平台构成、今日及近 7／30 天净增和近 30 天走势。净增只比较两个日期均有读数的相同账号。数据分析依据实际粉丝历史和已发作品的播放、互动记录生成。下方平台行可打开对应的发布计划。
+- **总览**展示焦点作品、跨平台粉丝与数据分析。粉丝卡按账号汇总最新已采集的粉丝或订阅者数量，列出平台构成、今日及近 7／30 天净增和近 30 天走势。净增只比较两个日期均有读数的相同账号。下方平台卡汇总该平台的账号、粉丝、已发作品与待处理项；点击卡上的「账号」可以新增账号、查看名称来源，并将同一账号的不同名称合并。平台卡上的「复盘」和「作品」会带平台筛选跳转。
 - **发布计划**可以筛选备稿、审核、发布时间和平台，登记排期、平台账号、公开链接及备注。排期用于本地管理。
 - **作品档案**可以查看已导入的文案、成片、封面及回执，也可新建后续作品。调查视频提供分平台文案复制。
 - **数据复盘**展示已有后台快照、采集时间及原始出处。指标保留平台口径，缺值显示 `—`。
@@ -116,14 +116,81 @@ creator-desk
 
 ## Agent 任务队列
 
+发布 YouTube 作品前，可先在 Ego Browser 登录目标 YouTube Studio 频道，再在「Agent 队列」点击「绑定当前频道」。看到 Pi 发布 Bot 显示频道名和「就绪」后，点击作品行的「交接给 Bot」，选择 Pi 发布 Bot，再点击「选择发布平台」加入 YouTube 任务。任务行会显示接单时绑定的频道。绑定和草稿交接记录都存入工作台的 SQLite 数据库。
+
+Bot 会在上传前登记原页，并在 Studio 提供作品 ID 后保存该 ID。工作台意外重启后，已有交接记录的任务会尝试继续原上传。若显示「待继续」，按任务行信息核对原页，再点「继续原草稿」。填好后仍由用户在 Studio 提交，回执按保存的频道和作品 ID 核对。
+
 1. 安装 Pi CLI 和 `ego-browser`，并确认 Pi 可以使用所选模型。让工作台进程能从 `PATH` 找到 `pi`，也可以在启动前将 `CREATOR_DESK_PI` 设置为 Pi 可执行文件的绝对路径。
-2. 在作品行点击「交给 Agent」，勾选待发平台。「Agent 模型」初始为「跟随 Pi 默认」；也可展开列表，为这次勾选的所有平台指定同一个模型。按需填写合集、AI 声明等要求，再点击「入队并启动 Agent」。工作台按平台创建本地 SQLite 任务并请求启动。打开「Agent 队列」可查看进度和各任务保存的模型选择。「跟随 Pi 默认」表示由 Pi 在运行时决定模型。
+2. 在作品行点击「交接给 Bot」，选择 Pi 发布 Bot，再点击「选择发布平台」，勾选待发平台。「Agent 模型」初始为「跟随 Pi 默认」；也可展开列表，为这次勾选的所有平台指定同一个模型。按需填写合集、AI 声明等要求，再点击「入队并启动 Bot」。工作台按平台创建本地 SQLite 任务并请求启动。打开「Agent 队列」可查看进度和各任务保存的模型选择。「跟随 Pi 默认」表示由 Pi 在运行时决定模型。
 3. Agent 用 `ego-browser` 上传素材并填写表单。若队列显示「待登录」(`awaiting_login`)，请按任务行提示回到原浏览器空间和原标签页，完成平台登录。点击「已登录，继续填写」会沿用任务保存的选择。需要切换时，点旁边的「改模型」，选择指定模型或「跟随 Pi 默认」，再点弹窗里的「已登录，继续填写」。取消弹窗会放弃此次更改。
 4. 「待登录」有单独的统计卡，也计入导航栏的活动任务数。等待期间，同一作品的同一平台无法再次勾选。若要停止处理，可在任务行点击「取消」。
-5. 自动任务交还填写好的页面时，队列显示「待确认发布结果」。请在平台页面核对内容，**由你手动点击最终的「发布」**。保持工作台服务运行，自动任务交还页面后约 90 秒开始后台核对。核对使用该任务的 Pi 模型，在独立页面读取作品管理列表或公开作品页。账号、作品、平台状态和实际时间都核实后，队列变为「已完成」，对应作品的平台记录同步更新。审核中的作品按「待审核」登记；有公开链接时一并保存。尚无可核实记录时，工作台保留任务并延长重试间隔，最长间隔 4 小时。队列会显示预计下次核对时间，关闭网页不影响后台核对。
+5. 自动任务交还填写好的页面时，队列显示「待确认发布结果」。请在平台页面核对内容，**由你手动点击最终的「发布」**。保持工作台服务运行，自动任务交还页面后约 90 秒开始后台核对。YouTube、小红书和微信公众号优先在独立页面直接读取平台作品记录；其余情况使用该任务的 Pi 模型继续核对。点击任务行的「立即核对」可提前本次检查，检查期间显示「正在核对」。账号、作品、平台状态和实际时间都核实后，队列变为「已完成」，对应作品的平台记录同步更新。审核中的作品按「待审核」登记；有公开链接时一并保存。尚无可核实记录时，工作台保留任务并延长重试间隔，最长间隔 4 小时。队列会显示预计下次核对时间，关闭网页不影响后台核对。
 
 Agent 技能目录下的 `scripts/desk_queue.mjs` 的 `enqueue` 沿用原行为，只创建待处理任务。对于这类任务和以前留下的非自动排队任务，可以在「Agent 队列」点击对应行的「启动 Agent」，也可以先点「改模型」再启动。模型列表读取失败时，仍可沿用已保存的选择或跟随 Pi 默认，也可点击「重试加载模型」。需要手动处理时，也可以复制队列里的备用指令，发给能使用工作区技能 `.pi/skills/creator-desk-agent/SKILL.md` 的 Agent。
 
 模型列表由 `GET /api/agent/models` 提供。入队（`POST /api/agent/tasks`）、启动（`POST /api/agent/start`）和继续（`POST /api/agent/resume`）均可提交 `model: {provider, id}` 指定模型，或提交 `model: null` 跟随 Pi 默认。启动和继续时省略 `model` 会保留已保存的选择。队列通过 `task.result.model` 展示指定的模型。
+
+### 自定义 Bot 交接
+
+1. 启动本机工作台，在「Agent 队列 → 管理 Bot」注册 Bot。令牌仅显示一次，将它作为 `CREATOR_DESK_BOT_TOKEN` 提供给 Worker 进程。
+2. 在「作品详情 → 交接给 Bot」选择已注册的 Bot，填写指令并创建交接。临时 Bot 可在「交接记录」中点击「复制交接内容」，处理后展开「记录结果」并标记完成或失败。
+3. Worker 用 `claim` 领取交接。`handoff` 为 `null` 时暂无任务。领取后用返回的 `handoff.id` 和 `leaseToken` 操作，在 `expiresAt` 前按需 `renew`，处理结束后用 `complete` 或 `fail` 回填 UTF-8 纯文本。回填结果可在「交接记录」查看。Pi 发布也从同一个「交接给 Bot」入口选择，继续使用原有的多平台发布准备队列。
+
+在项目目录运行以下 PowerShell 命令。使用 npm 全局安装时，`$cli` 可设为 `Join-Path (npm root -g) 'creator-desk/scripts/bot-handoff.mjs'`。
+
+```powershell
+$cli = './scripts/bot-handoff.mjs'
+$env:CREATOR_DESK_BOT_TOKEN = [System.Net.NetworkCredential]::new('', (Read-Host 'Bot 令牌' -AsSecureString)).Password
+$claim = node $cli claim | ConvertFrom-Json
+if ($claim.handoff) {
+  $env:CREATOR_DESK_HANDOFF_LEASE = $claim.leaseToken
+  $id = $claim.handoff.id
+  $claim.handoff | ConvertTo-Json -Depth 20
+}
+```
+
+领到交接后，按需运行 `node $cli renew $id`。将结果写入 `result.txt`，运行 `node $cli complete $id --result-file ./result.txt`，失败时改用 `fail`。也可以通过 stdin 提供结果，例如 `'Processing failed' | node $cli fail $id`。
+
+默认连接 `http://127.0.0.1:8789`，可用 `CREATOR_DESK_URL` 指定本机回环 HTTP 地址。标准输出为响应 JSON，`claim` 的响应含领取凭证，请保存在 Worker 内存中。错误以 JSON 写入标准错误，并返回非零退出码。HTTP 401 表示 Bot 令牌无效或已停用，409 表示该次领取已失效、已过期或已结束。
+
+### Bot 角色与素材质检报告
+
+在「Agent 队列 → 管理 Bot」配置角色：用途（`purpose`）、可做任务（`tasks`）、输入（`inputs`）、输出（`outputs`）、完成条件（`completionCriteria`）、任务模板（`taskTemplate`）和结果类型（`resultType`；素材质检选 `media-quality`）。领取结果的 `handoff.packet.botProfile` 保存上述字段的交接时快照，Worker 应按该快照执行；修改角色后，新建交接才使用新配置。`media-quality` 任务成功完成时必须提交结构化报告，纯文本不能替代报告。
+
+使用内置的本地「素材质检 Bot」无需令牌：
+
+1. 在作品的「交接给 Bot」中选择「素材质检 Bot」，创建交接，再点击「执行质检」。
+2. 在交接记录查看报告：元数据、解码和音频检查来自实际素材检测；无法核实的画面内容等项目列为 `unverified`，需人工复核。
+3. 复核检查项和问题后，明确记录接受（`accepted`）或拒绝（`rejected`）。任务完成表示已有报告，报告的接受状态单独记录。
+4. 更换成片或封面后，基于最新素材新建任务并重新执行质检；旧报告保留原任务的素材快照。
+
+外部 Worker 仍使用上述令牌和领取凭证，通过 `complete` 的 `--report-file` 提交 UTF-8 JSON（仅 `complete` 支持）：
+
+```powershell
+node $cli complete $id --report-file ./report.json
+# 如需另附结果文本：
+node $cli complete $id --report-file ./report.json --result-file ./result.txt
+```
+
+报告是严格的数据对象，各层均不接受额外字段：
+
+```json
+{
+  "type": "media-quality",
+  "version": 1,
+  "summary": "解码正常；画面内容待人工复核。",
+  "checks": [
+    {"id": "decode", "label": "视频解码", "status": "passed", "detail": "完整解码未发现错误", "assetIndex": 0},
+    {"id": "visual", "label": "画面内容", "status": "unverified", "detail": "需人工观看", "assetIndex": 0}
+  ],
+  "issues": [
+    {"id": "visual-review", "message": "请复核开头画面", "severity": "warning", "assetIndex": 0, "time": 0}
+  ]
+}
+```
+
+`checks[].status` 仅支持 `passed`、`failed`、`unverified`；`issues[].severity` 仅支持 `error`、`warning`。`summary`、`id`、`label`、`message` 必须为非空字符串，`detail` 为字符串；`checks`、`issues` 为数组，无问题时用 `[]`。可选的 `assetIndex` 为从 0 开始的素材索引整数，`time` 为非负有限秒数。报告文件与完整请求体（含结果文本及领取信息）各不超过 256 KiB（262144 字节）。未提供 `--result-file` 时，有管道输入则使用该文本；终端 stdin 为 TTY 或输入为空时使用 `summary`，TTY 下直接提交，无需等待输入。结果文本仍限 1–20000 字符，原有纯文本 `complete` / `fail` 用法保持不变。
+
+报告通过请求体的 `report` 字段提交，由工作台可信组件展示结构化结果，无需新增渲染引擎依赖。
 
 分发计划、作品档案和回执管理的工作流参考 [麦田](https://github.com/CzzzzzzJ/mdldm-maitian)。

@@ -1,12 +1,23 @@
 import React from 'react'
 import { todayBeijing, useDesk } from './shared'
-import { analyzedWork, followerReport, playThreshold, releaseComparison } from './audience-metrics.mjs'
+import { aliasMap } from '../accounts.mjs'
+import { accountOverview, followerReport } from './audience-metrics.mjs'
 
 const numbers = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 })
+const clock = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+})
 const fmt = (n, approx = false) => n == null ? '—' : `${approx ? '约 ' : ''}${numbers.format(n)}`
 const net = (n, approx) => n == null ? '—' : `${approx ? '约 ' : ''}${n > 0 ? '+' : ''}${fmt(n)}`
 const coverage = (n, all) => `${n < all ? '部分覆盖 ' : ''}${n}/${all} 个账号`
 const swatch = p => ({ backgroundColor: `var(--p-${p}, #737795)` })
+
+function formatClock(value, parseTime) {
+  if (!value) return ''
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value.slice(5)
+  const stamp = parseTime(value)
+  return Number.isFinite(stamp) ? clock.format(stamp).slice(5) : value
+}
 
 function Source({ source }) {
   const label = typeof source === 'string' ? source : source?.title || source?.href
@@ -81,74 +92,56 @@ function Growth({ report, name }) {
   return <>{label} {leaders.length > 1 ? '并列最高' : '最高'} <b>{net(max, leaders.some(p => p.approximate))}</b>{showShare && <> · 占净增 {fmt(100 * max / week.total, week.approximate)}%</>}</>
 }
 
-function Release({ sample, report }) {
-  if (!sample.date) return '首发日期缺失'
-  const { release, history, average, approximate } = releaseComparison(report.accounts, sample.date)
-  if (!release.rows.length) return `${sample.date} · 无可比账号`
-  return <>{sample.date} · 净增 <b>{net(release.total, release.approximate)}</b>
-    <small>此前 7 天日均 {net(average, approximate)} · 基线 {history.length}/7 天</small>
-    <small>{coverage(release.rows.length, report.accounts.length)}</small></>
-}
+function AccountSummary({ report, overview, name, parseTime }) {
+  const { summary } = overview
+  const { pendingCounts } = summary
+  const pendingParts = [
+    pendingCounts.approved && `待上架 ${pendingCounts.approved}`,
+    pendingCounts.queued && `待审核 ${pendingCounts.queued}`,
+    pendingCounts.planned && `排期 ${pendingCounts.planned}`,
+    pendingCounts.prepared && `待发 ${pendingCounts.prepared}`,
+  ].filter(Boolean)
+  const missingText = summary.missingByPlatform
+    .map(item => `${name(item.platform)}（${item.count}）`).join(' · ')
+  const capturedText = formatClock(summary.latestCapturedAt, parseTime)
+  const releaseTime = formatClock(summary.latestRelease?.publishedAt, parseTime)
 
-function MetricRanking({ rows, field, name }) {
-  const valid = rows.filter(r => r[field] !== null).sort((a, b) => b[field] - a[field])
-  const isRate = field === 'rate'
-  if (!rows.length) return '无达标平台'
-  if (!valid.length) {
-    const gaps = rows.map(r => {
-      const missing = isRate ? r.names.filter((_, i) => r.interactions[i] === null) : [r.names[2]]
-      return `${name(r.platform)}缺${missing.join('、')}`
-    })
-    return <>{gaps.join('；')}<small>覆盖 0/{rows.length} 个达标平台</small></>
-  }
-  const unit = isRate ? '%' : ' 个'
-  function group(value) {
-    const tied = valid.filter(r => r[field] === value)
-    return <b>{tied.map(r => name(r.platform)).join('、')} {fmt(value, tied.some(r => isRate ? r.rateApprox : r.savesApprox))}{unit}</b>
-  }
-  const first = valid[0][field], last = valid.at(-1)[field]
-  return <>{valid.length === 1 ? '仅' : first === last ? '并列 ' : '最高 '}{group(first)}{isRate && first !== last && <> · 最低 {group(last)}</>}
-    <small>覆盖 {valid.length}/{rows.length} 个达标平台</small></>
-}
-
-function Analysis({ report, analysis, name }) {
-  const { sample } = analysis
-  const eligible = sample?.platforms.filter(p => p.views >= playThreshold) ?? []
-  const top = eligible[0]
-  const leaders = eligible.filter(p => p.views === top?.views)
-  return <section className="panel audience-card insights" aria-label="数据分析">
-    <div className="ph"><h3>数据分析</h3></div>
+  return <section className="panel audience-card insights" aria-label="账号概况">
+    <div className="ph"><h3>账号概况</h3><a className="link-more" href="#review">数据复盘 ›</a></div>
     <Finding label="近 7 天粉丝净增"><Growth report={report} name={name} /></Finding>
-    {sample ? <>
-      <button className="audience-work" type="button" data-work={sample.work.id}>{sample.work.title} ›</button>
-      <Finding label="首发日"><Release sample={sample} report={report} /></Finding>
-      <Finding label="播放来源">{top ? <>{leaders.map(p => name(p.platform)).join('、')}{leaders.length > 1 ? '并列最多，各占' : '占'}已知播放的 <b>{fmt(100 * top.views / sample.views, sample.platforms.some(p => p.viewsApprox))}%</b>（{fmt(top.views, leaders.some(p => p.viewsApprox))} / {fmt(sample.views, sample.platforms.some(p => p.viewsApprox))}）</> : `最高播放低于 ${playThreshold}`}
-        <small>覆盖 {sample.platforms.length}/{sample.published} 渠道 · ≥ {playThreshold} 播放 {eligible.length} 个平台</small>
-      </Finding>
-      <Finding label="互动率"><MetricRanking rows={eligible} field="rate" name={name} /></Finding>
-      <Finding label="每百播收藏"><MetricRanking rows={eligible} field="saves" name={name} /></Finding>
-      <details className="audience-sources"><summary>作品数据来源</summary>
-        <ul>{sample.platforms.map(r => <li key={r.platform}><b>{name(r.platform)}</b> · {r.viewName} {fmt(r.views, r.viewsApprox)} · 占已知播放 {fmt(100 * r.views / sample.views, sample.platforms.some(p => p.viewsApprox))}%
-          <br />{r.names.map((k, i) => `${k} ${fmt(r.interactions[i], r.snap.approximateMetrics?.includes(k))}`).join(' · ')}
-          <br />{r.views < playThreshold ? `低于 ${playThreshold} 播放` : `互动率 ${r.rate === null ? '—' : `${fmt(r.rate, r.rateApprox)}%`} · 每百播收藏 ${fmt(r.saves, r.savesApprox)}`}
-          <br />采集 {r.snap.capturedAt} · <Source source={r.snap.source} />
-        </li>)}</ul>
-      </details>
-    </> : <Finding label="作品样本">暂无样本</Finding>}
+    <Finding label="账号规模">
+      {summary.accountCount > 0 ? <><b>{summary.accountCount}</b> 个账号 · {summary.platformCount} 个平台
+        <small>粉丝快照 {summary.followerAccounts} 个 · 已发作品 {summary.publishingAccounts} 个</small></> : '暂无已登记账号'}
+    </Finding>
+    <Finding label="近 7 天发布">
+      {summary.liveChannels > 0 ? <><b>{summary.recentPublishedCount}</b> 次
+        {summary.latestRelease && <small>最近 {releaseTime} · {name(summary.latestRelease.platform)}{summary.latestRelease.account ? ` ${summary.latestRelease.account}` : ''}</small>}</>
+        : '暂无已发记录'}
+    </Finding>
+    <Finding label="数据采集覆盖">
+      {summary.liveChannels > 0 ? <><b>{summary.coveredChannels} / {summary.liveChannels}</b> 个已发渠道有快照
+        <small>{summary.missingChannels > 0 ? `待采集：${missingText}` : '全部已发渠道已采'}{capturedText ? ` · 最近 ${capturedText}` : ''}</small></>
+        : '暂无已发渠道'}
+    </Finding>
+    <Finding label="待处理渠道">
+      {pendingParts.length ? pendingParts.join(' · ') : summary.liveChannels > 0 ? '全部已发' : '暂无计划'}
+    </Finding>
   </section>
 }
 
-export default function AudienceCards({ catalog }) {
-  const { platformShortNames, platform } = useDesk()
+export default function AudienceCards({ catalog, report: passedReport, overview: passedOverview }) {
+  const { platformShortNames, platform, parseTime } = useDesk()
   const [today, setToday] = React.useState(() => todayBeijing().iso)
   React.useEffect(() => {
+    if (passedReport && passedOverview) return
     const tick = () => setToday(todayBeijing().iso)
     const midnight = Date.parse(`${today}T00:00:00+08:00`) + 86400000
     const timer = setTimeout(tick, Math.max(0, midnight - Date.now()))
     return () => clearTimeout(timer)
-  }, [today])
-  const report = React.useMemo(() => followerReport(catalog.followerSnapshots, today), [catalog.followerSnapshots, today])
-  const analysis = React.useMemo(() => analyzedWork(catalog, today), [catalog, today])
+  }, [today, passedReport, passedOverview])
+  const aliases = React.useMemo(() => aliasMap(catalog.accountAliases), [catalog.accountAliases])
+  const report = React.useMemo(() => passedReport ?? followerReport(catalog.followerSnapshots, today, aliases), [passedReport, catalog.followerSnapshots, today, aliases])
+  const overview = React.useMemo(() => passedOverview ?? accountOverview(catalog, today, report, { aliases }), [passedOverview, catalog, today, report, aliases])
   const name = id => platformShortNames[id] ?? platform(id)?.name ?? id
-  return <><Followers report={report} name={name} /><Analysis report={report} analysis={analysis} name={name} /></>
+  return <><Followers report={report} name={name} /><AccountSummary report={report} overview={overview} name={name} parseTime={parseTime} /></>
 }

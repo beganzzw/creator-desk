@@ -19,9 +19,18 @@ const extension = `chrome-extension://${extensionId}`
 let db, child, origin
 
 async function start() {
-  child = spawn(process.execPath, ['--experimental-test-module-mocks', join(import.meta.dirname, 'fixtures/publish-watch-server.mjs')], {
+  // Disable unrelated background readers even when synthetic plans resemble published works.
+  const background = [['../traffic-sync.mjs', 'createTrafficSync'], ['../sticker-sync.mjs', 'createStickerSync']]
+    .map(([path, factory]) => [new URL(path, import.meta.url).href, factory])
+  const isolation = `import { mock } from 'node:test';
+    for (const [url, factory] of ${JSON.stringify(background)}) {
+      const actual = await import(url);
+      mock.module(url, { exports: { [factory]: options => ({ ...actual[factory](options), start() {}, stop() {} }) } });
+    }`
+  child = spawn(process.execPath, ['--experimental-test-module-mocks', '--import', `data:text/javascript,${encodeURIComponent(isolation)}`,
+    join(import.meta.dirname, 'fixtures/publish-watch-server.mjs')], {
     env: { ...process.env, CREATOR_DESK_WORKSPACE: dir, CREATOR_DESK_DB: database, CREATOR_DESK_PORT: '0',
-      LOCALAPPDATA: dir, XDG_STATE_HOME: dir, CREATOR_DESK_CLOSE_SPACE: '0' },
+      LOCALAPPDATA: dir, XDG_STATE_HOME: dir, CREATOR_DESK_CLOSE_SPACE: '0', CREATOR_DESK_HANDOFF_SPACE: '0' },
     stdio: ['ignore', 'pipe', 'inherit'],
   })
   for await (const line of createInterface({ input: child.stdout })) {
@@ -483,4 +492,236 @@ test('any work can be handed to temporary or registered bots, with work-scoped c
   assert.equal((await request(bots, { action: 'revoke', id: author.bot.id })).code, 200)
   assert.equal((await worker('claim', {}, author.token)).code, 401)
   assert.equal(db.prepare('SELECT payload FROM plans WHERE work_id = ? AND platform = ?').get(workId, 'youtube').payload, originalPlan)
+})
+
+const legacyTimeout = '填表超过时限未完成，已终止后台任务并交还浏览器空间。请核对原页面后重试。'
+async function seedRecovery(workId, id, patch = {}, status = 'failed', mode = 'prepare', platform = 'wechat') {
+  work(workId)
+  plan(workId, { status: 'pending', account: '合成核对账号', body: '标题：合成核对标题\n正文：合成核对正文' }, platform)
+  const details = await fetch(`${origin}/api/publish?workId=${workId}&platform=${platform}`).then(res => res.json())
+  const result = { autoStart: true, taskSpaceId: 908, pageLabel: 'p7', preparationKey: details.materialKey,
+    message: legacyTimeout, log: [{ at: '2025-02-02 11:00:00', status: 'awaiting_login', text: '微信公众号「合成核对账号」已上传视频，等待人工验证。' }], ...patch }
+  db.prepare('INSERT INTO agent_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(id, workId, platform, mode, status, '合成任务备注',
+    JSON.stringify(result), '2025-02-02 11:00:00', '2025-02-02 11:10:00')
+  return result
+}
+async function recoveryView(id) { return (await fetch(`${origin}/api/agent/tasks/${id}`).then(res => res.json())).task }
+async function waitRecovery(check) {
+  const deadline = Date.now() + 3000
+  while (!check()) {
+    if (Date.now() > deadline) assert.fail('Synthetic recovery did not reach its expected state')
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+}
+
+test('failed preparation checks publication on the original task with explicit consent and no preparation launch', async () => {
+  const id = 'task-c001', workId = 'synthetic-receipt-recovery'
+  const previous = await seedRecovery(workId, id)
+  const view = await recoveryView(id)
+  assert.equal(view.canResume, true)
+  assert.equal(view.canCheckPublished, true)
+  const before = row(id).result_json
+  assert.equal((await request('/api/agent/check-receipt', { id })).code, 409)
+  assert.equal((await request('/api/agent/check-receipt', { id, manualPublished: 'true' })).code, 409)
+  assert.equal((await request('/api/agent/check-receipt', { id, manualPublished: true }, { 'x-desk-run': 'old-synthetic-token' })).code, 409)
+  assert.equal(row(id).result_json, before)
+  const launchPath = join(dir, 'launch.json')
+  const launchBefore = existsSync(launchPath) ? readFileSync(launchPath, 'utf8') : null
+  const receipt = { status: 'published', account: '合成核对账号', submittedAt: '2025-02-02T11:05',
+    url: 'https://mp.weixin.qq.com/s/synthetic-recovery-article', evidence: '合成管理页精确作品、账号、发表状态和平台时间' }
+  writeFileSync(join(dir, `${id}.json`), JSON.stringify({ receipt }))
+  const response = await request('/api/agent/check-receipt', { id, manualPublished: true })
+  assert.equal(response.code, 200)
+  const waiting = response.data.task
+  assert.equal(waiting.id, id)
+  assert.equal(waiting.status, 'awaiting_user')
+  assert.equal(waiting.result.receiptRecovery, true)
+  assert.equal(waiting.result.manualPublished, true)
+  assert.equal(waiting.result.receiptImmediate, true)
+  assert.equal(waiting.result.receiptAttempts, 0)
+  assert.equal(waiting.result.expectedAccount, '合成核对账号')
+  assert.equal(waiting.result.preparedMaterials, undefined)
+  assert.equal(waiting.result.handedOffAt, undefined)
+  assert.equal(waiting.result.receiptMaterials.title, '合成核对标题')
+  assert.deepEqual(waiting.result.log[0], previous.log[0])
+  assert.ok(waiting.result.log.some(entry => entry.status === 'failed' && entry.text === legacyTimeout))
+  await waitRecovery(() => row(id).status === 'done')
+  const completed = JSON.parse(row(id).result_json)
+  assert.equal(completed.receipt.url, receipt.url)
+  assert.equal(completed.receiptChecks.at(-1).reader, 'native-wechat')
+  assert.equal(completed.preparedMaterials, undefined)
+  assert.equal(completed.handedOffAt, undefined)
+  assert.equal(row(id).mode, 'prepare')
+  assert.equal(row(id).platform, 'wechat')
+  assert.equal(row(id).note, '合成任务备注')
+  assert.equal(db.prepare('SELECT count(*) AS n FROM agent_tasks WHERE work_id = ?').get(workId).n, 1)
+  assert.equal(existsSync(launchPath) ? readFileSync(launchPath, 'utf8') : null, launchBefore)
+  assert.equal((await request('/api/agent/check-receipt', { id, manualPublished: true })).code, 409)
+})
+
+test('failed page resume preserves snapshots, account and platform and requires explicit material refresh', async () => {
+  const id = 'task-c002', workId = 'synthetic-page-recovery'
+  const preparedMaterials = { title: '合成旧快照', body: '合成旧正文', topics: '', sourceText: '合成旧文案' }
+  const previous = await seedRecovery(workId, id, { interruption: 'timeout', expectedAccount: '合成核对账号', preparedMaterials })
+  plan(workId, { status: 'pending', account: '合成核对账号', body: '标题：合成新标题\n正文：暂停后更改' }, 'wechat')
+  const view = await recoveryView(id)
+  assert.equal(view.materialChanged, true)
+  assert.equal(view.canResume, true)
+  const before = row(id).result_json
+  assert.equal((await request('/api/agent/resume', { id })).code, 409)
+  assert.equal((await request('/api/agent/resume', { id, taskSpaceId: 999 })).code, 400)
+  assert.equal(row(id).result_json, before)
+  const responses = await Promise.all([request('/api/agent/resume', { id, refreshMaterials: true }), request('/api/agent/resume', { id, refreshMaterials: true })])
+  assert.deepEqual(responses.map(value => value.code).sort(), [200, 409])
+  await waitRecovery(() => existsSync(join(dir, 'launch.json')) && JSON.parse(readFileSync(join(dir, 'launch.json'))).id === id)
+  const launch = JSON.parse(readFileSync(join(dir, 'launch.json')))
+  assert.equal(launch.phase, 'preparation')
+  assert.match(launch.args.at(-1), /恢复期间不得重新选择成片、再次上传/)
+  const resumed = JSON.parse(row(id).result_json)
+  assert.deepEqual(resumed.preparedMaterials, preparedMaterials)
+  assert.equal(resumed.expectedAccount, previous.expectedAccount)
+  assert.equal(resumed.taskSpaceId, previous.taskSpaceId)
+  assert.equal(resumed.pageLabel, previous.pageLabel)
+  assert.equal(resumed.resumeFromPage, true)
+  assert.equal(resumed.resumeAfterLogin, true)
+  assert.equal(resumed.materialsRefreshed, true)
+  assert.notEqual(resumed.preparationKey, previous.preparationKey)
+  assert.equal(row(id).platform, 'wechat')
+  assert.equal(db.prepare('SELECT count(*) AS n FROM agent_tasks WHERE work_id = ?').get(workId).n, 1)
+  // Agent validation failure must clear the old system-interruption classification.
+  assert.equal((await update(id, { status: 'failed', message: '合成内容校验失败' }, { 'x-desk-run': launch.token })).code, 200)
+  assert.equal(JSON.parse(row(id).result_json).interruption, 'content_failure')
+  assert.equal((await recoveryView(id)).canResume, false)
+  assert.equal((await recoveryView(id)).canCheckPublished, false)
+  await stop()
+  await start()
+  assert.equal((await update(id, { status: 'awaiting_user' }, { 'x-desk-run': launch.token })).code, 409)
+})
+
+test('recovery rejects content failures, ended tasks, missing pages, newer attempts and blocked channels', async () => {
+  let sequence = 0xc100
+  for (const [status, patch, mode] of [
+    ['failed', { message: '合成标题不符合要求' }, 'prepare'],
+    ['failed', { interruption: 'content_failure' }, 'prepare'],
+    ['failed', { interruption: 'materials_changed' }, 'prepare'],
+    ['cancelled', { interruption: 'timeout' }, 'prepare'],
+    ['done', { interruption: 'timeout' }, 'prepare'],
+    ['failed', { interruption: 'timeout' }, 'receipt'],
+  ]) {
+    const id = `task-${(sequence++).toString(16)}`
+    await seedRecovery(`synthetic-reject-${id}`, id, patch, status, mode)
+    const before = row(id).result_json
+    const view = await recoveryView(id)
+    assert.equal(view.canResume, false)
+    assert.equal(view.canCheckPublished, false)
+    assert.equal((await request('/api/agent/resume', { id })).code, 409)
+    assert.equal((await request('/api/agent/check-receipt', { id, manualPublished: true })).code, 409)
+    assert.equal(row(id).result_json, before)
+  }
+  for (const patch of [{ taskSpaceId: 0 }, { taskSpaceId: '908' }, { pageLabel: 'p7-other' }, { pageLabel: '' }]) {
+    const id = `task-${(sequence++).toString(16)}`
+    await seedRecovery(`synthetic-no-page-${id}`, id, patch)
+    assert.equal((await recoveryView(id)).canResume, false)
+    assert.equal((await request('/api/agent/resume', { id })).code, 409)
+  }
+  for (const otherStatus of ['queued', 'awaiting_login', 'awaiting_user', 'failed', 'cancelled', 'done']) {
+    const id = `task-${(sequence++).toString(16)}`, otherId = `task-${(sequence++).toString(16)}`, workId = `synthetic-newer-${id}`
+    await seedRecovery(workId, id)
+    db.prepare('INSERT INTO agent_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(otherId, workId, 'wechat', 'prepare', otherStatus, '', '{}', '2025-02-02 12:00:00', '2025-02-02 12:00:00')
+    assert.equal((await recoveryView(id)).canResume, false)
+    assert.equal((await recoveryView(id)).canCheckPublished, false)
+    assert.equal((await request('/api/agent/resume', { id })).code, 409)
+    assert.equal((await request('/api/agent/check-receipt', { id, manualPublished: true })).code, 409)
+    assert.equal(row(otherId).status, otherStatus)
+  }
+  // A prior active attempt also conflicts even when this failed task is the newest row.
+  const conflictWork = 'synthetic-older-active'
+  await seedRecovery(conflictWork, 'task-c201')
+  db.prepare("UPDATE agent_tasks SET status = 'awaiting_login' WHERE id = 'task-c201'").run()
+  db.prepare('INSERT INTO agent_tasks SELECT ?, work_id, platform, mode, ?, note, result_json, created_at, updated_at FROM agent_tasks WHERE id = ?')
+    .run('task-c202', 'failed', 'task-c201')
+  assert.equal((await request('/api/agent/resume', { id: 'task-c202' })).code, 409)
+  assert.equal((await request('/api/agent/check-receipt', { id: 'task-c202', manualPublished: true })).code, 409)
+  for (const status of ['uploaded', 'queued', 'review', 'published', 'listed', 'skipped', 'approved']) {
+    const id = `task-${(sequence++).toString(16)}`, workId = `synthetic-blocked-${id}`
+    await seedRecovery(workId, id)
+    plan(workId, { status }, 'wechat')
+    const view = await recoveryView(id)
+    assert.equal(view.canResume, false)
+    assert.equal(view.canCheckPublished, false)
+    assert.equal((await request('/api/agent/resume', { id })).code, 409)
+    assert.equal((await request('/api/agent/check-receipt', { id, manualPublished: true })).code, 409)
+  }
+})
+
+test('system-interrupted awaiting-login tasks can check publication but ordinary login waits cannot', async () => {
+  for (const [id, patch] of [
+    ['task-c401', { message: '请登录平台', interruption: undefined }],
+    ['task-c402', { message: '请登录平台', interruption: undefined, resumeFromPage: true }],
+    ['task-c403', { interruption: 'timeout' }],
+  ]) {
+    await seedRecovery(`synthetic-login-only-${id}`, id, { ...patch, taskSpaceId: 9401 }, 'awaiting_login')
+    const before = row(id).result_json
+    assert.equal((await recoveryView(id)).canCheckPublished, false)
+    assert.equal((await request('/api/agent/check-receipt', { id, manualPublished: true })).code, 409)
+    assert.equal(row(id).result_json, before)
+  }
+  for (const [id, platform, patch, receiptFields] of [
+    ['task-c404', 'wechat', { interruption: 'timeout', resumeFromPage: true, resumeAfterLogin: true }, {}],
+    ['task-c405', 'youtube', { interruption: 'exit', resumeFromCheckpoint: true,
+      botBinding: { channelId: 'UC2222222222222222222222', account: '合成核对账号' },
+      checkpoint: { channelId: 'UC2222222222222222222222', videoId: 'CdEfGhIjKlM', taskSpaceId: 9405, pageLabel: 'p5' } },
+    { channelId: 'UC2222222222222222222222', videoId: 'CdEfGhIjKlM' }],
+  ]) {
+    const workId = `synthetic-interrupted-login-${id}`
+    await seedRecovery(workId, id, { ...patch, taskSpaceId: 9405 }, 'awaiting_login', 'prepare', platform)
+    assert.equal((await recoveryView(id)).canCheckPublished, true)
+    assert.equal((await request('/api/agent/check-receipt', { id })).code, 409)
+    const receipt = { status: 'published', account: '合成核对账号', submittedAt: '2025-02-02T11:05',
+      url: platform === 'wechat' ? 'https://mp.weixin.qq.com/s/synthetic-login-recovery' : 'https://youtu.be/CdEfGhIjKlM',
+      evidence: '合成平台作品、账号、发表时间与状态', ...receiptFields }
+    writeFileSync(join(dir, `${id}.json`), JSON.stringify({ receipt }))
+    assert.equal((await request('/api/agent/check-receipt', { id, manualPublished: true })).code, 200)
+    await waitRecovery(() => row(id).status === 'done')
+    const result = JSON.parse(row(id).result_json)
+    assert.equal(result.receiptRecovery, true)
+    assert.equal(result.preparedMaterials, undefined)
+    assert.equal(result.handedOffAt, undefined)
+    assert.ok(!result.log.some(entry => entry.status === 'failed'))
+    assert.ok(result.log.some(entry => entry.status === 'awaiting_login'))
+    assert.equal(db.prepare('SELECT count(*) AS n FROM agent_tasks WHERE work_id = ?').get(workId).n, 1)
+  }
+  const oldId = 'task-c406', workId = 'synthetic-interrupted-login-newer'
+  await seedRecovery(workId, oldId, { interruption: 'restart', resumeFromPage: true }, 'awaiting_login')
+  db.prepare('INSERT INTO agent_tasks SELECT ?, work_id, platform, mode, ?, note, result_json, created_at, updated_at FROM agent_tasks WHERE id = ?')
+    .run('task-c407', 'cancelled', oldId)
+  assert.equal((await recoveryView(oldId)).canCheckPublished, false)
+  assert.equal((await request('/api/agent/check-receipt', { id: oldId, manualPublished: true })).code, 409)
+  plan(workId, { status: 'published' }, 'wechat')
+  assert.equal((await request('/api/agent/check-receipt', { id: oldId, manualPublished: true })).code, 409)
+})
+
+test('receipt recovery prefers the existing prepared snapshot and keeps bound checkpoint receipt checks strict', async () => {
+  const id = 'task-c301', workId = 'synthetic-bound-recovery', channelId = 'UC1111111111111111111111', videoId = 'BcDeFgHiJkL'
+  const preparedMaterials = { title: '合成已上传标题', body: '合成已上传正文', topics: '', sourceText: '' }
+  const checkpoint = { channelId, videoId, taskSpaceId: 910, pageLabel: 'p9' }
+  const botBinding = { channelId, account: '合成核对账号' }
+  await seedRecovery(workId, id, { interruption: 'exit', preparedMaterials, botBinding, checkpoint }, 'failed', 'prepare', 'youtube')
+  const receipt = { status: 'published', account: '合成核对账号', channelId, videoId: 'WrongVideo1',
+    url: `https://youtu.be/${videoId}`, submittedAt: '2025-02-02T11:05', evidence: '合成 Studio 草稿作品 ID 与发布时间' }
+  writeFileSync(join(dir, `${id}.json`), JSON.stringify({ receipt }))
+  assert.equal((await request('/api/agent/check-receipt', { id, manualPublished: true })).code, 200)
+  await waitRecovery(() => JSON.parse(row(id).result_json).message.includes('与 Bot 登记的草稿不一致'))
+  assert.equal(row(id).status, 'awaiting_user')
+  let result = JSON.parse(row(id).result_json)
+  assert.deepEqual(result.receiptMaterials, preparedMaterials)
+  assert.deepEqual(result.preparedMaterials, preparedMaterials)
+  assert.deepEqual(result.botBinding, botBinding)
+  assert.deepEqual(result.checkpoint, checkpoint)
+  writeFileSync(join(dir, `${id}.json`), JSON.stringify({ receipt: { ...receipt, videoId } }))
+  assert.equal((await request('/api/agent/check-receipt', { id })).code, 200)
+  await waitRecovery(() => row(id).status === 'done')
+  result = JSON.parse(row(id).result_json)
+  assert.equal(result.receipt.videoId, videoId)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM agent_tasks WHERE work_id = ?').get(workId).n, 1)
 })

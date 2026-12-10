@@ -81,6 +81,30 @@ test('canonical preparation log accounts must agree with every configured accoun
   assert.equal(parseTaskEvidence(t).outcome, 'unavailable')
 })
 
+test('explicit interrupted-preparation receipt recovery uses its snapshot and only verified upload log identities', () => {
+  const t = task('wechat')
+  delete t.result.preparedMaterials
+  delete t.result.expectedAccount
+  delete t.result.handedOffAt
+  t.result.receiptRecovery = true
+  t.result.manualPublished = true
+  t.result.receiptMaterials = { title: wxTitle }
+  t.result.log = [{ status: 'awaiting_login', text: '微信公众号「测试公众号」已上传示例成片。请确认后继续。' }]
+  const parsed = parseTaskEvidence(t)
+  assert.equal(parsed.context.expectedAccount, '测试公众号')
+  assert.equal(parsed.context.title, wxTitle)
+  assert.equal(decidePublishedReceipt(parsed.context, view('wechat'), now).receipt.status, 'published')
+  for (const change of [r => { delete r.result.receiptRecovery }, r => { delete r.result.manualPublished },
+    r => { delete r.result.receiptMaterials }, r => { r.result.log[0].text = '微信公众号「测试公众号」请先登录。' }]) {
+    const invalid = copy(t); change(invalid)
+    assert.equal(parseTaskEvidence(invalid).outcome, 'unavailable')
+  }
+  const mismatch = copy(t); mismatch.result.expectedAccount = '其他公众号'
+  assert.equal(parseTaskEvidence(mismatch).outcome, 'account_mismatch')
+  t.result.preparedMaterials = { title: '已交还的原题' }
+  assert.equal(parseTaskEvidence(t).context.title, '已交还的原题')
+})
+
 test('calendar parsing rejects rollover, relative dates, timezone strings and missing precision', () => {
   assert.equal(parseBeijingTime('2026-12-10 09:54:48').at, 1796867688000)
   assert.equal(parseBeijingTime('2024-02-29 00:00').precision, 60_000)
@@ -236,6 +260,7 @@ function documentFor(platform, options, state) {
   } else {
     selectors['.weui-desktop-account__info .acount_box-nickname'] = [element(options.pageName || '测试公众号')]
     selectors['.weui-desktop-person_info .weui-desktop_name'] = [element(options.profileName || '测试公众号')]
+    selectors['.mp_account_box .acount_box-nickname'] = [element(options.nativePageName || '测试公众号')]
     selectors['.publish_hover_content'] = (options.rows || view('wechat').rows).map(row => {
       const title = element(row.title + '\n原创', { ':scope > span:first-child': [element(row.title)] }, { href: row.url })
       const record = element(`00:58\n${row.title}\n原创\n0`, {
@@ -264,6 +289,7 @@ function stubEgo(platform = 'xhs', options = {}) {
       if (options.evaluateHangs) return new Promise(() => {})
       const value = await runInNewContext(`(${fn})(arg)`, {
         arg, location, document: documentFor(platform, options, state), URL, AbortSignal,
+        window: { wx: { data: options.nativeData || {} } },
         getComputedStyle: () => ({ visibility: 'visible' }),
         fetch: async (url, config) => {
           state.api.push([url, config.method])
@@ -279,7 +305,7 @@ function stubEgo(platform = 'xhs', options = {}) {
       return value == null ? value : JSON.parse(JSON.stringify(value))
     },
   }
-  const space = { page(label) { state.labels.push(label); return page }, async finish(value) {
+  const space = { spaceId: 72, page(label) { state.labels.push(label); return page }, async finish(value) {
     state.finishes.push(value)
     if (options.finishHangs) return new Promise(() => {})
   } }
@@ -290,8 +316,16 @@ function stubEgo(platform = 'xhs', options = {}) {
       if (options.taskHangs) return new Promise(() => {})
       return { ok: true, json: async () => options.jsonHangs ? new Promise(() => {}) : { task: options.task || task(platform) } }
     },
-    taskSpace: async name => {
+    profiles: async () => { if (options.profilesThrow) throw Error('private-error'); return options.profiles ?? [{ id: 'profile-receipt' }] },
+    listTaskSpaces: async () => options.spaces ?? [{ id: 72, profileId: 'profile-receipt' }],
+    inspectAccount: async (page, platform) => {
+      assert.equal(platform, 'wechat'); state.nativeReads = (state.nativeReads || 0) + 1
+      if (options.realNative) return (await import('../scripts/browser-account-session.mjs')).inspectAccount(page, platform)
+      return options.nativeIdentity || { error: 'account_unverified' }
+    },
+    taskSpace: async (name, config) => {
       state.name = name
+      state.openConfig = config
       if (options.openHangs) return new Promise(() => {})
       if (options.lateOpen) return new Promise(resolve => { state.resolveOpen = () => resolve(space) })
       return space
@@ -375,6 +409,111 @@ test('late space creation is still closed and never navigated after timeout', as
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(f.state.finishes, [{ keep: [] }])
   assert.deepEqual(f.state.visits, [])
+})
+
+function boundTask(platform = 'xhs') {
+  const t = task(platform)
+  t.result.accountBinding = { version: 1, id: 'account-fixture', platform, account: '旧昵称', profileId: 'profile-receipt', profileName: '测试环境',
+    nativeType: platform === 'xhs' ? 'xhs.user' : 'wechat.original', nativeId: platform === 'xhs' ? userId : 'gh_ReceiptFixture',
+    displayName: '旧昵称', verifiedAt: '2026-12-10 09:00:00', revision: 1 }
+  t.result.expectedAccount = '历史昵称甲'
+  t.details.channel = { account: '历史昵称乙', configuredAccount: '历史昵称丙' }
+  return t
+}
+
+test('bound xhs uses native user ID; stale or changed nickname cannot block the same identity', () => {
+  const ctx = parseTaskEvidence(boundTask()).context
+  assert.ok(ctx)
+  const v = view(); Object.assign(v.identity, { nativeType: 'xhs.user', nativeId: userId, name: '当前昵称', pageName: '旧页面昵称' })
+  const result = decidePublishedReceipt(ctx, v, now)
+  assert.equal(result.receipt.account, '当前昵称')
+  assert.deepEqual(result.receipt.accountIdentity, { nativeType: 'xhs.user', nativeId: userId, profileId: 'profile-receipt' })
+  v.identity.nativeId = 'a'.repeat(24)
+  assert.equal(decidePublishedReceipt(ctx, v, now).outcome, 'account_mismatch')
+  v.identity.nativeId = userId; v.identity.nativeType = 'wechat.original'
+  assert.equal(decidePublishedReceipt(ctx, v, now).outcome, 'account_mismatch')
+  delete v.identity.nativeId
+  assert.equal(decidePublishedReceipt(ctx, v, now).outcome, 'unavailable')
+})
+
+test('malformed bindings never fall back to legacy name-based receipt checks', () => {
+  for (const change of [t => { t.result.accountBinding = null }, t => { t.result.accountBinding.platform = 'wechat' },
+    t => { t.result.accountBinding.profileId = '' }, t => { t.result.accountBinding.nativeId = 123 },
+    t => { t.result.accountBinding.nativeType = 'xhs.nickname' }]) {
+    const t = boundTask(); change(t)
+    assert.deepEqual(parseTaskEvidence(t), { outcome: 'unavailable', reason: 'binding_unverified' })
+  }
+})
+
+test('bound readers validate requested AND actual profiles before navigation and never retry default', async () => {
+  for (const options of [{ profiles: [] }, { profilesThrow: true }, { profiles: [{ id: 'other' }] },
+    { profiles: [{ id: 'profile-receipt' }, { id: 'profile-receipt' }] }, { spaces: [] }, { spaces: [{ id: 72 }] },
+    { spaces: [{ id: 72, profileId: 'other' }] }, { spaces: [{ id: '72', profileId: 'profile-receipt' }] }]) {
+    const f = stubEgo('xhs', { task: boundTask(), ...options })
+    assert.deepEqual(await f.run(), { outcome: 'unavailable', reason: 'profile_unavailable' })
+    assert.deepEqual(f.state.visits, [])
+    if (f.state.name) {
+      assert.deepEqual(f.state.openConfig, { profileId: 'profile-receipt' })
+      assert.deepEqual(f.state.finishes, [{ keep: [] }])
+    }
+  }
+  for (const field of ['profiles', 'listTaskSpaces']) {
+    const f = stubEgo('xhs', { task: boundTask() }); f.dependencies[field] = undefined
+    assert.equal((await f.run()).reason, 'profile_unavailable')
+    assert.deepEqual(f.state.visits, [])
+  }
+})
+
+test('damaged or unknown account protocols never open any published-receipt space', async () => {
+  for (const protocol of [1, 0, 2, null, '1']) {
+    const t = task(); t.result.accountProtocol = protocol
+    if (protocol !== 1) t.result.accountBinding = boundTask().result.accountBinding
+    const f = stubEgo('xhs', { task: t })
+    assert.deepEqual(await f.run(), { outcome: 'unavailable', reason: 'binding_unverified' })
+    assert.equal(f.state.name, undefined)
+    assert.deepEqual(f.state.visits, [])
+  }
+})
+
+test('bound xhs runner returns native identity and accepts API/page nickname changes', async t => {
+  const started = performance.now(); t.mock.method(Date, 'now', () => now + Math.floor(performance.now() - started))
+  const f = stubEgo('xhs', { task: boundTask(), apiName: '新昵称', pageName: '旧昵称' })
+  const result = await f.run()
+  assert.equal(result.receipt.account, '新昵称')
+  assert.deepEqual(result.receipt.accountIdentity, { nativeType: 'xhs.user', nativeId: userId, profileId: 'profile-receipt' })
+  assert.deepEqual(f.state.openConfig, { profileId: 'profile-receipt' })
+  assert.deepEqual(f.state.finishes, [{ keep: [] }])
+  const other = boundTask(); other.result.accountBinding.nativeId = 'a'.repeat(24)
+  assert.equal((await stubEgo('xhs', { task: other }).run()).outcome, 'account_mismatch')
+})
+
+test('bound wechat requires inspectAccount strong original ID and cannot substitute a nickname', async t => {
+  const started = performance.now(); t.mock.method(Date, 'now', () => now + Math.floor(performance.now() - started))
+  const nativeIdentity = { nativeType: 'wechat.original', nativeId: 'gh_ReceiptFixture', name: '当前公众号' }
+  const f = stubEgo('wechat', { task: boundTask('wechat'), nativeIdentity })
+  const result = await f.run()
+  assert.equal(result.receipt.account, '当前公众号')
+  assert.deepEqual(result.receipt.accountIdentity, { nativeType: 'wechat.original', nativeId: 'gh_ReceiptFixture', profileId: 'profile-receipt' })
+  assert.ok(f.state.nativeReads > 1)
+  assert.ok(result.receipt.evidence.includes('gh_ReceiptFixture'))
+  for (const [identity, outcome] of [[{ error: 'account_unverified' }, 'unavailable'],
+    [{ name: '测试公众号' }, 'unavailable'], [{ ...nativeIdentity, nativeId: 'gh_OtherFixture' }, 'account_mismatch']]) {
+    const bad = stubEgo('wechat', { task: boundTask('wechat'), nativeIdentity: identity })
+    assert.equal((await bad.run()).outcome, outcome)
+    assert.deepEqual(bad.state.finishes, [{ keep: [] }])
+  }
+})
+
+test('bound wechat integrates the actual identity inspector against wx.data; same nickname cannot mask another original ID', async t => {
+  const started = performance.now(); t.mock.method(Date, 'now', () => now + Math.floor(performance.now() - started))
+  for (const [nativeData, expected] of [[{ user_name: 'gh_ReceiptFixture', nick_name: '测试公众号' }, 'published'],
+    [{ user_name: 'gh_OtherFixture', nick_name: '测试公众号' }, 'account_mismatch'], [{ nick_name: '测试公众号' }, 'unavailable']]) {
+    const f = stubEgo('wechat', { task: boundTask('wechat'), realNative: true, nativeData })
+    const result = await f.run()
+    if (expected === 'published') assert.equal(result.receipt.accountIdentity.nativeId, 'gh_ReceiptFixture')
+    else assert.equal(result.outcome, expected)
+    assert.deepEqual(f.state.finishes, [{ keep: [] }])
+  }
 })
 
 test('import without task is silent; task-bearing executable import emits exactly the receipt protocol', async () => {

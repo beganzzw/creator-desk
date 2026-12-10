@@ -97,7 +97,7 @@ test('preparation phase failure hands off recorded space without auto-closing th
   runner.stop()
 })
 
-test('preparation phase timeout kills hung child, marks failed, hands off space and frees slot', async () => {
+test('preparation phase timeout kills the child, preserves a resumable page and frees the slot', async () => {
   const db = makeDb()
   db.prepare('INSERT INTO agent_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
     'task-dead0001', 'work-1', 'wechat', 'prepare', 'queued', '',
@@ -130,8 +130,13 @@ test('preparation phase timeout kills hung child, marks failed, hands off space 
   await new Promise(resolve => setTimeout(resolve, 120))
   const row = db.prepare('SELECT status, result_json FROM agent_tasks WHERE id = ?').get('task-dead0001')
   assert.equal(killed, true)
-  assert.equal(row.status, 'failed')
-  assert.match(JSON.parse(row.result_json).message, /超过时限/)
+  assert.equal(row.status, 'awaiting_login')
+  const result = JSON.parse(row.result_json)
+  assert.equal(result.interruption, 'timeout')
+  assert.equal(result.resumeFromPage, true)
+  assert.equal(result.resumeAfterLogin, true)
+  assert.match(result.message, /发布准备超时/)
+  assert.doesNotMatch(result.message, /已交还|已保存草稿|重新上传/)
   assert.deepEqual(handoffs, [{ spaceId: 5, pageLabel: 'p3' }])
   assert.equal(runner.activeTaskId(), null)
   runner.stop()

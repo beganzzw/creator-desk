@@ -5,12 +5,17 @@ const rawSpace = params.get('space') || ''
 const spaceId = /^\d+$/.test(rawSpace) ? Number(rawSpace) : 0
 const receiptTask = /^task-[\da-f]+$/i.test(params.get('receiptTask') || '') ? params.get('receiptTask') : ''
 
-if (!spaceId && !receiptTask) {
+const preparationTask = /^task-[\da-f]+$/i.test(params.get('preparationTask') || '') ? params.get('preparationTask') : ''
+const profileId = params.get('profile') || ''
+const preparationAttempt = /^[\da-f-]{36}$/i.test(params.get('preparationAttempt') || '') ? params.get('preparationAttempt') : ''
+if (!spaceId && !receiptTask && !(preparationTask && preparationAttempt && profileId)) {
   console.log('CLOSE_TASK_SPACE_JSON=' + JSON.stringify({ closed: [], skipped: [] }))
   process.exit(0)
 }
 
 const isReceiptSpace = (name) => Boolean(receiptTask && typeof name === 'string' && name.includes(receiptTask) && /(?:receipt|回执)/i.test(name))
+const isPreparationSpace = name => Boolean(preparationTask && preparationAttempt && profileId && typeof name === 'string' &&
+  (name.startsWith(`洞察发布 ${preparationTask} `) || name.startsWith(`洞察账号核验 ${preparationTask} `)) && name.split(' ').includes(preparationAttempt))
 
 const spaces = await listTaskSpaces()
 const closed = []
@@ -19,7 +24,9 @@ const skipped = []
 for (const entry of spaces) {
   const matchOriginal = spaceId > 0 && entry.id === spaceId
   const matchReceipt = isReceiptSpace(entry.name)
-  if (!matchOriginal && !matchReceipt) continue
+  const matchPreparation = isPreparationSpace(entry.name)
+  if (!matchOriginal && !matchReceipt && !matchPreparation) continue
+  if (profileId && entry.profileId !== profileId) { skipped.push({ id: entry.id, reason: 'profile_mismatch' }); continue }
   if (entry.createdBy !== 'agent') {
     skipped.push({ id: entry.id, reason: 'not_agent_space' })
     continue

@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict'
 import { fork } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
+import { runInNewContext } from 'node:vm'
 import { createWorkComments } from '../work-comments.mjs'
+import { readComments, validateCommentJob } from '../scripts/work-comment-reader.mjs'
 
 const videoId = '7712345678901234567', url = `https://www.douyin.com/video/${videoId}`
 const selection = { workId: 'vlog-day10', platform: 'douyin' }
@@ -19,12 +22,12 @@ const snapshot = () => ({ ...selection, platformWorkId: videoId, account, match:
 const item = (id, replyCount = 0) => ({ id, text: `正文 ${id}`, author: '读者', isAuthor: false,
   createdAt: '2026-06-10T12:00:00+08:00', replyCount, canLoadReplies: replyCount > 0, replies: [] })
 const page = (items, nextCursor = null) => ({ items, hasMore: nextCursor !== null, nextCursor, source: '抖音评论' })
-function fixture(t) {
+function fixture(t, options = {}) {
   const db = new DatabaseSync(':memory:')
   t.after(() => db.close())
   const data = { works: [work()], snapshots: [snapshot(), snapshot()] }
   const calls = [], pages = []
-  const service = createWorkComments({ db, catalog: () => data, reader(input) {
+  const service = createWorkComments({ db, catalog: () => data, accountBinding: options.accountBinding, reader(input) {
     calls.push(input)
     const response = pages.shift()
     assert.ok(response, 'unexpected provider call')
@@ -35,6 +38,226 @@ function fixture(t) {
   const post = async (action, fields) => (await service.request('POST', { ...selection, action, ...fields })).body
   return { get, post, calls, pages, data, db, service }
 }
+
+const bindingSnapshot = (extra = {}) => ({ version: 1, id: 'comment-account-B', platform: 'douyin', account,
+  profileId: 'profile-B', profileName: 'Profile B', nativeType: 'douyin.uid', nativeId: '7123456789012345678',
+  displayName: account, verifiedAt: '2026-06-10 12:00:00', revision: 1, ...extra })
+
+// The entry module runs against synthetic SDK/Page methods, without an Ego process or network.
+function browserFixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'work-comment-profile-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const calls = [], results = []
+  let plan, sequence = 0, metadata
+  t.mock.method(console, 'log', line => {
+    assert.ok(line.startsWith('WORK_COMMENT_RESULT='))
+    results.push(JSON.parse(line.slice('WORK_COMMENT_RESULT='.length)))
+  })
+  const makePage = label => {
+    let location
+    return {
+      async goto(url) { calls.push(['goto',label,url]); location = new URL(url) },
+      async waitForSelector() {}, async waitForFunction() {},
+      async close() { calls.push(['close',label]) },
+      async evaluate(fn, arg) {
+        calls.push(['evaluate',label,fn.name])
+        if (fn.name === 'inspectPage') {
+          calls.push(['publicAccount',arg.account])
+          assert.equal(arg.account,plan.name ?? account)
+          if (!plan.publicDOM) return { items:[item('123')],ended:true }
+          const visible = {getClientRects:() => [1]}
+          const owner = {...visible,innerText:plan.publicName ?? plan.name,origin:'https://www.douyin.com',pathname:'/user/MS4w_public_owner'}
+          const composer = {...visible,origin:'https://www.douyin.com',pathname:plan.wrongComposer ? '/user/MS4w_someone_else' : owner.pathname}
+          const detail = {querySelectorAll:() => [owner]}
+          const list = {...visible,closest:() => detail,querySelectorAll:() => [],parentElement:{querySelectorAll:() => [composer]},
+            children:[{...visible,innerText:'暂无评论',matches:() => false,querySelector:() => null}]}
+          return structuredClone(runInNewContext(`(${fn})(arg)`,{arg,location,document:{querySelectorAll:() => [list]},
+            getComputedStyle:() => ({visibility:'visible'})}))
+        }
+        assert.equal(fn.name,'identityView')
+        const fetch = async (path, options) => {
+          assert.equal(location.origin,'https://creator.douyin.com')
+          assert.equal(path,'/web/api/media/user/info/')
+          assert.equal(options.method,'GET')
+          calls.push(['creatorUID',label])
+          return { ok:true,status:200,json:async () => ({status_code:0,user:{
+            uid:label === 'p2' ? plan.finalUID ?? plan.uid : plan.uid,
+            sec_uid:'MS4wLjABAAAA_public_author_namespace',nickname:plan.name ?? account,
+          }}) }
+        }
+        return structuredClone(await runInNewContext(`(${fn})(arg)`, {
+          arg, location, URL, AbortSignal, fetch, document:{querySelectorAll:() => []},
+        }))
+      },
+    }
+  }
+  for (const [key, value] of Object.entries({
+    profiles: async () => { calls.push(['profiles']); return plan.profiles ?? [{id:'profile-B',name:'Renamed Profile B',isDefault:false}] },
+    listTaskSpaces: async () => { calls.push(['listTaskSpaces']); return [{...metadata,profileId:plan.actualProfile ?? metadata.profileId}] },
+    taskSpace: async (name, options) => {
+      calls.push(['taskSpace',options])
+      metadata = {id:77,name,profileId:options?.profileId ?? 'default',ownership:'agent'}
+      return { spaceId:77,page:() => makePage('p1'),newPage:async () => {calls.push(['newPage']);return makePage('p2')},
+        finish:async () => {calls.push(['finish'])} }
+    },
+  })) {
+    const original = globalThis[key]
+    globalThis[key] = value
+    t.after(() => { if (original === undefined) delete globalThis[key]; else globalThis[key] = original })
+  }
+  return { calls, async run(binding = bindingSnapshot(), options = {}) {
+    plan = {uid:bindingSnapshot().nativeId,...options}
+    const file = join(dir,`input-${++sequence}.json`)
+    writeFileSync(file,JSON.stringify({videoId,account:binding?.account ?? account,url,scope:'fixture',commentId:'',after:'',
+      ...(binding != null && {accountBinding:binding,sourceAccount:options.sourceAccount ?? account})}),{mode:0o600})
+    const worker = new URL('../scripts/work-comment-reader.mjs',import.meta.url)
+    worker.searchParams.set('input',file)
+    await import(worker.href)
+    return results.at(-1)
+  } }
+}
+
+test('receipt rename forwards verified identity, reuses the old cache and stores the binding canonical name', async t => {
+  const binding = bindingSnapshot(), identity = {nativeType:binding.nativeType,nativeId:binding.nativeId,profileId:binding.profileId}
+  const lookups = []
+  let current = null
+  const f = fixture(t,{accountBinding(platform,name,observed) {
+    lookups.push({platform,name,observed})
+    return current && (name===account || observed?.nativeId===binding.nativeId) ? current : null
+  }})
+  f.pages.push(page([item('old')],'next'))
+  await f.post('refresh')
+  const legacy = f.db.prepare('SELECT payload FROM work_comments').get().payload
+  Object.assign(f.data.works[0].channels.douyin,{account:'新昵称 B',configuredAccount:account,accountIdentity:identity})
+  current = binding
+  assert.equal((await f.get()).status,'cached')
+  assert.equal(f.db.prepare('SELECT payload FROM work_comments').get().payload,legacy,'GET never backfills old cache identity')
+  f.pages.push({...page([item('new')]),account,observedAccount:'新昵称 B'})
+  const loaded = await f.post('more')
+  assert.deepEqual(loaded.items.map(i=>i.id),['old','new'])
+  const job = f.calls.at(-1)
+  assert.equal(job.account,account); assert.equal(job.sourceAccount,'新昵称 B'); assert.deepEqual(job.accountIdentity,identity)
+  assert.equal(job.accountBinding.profileId,binding.profileId)
+  assert.ok(lookups.some(call=>call.name==='新昵称 B' && call.observed?.nativeId===binding.nativeId))
+  assert.equal(f.db.prepare('SELECT account FROM work_comments').get().account,account)
+  const saved = JSON.parse(f.db.prepare('SELECT payload FROM work_comments').get().payload)
+  assert.equal(saved.sourceAccount,'新昵称 B'); assert.equal(saved.observedAccount,'新昵称 B')
+  assert.deepEqual(saved.accountIdentity,identity)
+})
+
+test('alias merge keeps cache and per-parent old cursor namespaces while canonicalizing each new job', async t => {
+  const binding = bindingSnapshot({account:'Canonical B'})
+  let current = null
+  const f = fixture(t,{accountBinding(platform,name) {return current && [account,'Canonical B'].includes(name) ? current : null}})
+  const scope = name => createHash('sha256').update(JSON.stringify([videoId,name,''])).digest('hex').slice(0,24)
+  const cursor = `${scope(account)}.123`
+  f.pages.push(page([item('123',1)],cursor))
+  await f.post('refresh')
+  current = binding
+  f.pages.push(page([item('456')]))
+  await f.post('replies',{commentId:'123'})
+  assert.equal(f.calls.at(-1).account,'Canonical B'); assert.equal(f.calls.at(-1).sourceAccount,account)
+  const stored = JSON.parse(f.db.prepare('SELECT payload FROM work_comments').get().payload)
+  assert.equal(stored.page.cursor,cursor); assert.equal(stored.page.scopeAccount,account)
+  f.pages.push(page([item('789')]))
+  const more = await f.post('more')
+  assert.deepEqual(more.items.map(i=>i.id),['123','789'])
+  assert.equal(f.calls.at(-1).cursorAccount,account)
+  const job = validateCommentJob(f.calls.at(-1))
+  assert.equal(job.account,'Canonical B'); assert.equal(job.after,'123'); assert.equal(job.scope,scope('Canonical B'))
+  assert.throws(()=>validateCommentJob({...f.calls.at(-1),cursor:`foreign.123`}),/不匹配/)
+  assert.equal((await f.get()).status,'cached')
+})
+
+test('renamed public author still requires the creator current name and the exact signed-in composer profile', async t => {
+  const f = browserFixture(t), binding = bindingSnapshot({account:'Canonical A'})
+  const options = {name:'当前昵称 B',sourceAccount:'旧 alias',publicDOM:true}
+  const read = await f.run(binding,options)
+  assert.equal(read.error,undefined)
+  assert.deepEqual(read.result.items,[])
+  assert.equal(read.result.account,'Canonical A'); assert.equal(read.result.sourceAccount,'旧 alias'); assert.equal(read.result.observedAccount,'当前昵称 B')
+  assert.match((await f.run(binding,{...options,wrongComposer:true})).error,/当前评论区身份无法匹配/)
+  assert.match((await f.run(binding,{...options,publicName:'别人的作品'})).error,/当前作品作者/)
+})
+
+test('conflicting verified native identities stay unavailable even when their labels are identical', async t => {
+  const binding = bindingSnapshot(), identity = {nativeType:binding.nativeType,nativeId:binding.nativeId,profileId:binding.profileId}
+  const f = fixture(t,{accountBinding:() => binding})
+  f.data.works[0].channels.douyin.accountIdentity = identity
+  f.data.snapshots[0].accountIdentity = {...identity,nativeId:'8123456789012345678'}
+  assert.equal((await f.get()).status,'unavailable')
+  assert.equal((await f.post('refresh')).status,'unavailable')
+  assert.equal(f.calls.length,0)
+})
+
+test('only explicit reads snapshot the current binding; cached comments never acquire a browser identity', async t => {
+  let selected = null
+  const lookups = []
+  const f = fixture(t,{accountBinding(platform,name) {lookups.push([platform,name]);return selected}})
+  assert.equal((await f.get()).status,'idle')
+  assert.equal((await f.post('more')).status,'error')
+  assert.deepEqual(lookups,[])
+  f.pages.push(page([item('old')],'next'))
+  await f.post('refresh')
+  assert.equal(Object.hasOwn(f.calls[0],'accountBinding'),false)
+  const saved = () => f.db.prepare('SELECT payload FROM work_comments').get().payload
+  const legacyCache = saved()
+  selected = bindingSnapshot()
+  assert.equal((await f.get()).status,'cached')
+  assert.equal(saved(),legacyCache)
+  assert.equal(lookups.length,1)
+  const gate = Promise.withResolvers()
+  f.pages.push(gate.promise)
+  const pending = f.post('more')
+  const pinned = structuredClone(selected)
+  selected.profileId = 'replacement-profile'; selected.nativeId = '8123456789012345678'; selected.revision++
+  assert.deepEqual(f.calls[1].accountBinding,pinned)
+  assert.equal(f.calls[1].cursor,'next')
+  await f.get()
+  assert.equal(lookups.length,2)
+  gate.resolve(page([item('new')]))
+  assert.equal((await pending).status,'ok')
+  assert.equal(Object.hasOwn(JSON.parse(saved()),'accountBinding'),false)
+  f.pages.push(page([]))
+  await f.post('refresh')
+  assert.deepEqual(f.calls[2].accountBinding,selected)
+  assert.deepEqual(lookups,Array.from({length:3},() => ['douyin',account]))
+})
+
+test('bound comment reads use Profile B and creator UID, then recheck without navigating the public work Page', async t => {
+  const f = browserFixture(t)
+  const response = await f.run()
+  assert.equal(response.result.items[0].id,'123')
+  assert.deepEqual(f.calls.find(c=>c[0]==='taskSpace'),['taskSpace',{profileId:'profile-B'}])
+  assert.deepEqual(f.calls.filter(c=>c[0]==='goto'),[
+    ['goto','p1','https://creator.douyin.com/creator-micro/home'],['goto','p1',url],
+    ['goto','p2','https://creator.douyin.com/creator-micro/home'],
+  ])
+  assert.deepEqual(f.calls.filter(c=>c[0]==='creatorUID'),[['creatorUID','p1'],['creatorUID','p2']])
+  assert.deepEqual(f.calls.filter(c=>c[0]==='close'),[['close','p2']])
+  assert.equal(f.calls.at(-1)[0],'finish')
+  const before = f.calls.length
+  assert.ok((await f.run(null)).result)
+  assert.equal(f.calls.slice(before).some(c=>['profiles','listTaskSpaces','creatorUID','newPage'].includes(c[0])),false)
+  assert.deepEqual(f.calls.slice(before).find(c=>c[0]==='taskSpace'),['taskSpace',undefined])
+})
+
+test('unavailable or wrong Profiles and wrong creator UIDs cannot return comments or fall back to default', async t => {
+  const f = browserFixture(t)
+  for (const [options,reason] of [[{profiles:[]},'profile_unavailable'],[{actualProfile:'default'},'profile_mismatch'],
+    [{actualProfile:''},'profile_unverified'],[{uid:'8123456789012345678'},'account_mismatch']]) {
+    const before = f.calls.length
+    assert.deepEqual(await f.run(bindingSnapshot(),options),{error:reason})
+    const calls = f.calls.slice(before)
+    assert.equal(calls.some(c=>c[0]==='goto' && c[2]===url),false)
+    if (reason==='profile_mismatch' || reason==='profile_unverified') assert.equal(calls.some(c=>c[0]==='finish'),false)
+    if (reason==='profile_unavailable') assert.equal(calls.some(c=>c[0]==='taskSpace'),false)
+  }
+  const before = f.calls.length
+  assert.deepEqual(await f.run(bindingSnapshot(),{finalUID:'8123456789012345678'}),{error:'account_mismatch'})
+  assert.deepEqual(f.calls.slice(before).filter(c=>c[0]==='close'),[['close','p2']])
+  await assert.rejects(readComments({videoId,account,url,accountBinding:bindingSnapshot({nativeType:'douyin.sec_uid',nativeId:'MS4w-public'})}),/invalid_job/)
+})
 
 test('verifies the current published work, native ID, URL and account before every read', async t => {
   const f = fixture(t)

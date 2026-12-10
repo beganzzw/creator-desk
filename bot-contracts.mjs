@@ -1,3 +1,5 @@
+import { isAbsolute } from 'node:path'
+
 const profileKeys = ['purpose', 'tasks', 'inputs', 'outputs', 'completionCriteria', 'taskTemplate', 'resultType']
 const object = value => Boolean(value && typeof value === 'object' && !Array.isArray(value))
 const text = (value, limit) => typeof value === 'string' && value.length <= limit && !/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(value)
@@ -16,6 +18,15 @@ export const qualityBotProfile = {
   taskTemplate: '检查本次交接的成片和封面，列出可验证的问题与时间点，并标明仍需人工核对的项目。',
   resultType: 'media-quality',
 }
+export const repairBotProfile = {
+  purpose: '修复质检发现的可自动处理问题，只调整封面比例和过低音量，其余问题交回人工。',
+  tasks: ['读取质检报告和素材清单', '把封面裁剪或缩放到目标比例', '提升过低音量并另存新文件', '记录修复后的素材和剩余问题'],
+  inputs: ['当前版本的成片和封面', '质检报告', '目标平台（可选）'],
+  outputs: ['修复后的素材副本和路径', '每项修复的实际结果', '仍需人工处理的项目'],
+  completionCriteria: ['只处理封面比例和过低音量', '不覆盖、不改动原素材', '每项结果可核对', '其余问题交回人工'],
+  taskTemplate: '根据质检报告修复本次交接的封面比例和过低音量，输出新文件并保留原素材；其他问题不要改动，标记为需人工处理。',
+  resultType: 'media-repair',
+}
 export const piBotProfile = {
   purpose: '在指定平台准备作品发布页面，并交还用户确认。',
   tasks: ['核对平台账号', '上传并填写发布页', '保留原草稿供继续填写'],
@@ -27,7 +38,7 @@ export const piBotProfile = {
 
 export function botProfile(input) {
   if (!keys(input, profileKeys) || !profileKeys.every(key => Object.hasOwn(input, key)) ||
-      !text(input.purpose, 1000) || !text(input.taskTemplate, 4000) || !['text', 'media-quality'].includes(input.resultType)) {
+      !text(input.purpose, 1000) || !text(input.taskTemplate, 4000) || !['text', 'media-quality', 'media-repair'].includes(input.resultType)) {
     return error('职责配置格式无效，请填写职责、任务模板和结果类型。')
   }
   const value = { purpose: input.purpose.trim(), taskTemplate: input.taskTemplate.trim(), resultType: input.resultType }
@@ -36,6 +47,42 @@ export function botProfile(input) {
       return error('任务、输入、交付和完成标准各最多 20 项，每项最多 300 字。')
     }
     value[key] = input[key].map(item => item.trim())
+  }
+  return { value }
+}
+
+const repairItemKeys = ['assetIndex', 'kind', 'status', 'detail', 'output', 'verified']
+const repairOutputKeys = ['path', 'size', 'mtimeMs']
+
+function repairOutput(input) {
+  if (!keys(input, repairOutputKeys) || !text(input.path, 4000) || !isAbsolute(input.path) ||
+      typeof input.size !== 'number' || !Number.isFinite(input.size) || input.size < 0 ||
+      typeof input.mtimeMs !== 'number' || !Number.isFinite(input.mtimeMs)) return null
+  return { path: input.path, size: input.size, mtimeMs: input.mtimeMs }
+}
+
+export function repairReport(input, assets) {
+  if (!keys(input, ['type', 'version', 'summary', 'items']) || input.type !== 'media-repair' || input.version !== 1 ||
+      !text(input.summary, 600) || !input.summary.trim() || !Array.isArray(input.items) || input.items.length > 64) {
+    return error('修复报告须包含有效的摘要和修复项列表。')
+  }
+  const value = { type: 'media-repair', version: 1, summary: input.summary.trim(), items: [] }
+  for (const item of input.items) {
+    if (!keys(item, repairItemKeys) || !Number.isSafeInteger(item.assetIndex) || item.assetIndex < 0 || item.assetIndex >= assets.length ||
+        !['cover-ratio', 'audio-loudness', 'manual'].includes(item.kind) ||
+        !['fixed', 'manual', 'failed'].includes(item.status) || !text(item.detail, 600) || !item.detail.trim() ||
+        (item.verified != null && typeof item.verified !== 'boolean' && !(text(item.verified, 600) && item.verified.trim()))) {
+      return error('修复报告包含无效的修复项、素材引用或状态。')
+    }
+    const copy = { assetIndex: item.assetIndex, kind: item.kind, status: item.status, detail: item.detail.trim() }
+    if (item.verified != null) copy.verified = typeof item.verified === 'boolean' ? item.verified : item.verified.trim()
+    if (item.output != null) {
+      const output = repairOutput(item.output)
+      if (!output) return error('修复后的素材须给出绝对路径、文件大小和修改时间。')
+      copy.output = output
+    }
+    if (item.status === 'fixed' && !copy.output) return error('标记为已修复的修复项必须给出修复后的素材。')
+    value.items.push(copy)
   }
   return { value }
 }

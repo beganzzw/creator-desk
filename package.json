@@ -1,6 +1,6 @@
 {
   "name": "creator-desk",
-  "version": "1.4.26",
+  "version": "1.5.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/beganzzw/creator-desk.git"
@@ -20,10 +20,15 @@
     "bot-handoffs.mjs",
     "bot-contracts.mjs",
     "media-quality.mjs",
+    "media-repair.mjs",
     "scripts/bot-handoff.mjs",
     "ai-catalog.mjs",
     "catalog.mjs",
     "accounts.mjs",
+    "scripts/douyin-receipt.mjs",
+    "scripts/browser-account-session.mjs",
+    "browser-session.mjs",
+    "account-bindings.mjs",
     "delivery-catalog.mjs",
     "publish-material.mjs",
     "work-editions.mjs",
@@ -61,6 +66,7 @@
     "ui/AgentQueue.jsx",
     "ui/HandoffDialog.jsx",
     "ui/QualityReport.jsx",
+    "ui/RepairReport.jsx",
     "ui/ResultContent.jsx",
     "ui/Calendar.jsx",
     "ui/DialogParts.jsx",

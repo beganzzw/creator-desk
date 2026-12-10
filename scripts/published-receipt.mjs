@@ -8,6 +8,53 @@ const unavailable = reason => ({ outcome: 'unavailable', ...(reason && { reason 
 const accountName = value => typeof value === 'string' && value.trim().length <= 100 && !/[\r\n]/u.test(value) ? value.trim() : ''
 export const normalizeTitle = value => typeof value === 'string' ? value.trim().replace(/\s+/gu, ' ') : ''
 
+// Shared by the three receipt readers. Importing this module without a task never runs it.
+// A malformed snapshot is an error, never permission to use the default browser profile.
+export function receiptBinding(task) {
+  const result = task?.result ?? {}
+  const binding = result.accountBinding
+  if (Object.hasOwn(result, 'accountProtocol') && (result.accountProtocol !== 1 || binding === undefined)) throw new Error('binding_unverified')
+  if (binding === undefined) return null
+  if (!binding || binding.version !== 1 || binding.platform !== task.platform ||
+      !(typeof binding.profileId === 'string' && binding.profileId.trim() === binding.profileId && binding.profileId.length > 0) ||
+      typeof binding.nativeType !== 'string' || !binding.nativeType.trim() ||
+      typeof binding.nativeId !== 'string' || !binding.nativeId.trim()) throw new Error('binding_unverified')
+  if (task.platform === 'youtube' && (binding.nativeType !== 'youtube.channel' || !/^UC[\w-]{22}$/.test(binding.nativeId))) throw new Error('binding_unverified')
+  if (task.platform === 'xhs' && (binding.nativeType !== 'xhs.user' || !/^[a-f\d]{24}$/i.test(binding.nativeId))) throw new Error('binding_unverified')
+  if (task.platform === 'douyin' && (binding.nativeType !== 'douyin.uid' || !/^[1-9]\d{0,19}$/.test(binding.nativeId))) throw new Error('binding_unverified')
+  if (task.platform === 'wechat' && (binding.nativeType !== 'wechat.original' || !/^gh_[A-Za-z0-9_-]{1,128}$/.test(binding.nativeId))) throw new Error('binding_unverified')
+  return binding
+}
+
+export class ReceiptProfileUnavailable extends Error {}
+export async function verifyReceiptProfile(binding, listProfiles = globalThis.profiles) {
+  if (!binding) return
+  try {
+    if (typeof listProfiles !== 'function') throw new Error()
+    const listed = await listProfiles()
+    if (!Array.isArray(listed) || listed.filter(profile => profile?.id === binding.profileId).length !== 1) throw new Error()
+  } catch { throw new ReceiptProfileUnavailable('profile_unavailable') }
+}
+
+export async function verifyReceiptSpace(binding, space, listSpaces = globalThis.listTaskSpaces) {
+  if (!binding) return
+  try {
+    const spaceId = space?.spaceId ?? space?.id
+    if (spaceId == null || typeof listSpaces !== 'function' || space?.spaceId != null && space?.id != null && space.spaceId !== space.id) throw new Error()
+    const listed = await listSpaces()
+    const matches = Array.isArray(listed) ? listed.filter(entry => entry?.id === spaceId) : []
+    if (matches.length !== 1 || matches[0].profileId !== binding.profileId) throw new Error()
+  } catch { throw new ReceiptProfileUnavailable('profile_unavailable') }
+}
+
+export function checkReceiptIdentity(binding, identity) {
+  if (!binding) return null
+  if (!identity || typeof identity.nativeType !== 'string' || typeof identity.nativeId !== 'string' || !identity.nativeId) return unavailable('account_unverified')
+  return identity.nativeType === binding.nativeType && identity.nativeId === binding.nativeId ? null : { outcome: 'account_mismatch' }
+}
+
+export const receiptAccountIdentity = (binding, identity) => ({ nativeType: identity.nativeType, nativeId: identity.nativeId, profileId: binding.profileId })
+
 // Validate calendar dates by round trip; Date.parse alone accepts e.g. February 30.
 export function parseBeijingTime(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?$/.test(value)) return null
@@ -21,11 +68,15 @@ export function parseBeijingTime(value) {
 // title, an arbitrary mention elsewhere in a log, or a previous login/failure message.
 export function parseTaskEvidence(task, id = task?.id) {
   if (!/^task-[\da-f]+$/i.test(id || '') || task?.id !== id || !Object.hasOwn(entries, task?.platform) || task.status !== 'awaiting_user') return unavailable('task_unverified')
-  const title = normalizeTitle(task.result?.preparedMaterials?.title ?? (task.mode === 'receipt' ? task.details?.materials?.title : undefined))
+  let binding
+  try { binding = receiptBinding(task) } catch { return unavailable('binding_unverified') }
+  const recoveringReceipt = task.mode === 'prepare' && task.result?.receiptRecovery === true && task.result?.manualPublished === true
+  const title = normalizeTitle(task.result?.preparedMaterials?.title ??
+    (recoveringReceipt ? task.result?.receiptMaterials?.title : task.mode === 'receipt' ? task.details?.materials?.title : undefined))
   if (!title) return unavailable('title_missing')
   const names = new Set()
   const channel = task.details?.channel
-  for (const value of [task.result?.expectedAccount, channel?.account, channel?.configuredAccount]) {
+  for (const value of binding ? [] : [task.result?.expectedAccount, channel?.account, channel?.configuredAccount]) {
     if (value == null || value === '') continue
     const name = accountName(value)
     if (!name) return unavailable('account_unverified')
@@ -33,25 +84,33 @@ export function parseTaskEvidence(task, id = task?.id) {
   }
   const pattern = task.platform === 'xhs' ? /^(?:小红书|小红书创作服务平台)\s*「([^「」\r\n]+)」(?=\s|[，,。.:：！!]|的|已|$)/u
     : /^(?:微信公众号|微信公众平台|公众号|微信)\s*「([^「」\r\n]+)」(?=\s|[，,。.:：！!]|的|已|$)/u
-  const log = Array.isArray(task.result?.log) ? task.result.log : []
+  const log = !binding && Array.isArray(task.result?.log) ? task.result.log : []
   for (const entry of log) {
-    if (entry?.status !== 'awaiting_user' || typeof entry.text !== 'string') continue
-    const match = pattern.exec(entry.text.trim())
-    if (!match) continue
+    if (typeof entry?.text !== 'string' || (entry.status !== 'awaiting_user' && !(recoveringReceipt && entry.status === 'awaiting_login'))) continue
+    const message = entry.text.trim()
+    const match = pattern.exec(message)
+    if (!match || (entry.status === 'awaiting_login' && !/^(?:的)?(?:已上传|已核对)/u.test(message.slice(match[0].length).trim()))) continue
     const name = accountName(match[1])
     if (!name) return unavailable('account_unverified')
     names.add(name)
   }
-  if (names.size > 1) return { outcome: 'account_mismatch' }
-  if (!names.size) return unavailable('account_unverified')
+  if (!binding && names.size > 1) return { outcome: 'account_mismatch' }
+  if (!binding && !names.size) return unavailable('account_unverified')
   const manualPublished = task.result?.manualPublished === true
   const handoff = parseBeijingTime(task.result?.handedOffAt)
   if (!handoff && !manualPublished) return unavailable('handoff_unverified')
   return { context: { id, platform: task.platform, title, expectedAccount: [...names][0],
-    handedOffAt: handoff?.time || '', mode: task.mode, manualPublished } }
+    handedOffAt: handoff?.time || '', mode: task.mode, manualPublished, ...(binding && { binding }) } }
 }
 
 function checkIdentity(context, identity) {
+  if (context.binding) {
+    const failure = checkReceiptIdentity(context.binding, identity)
+    if (failure) return failure
+    if (!accountName(identity.name)) return unavailable('account_unverified')
+    if (context.platform === 'xhs' && !/^[a-f\d]{24}$/i.test(identity.nativeId)) return unavailable('account_unverified')
+    return null
+  }
   if (!identity || !accountName(identity.name) || !accountName(identity.pageName)) return unavailable('account_unverified')
   if (identity.name !== identity.pageName || identity.name !== context.expectedAccount) return { outcome: 'account_mismatch' }
   if (context.platform === 'xhs' && !/^[a-f\d]{24}$/i.test(identity.id || '')) return unavailable('account_unverified')
@@ -91,7 +150,7 @@ function publicWechatLink(value) {
 // Input is allowlisted browser evidence, never expectedAccount masquerading as an observation.
 // A loaded-list match is scoped by handoff time; it does not attest the whole account inventory.
 export function decidePublishedReceipt(context, view, now = Date.now()) {
-  if (!context || !Object.hasOwn(entries, context.platform) || !context.title || !context.expectedAccount) return unavailable('task_unverified')
+  if (!context || !Object.hasOwn(entries, context.platform) || !context.title || (!context.expectedAccount && !context.binding)) return unavailable('task_unverified')
   if (view?.outcome === 'login') return { outcome: 'login' }
   const identityFailure = checkIdentity(context, view?.identity)
   if (identityFailure) return identityFailure
@@ -131,8 +190,9 @@ export function decidePublishedReceipt(context, view, now = Date.now()) {
   const account = view.identity.name
   const scope = context.manualPublished === true ? '手动已发核对' : '按交还时间核对'
   const displayTime = time.time.slice(0, time.precision === 60_000 ? 16 : 19).replace('T', ' ')
-  const evidence = `${source}：账号 ${account}${context.platform === 'xhs' ? `（${view.identity.id}）` : ''}，当前已加载列表唯一标题完全匹配，作品 ID ${nativeId}，平台时间 ${displayTime}（北京时间）；${scope}，未遍历历史分页。`
-  return { receipt: { status: 'published', account, submittedAt: time.time.slice(0, 16), nativeId, ...(url && { url }), evidence } }
+  const evidence = `${source}：账号 ${account}${context.binding ? `（${view.identity.nativeId}）` : context.platform === 'xhs' ? `（${view.identity.id}）` : ''}，当前已加载列表唯一标题完全匹配，作品 ID ${nativeId}，平台时间 ${displayTime}（北京时间）；${scope}，未遍历历史分页。`
+  return { receipt: { status: 'published', account, submittedAt: time.time.slice(0, 16), nativeId, ...(url && { url }), evidence,
+    ...(context.binding && { accountIdentity: receiptAccountIdentity(context.binding, view.identity) }) } }
 }
 
 // Self-contained Page.evaluate callback. List selectors come from traffic-domestic.mjs
@@ -169,7 +229,7 @@ export async function inspectPublishedList({ platform, selectPublished = false }
       if (typeof name !== 'string' || typeof id !== 'string') return null
       const names = new Set(shown(document, '.d-topbar-default .user-info .name-box').map(text).filter(Boolean))
       if (names.size !== 1) return null
-      identity = { name: name.trim(), id, pageName: [...names][0] }
+      identity = { name: name.trim(), id, pageName: [...names][0], nativeType: 'xhs.user', nativeId: id }
     } catch { return null }
     const tabs = shown(document, '.tab-item.tab-item--active')
     const activeTab = tabs.length === 1 ? text(tabs[0]) : ''
@@ -244,7 +304,9 @@ async function bounded(promise, ms) {
 
 // Dependency injection is for offline regression tests. Production uses ego's taskSpace
 // and fetch. The total limit includes reading the task, creating the space and cleanup.
-export async function runPublishedReceipt(params, { fetch: fetchTask = globalThis.fetch, taskSpace: openSpace = globalThis.taskSpace, timeoutMs = 55_000 } = {}) {
+export async function runPublishedReceipt(params, { fetch: fetchTask = globalThis.fetch, taskSpace: openSpace = globalThis.taskSpace,
+  profiles: listProfiles = globalThis.profiles, listTaskSpaces: listSpaces = globalThis.listTaskSpaces,
+  inspectAccount: inspectNativeAccount = async (page, platform) => (await import('./browser-account-session.mjs')).inspectAccount(page, platform), timeoutMs = 55_000 } = {}) {
   const id = params.get('task'), desk = params.get('desk')
   const port = desk?.match(/^http:\/\/127\.0\.0\.1:(\d{1,5})\/?$/)?.[1]
   if (!/^task-[\da-f]+$/i.test(id || '') || !port || Number(port) < 1 || Number(port) > 65535 || params.getAll('task').length !== 1 || params.getAll('desk').length !== 1) return unavailable('parameters_unverified')
@@ -264,10 +326,12 @@ export async function runPublishedReceipt(params, { fetch: fetchTask = globalThi
     const parsed = parseTaskEvidence(body?.task, id)
     if (!parsed.context) return parsed
     const context = parsed.context
+    await call(() => verifyReceiptProfile(context.binding, listProfiles), 3000).catch(error => { throw context.binding ? new ReceiptProfileUnavailable() : error })
     space = await call(() => {
-      opening = Promise.resolve().then(() => openSpace(`Published receipt ${id}`))
+      opening = Promise.resolve().then(() => context.binding ? openSpace(`Published receipt ${id} ${crypto.randomUUID()}`, { profileId: context.binding.profileId }) : openSpace(`Published receipt ${id}`))
       return opening
-    }, 3000)
+    }, 3000).catch(error => { throw context.binding && !(error instanceof ReceiptTimeout) ? new ReceiptProfileUnavailable() : error })
+    await call(() => verifyReceiptSpace(context.binding, space, listSpaces), 3000).catch(error => { throw context.binding ? new ReceiptProfileUnavailable() : error })
     result = await (async () => {
       const page = space.page('p1')
       await call(() => page.goto(entries[context.platform], { timeout: Math.max(1, Math.min(15_000, workDeadline - Date.now())) }), 15_000)
@@ -276,10 +340,17 @@ export async function runPublishedReceipt(params, { fetch: fetchTask = globalThi
       while (Date.now() < until) {
         const view = await call(() => page.evaluate(inspectPublishedList, { platform: context.platform }))
         if (view?.outcome === 'login') return { outcome: 'login' }
+        if (context.binding && context.platform === 'wechat' && view?.identity) {
+          let native
+          try { native = await call(() => inspectNativeAccount(page, 'wechat')) }
+          catch (error) { if (error instanceof ReceiptTimeout) throw error; return unavailable('account_unverified') }
+          if (native?.error) return unavailable('account_unverified')
+          view.identity = { ...view.identity, nativeType: native?.nativeType, nativeId: native?.nativeId, name: native?.name }
+        }
         if (view?.identity) {
           const failure = checkIdentity(context, view.identity)
           if (failure) return failure
-          const key = JSON.stringify(view.identity)
+          const key = context.binding ? JSON.stringify([view.identity.nativeType, view.identity.nativeId]) : JSON.stringify(view.identity)
           if (firstIdentity && key !== firstIdentity) return { outcome: 'account_mismatch' }
           firstIdentity = key
           if (view.needsPublished && !selected) {
@@ -289,19 +360,23 @@ export async function runPublishedReceipt(params, { fetch: fetchTask = globalThi
             if (selection?.identity) {
               const changed = checkIdentity(context, selection.identity)
               if (changed) return changed
-              if (JSON.stringify(selection.identity) !== firstIdentity) return { outcome: 'account_mismatch' }
+              const selectionKey = context.binding ? JSON.stringify([selection.identity.nativeType, selection.identity.nativeId]) : JSON.stringify(selection.identity)
+              if (selectionKey !== firstIdentity) return { outcome: 'account_mismatch' }
             }
           }
         }
         const signature = view?.ready ? JSON.stringify(view) : null
         if (!signature || signature !== prior) { prior = signature; since = Date.now() }
-        if (signature && Date.now() - since >= 450) return decidePublishedReceipt(context, view)
+        if (signature && Date.now() - since >= 450) {
+          await call(() => verifyReceiptSpace(context.binding, space, listSpaces), 3000).catch(error => { throw context.binding ? new ReceiptProfileUnavailable() : error })
+          return decidePublishedReceipt(context, view)
+        }
         await call(() => new Promise(resolve => setTimeout(resolve, 175)), 250)
       }
       return Date.now() >= workDeadline ? unavailable('timeout') : unavailable('list_unverified')
     })()
   } catch (error) {
-    result = unavailable(error instanceof ReceiptTimeout || /tim(?:e|ed)\s*out|timeout/i.test(String(error?.message)) ? 'timeout' : 'read_failed')
+    result = unavailable(error instanceof ReceiptProfileUnavailable ? 'profile_unavailable' : error instanceof ReceiptTimeout || /tim(?:e|ed)\s*out|timeout/i.test(String(error?.message)) ? 'timeout' : 'read_failed')
   } finally {
     if (space) {
       try { await bounded(Promise.resolve().then(() => space.finish({ keep: [] })), Math.max(1, Math.min(cleanupMs, deadline - Date.now()))) }

@@ -7,7 +7,7 @@ import { Distribution, Archive, Calendar, Review, AgentQueue } from './Views'
 import Dialogs from './Dialogs'
 import { registerPublishWatch } from '../chrome-extension/desk-api'
 
-const views = { overview: '总览', distribution: '发布计划', calendar: '日历', archive: '档案', review: '复盘', agent: 'Agent 队列' }
+const views = { overview: '总览', distribution: '发布计划', calendar: '日历', archive: '档案', review: '复盘', agent: 'Bot' }
 const sections = { overview: Overview, distribution: Distribution, calendar: Calendar, archive: Archive, review: Review, agent: AgentQueue }
 const activeStatuses = new Set(['queued', 'running', 'awaiting_login', 'awaiting_user'])
 const clockFormat = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
@@ -286,7 +286,7 @@ export default function Workbench() {
     else if (data.agentBindBot) await act(data.agentBindBot, '/api/agent/bots/bind', {})
     else if (data.agentStart) await act(data.agentStart, '/api/agent/start', {})
     else if (data.agentResume) await act(data.agentResume, '/api/agent/resume', data.refreshMaterials ? { refreshMaterials: true } : {})
-    else if (data.agentCheck) await act(data.agentCheck, '/api/agent/check-receipt', {})
+    else if (data.agentCheck) await act(data.agentCheck, '/api/agent/check-receipt', data.manualPublished ? { manualPublished: true } : {})
     else if (data.checkPublished) await act(`${data.checkPublished}:${data.channel}`, '/api/agent/check-receipt', { workId: data.checkPublished, platform: data.channel, manualPublished: true })
     else if (data.agentCancel) await act(data.agentCancel, '/api/agent/tasks/update', { status: 'cancelled', message: '用户在工作台取消任务' })
     else if (data.agentRemove) await act(data.agentRemove, '/api/agent/tasks/remove', {})
@@ -327,7 +327,8 @@ export default function Workbench() {
     try { await refresh() }
     finally { setSyncing(false) }
   }
-  const count = catalog?.agentTasks?.filter(t => activeStatuses.has(t.status)).length || 0
+  const count = (catalog?.agentTasks?.filter(t => activeStatuses.has(t.status) || t.canResume || t.canCheckPublished).length || 0) +
+    (catalog?.handoffSummary?.activeCount || 0) + (catalog?.handoffSummary?.awaitingReviewCount || 0)
   const Section = sections[view]
   return (
     <CatalogContext.Provider value={catalog}>

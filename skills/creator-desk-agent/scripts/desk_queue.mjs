@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-const base = (process.env.CREATOR_DESK_URL ?? `http://127.0.0.1:${process.env.CREATOR_DESK_PORT ?? 8789}`).replace(/\/$/, '')
+const base = (process.env.CREATOR_DESK_URL ?? 'http://127.0.0.1:8789').replace(/\/$/, '')
 
 function parseArgs(argv) {
   const positionals = []
@@ -49,7 +49,7 @@ function printTasks(tasks) {
 const { command, rest, flags } = parseArgs(process.argv.slice(2))
 
 const receiptPhase = process.env.CREATOR_DESK_PHASE === 'receipt'
-const phaseCommands = receiptPhase ? ['show', 'complete'] : ['show', 'checkpoint', 'await-login', 'await-user', 'fail']
+const phaseCommands = receiptPhase ? ['show', 'complete'] : ['show', 'checkpoint', 'checkpoint-page', 'await-login', 'await-user', 'fail']
 if (process.env.CREATOR_DESK_TASK && (!phaseCommands.includes(command) || rest[0] !== process.env.CREATOR_DESK_TASK)) {
   console.error('当前自动会话只可在本次分配的任务和执行阶段内操作。')
   process.exit(1)
@@ -68,6 +68,11 @@ if (command === 'list') {
   if (!id) { console.error('用法: desk_queue.mjs show <taskId>'); process.exit(1) }
   const data = await api('/api/agent/tasks/' + encodeURIComponent(id))
   console.log(JSON.stringify(data.task, null, 2))
+} else if (command === 'accounts') {
+  const data = await api('/api/accounts')
+  const bindings = (data.bindings ?? []).filter(binding => !flags.platform || binding.platform === flags.platform)
+  if (flags.json) console.log(JSON.stringify(bindings, null, 2))
+  else for (const binding of bindings) console.log(binding.platform + ' | ' + binding.account + ' | ' + binding.profileName + ' | ' + binding.id + ' | revision ' + binding.revision)
 } else if (command === 'enqueue') {
   const workId = flags.work
   const platforms = typeof flags.platforms === 'string' ? flags.platforms.split(',').map(s => s.trim()).filter(Boolean) : []
@@ -75,7 +80,18 @@ if (command === 'list') {
     console.error('用法: desk_queue.mjs enqueue --work <workId> --platforms <p1,p2> [--note "..."]')
     process.exit(1)
   }
-  const data = await api('/api/agent/tasks', { workId, platforms, note: typeof flags.note === 'string' ? flags.note : '' })
+  const accounts = {}
+  if (flags.accounts != null) {
+    if (typeof flags.accounts !== 'string') { console.error('--accounts 须填写 platform=bindingId，多个目标用逗号分隔。'); process.exit(1) }
+    const registry = await api('/api/accounts')
+    for (const choice of flags.accounts.split(',')) {
+      const [platform, id, extra] = choice.split('=')
+      const binding = registry.bindings?.find(row => row.platform === platform && row.id === id)
+      if (extra !== undefined || !platforms.includes(platform) || !binding || accounts[platform]) { console.error('目标账号无效或重复，请先运行 accounts --json 核对。'); process.exit(1) }
+      accounts[platform] = { id: binding.id, revision: binding.revision }
+    }
+  }
+  const data = await api('/api/agent/tasks', { workId, platforms, ...(Object.keys(accounts).length && { accounts }), note: typeof flags.note === 'string' ? flags.note : '' })
   console.log(JSON.stringify({ created: data.created, skipped: data.skipped }, null, 2))
 } else if (command === 'claim') {
   const id = rest[0]
@@ -97,6 +113,14 @@ if (command === 'list') {
   }
   const data = await api('/api/agent/tasks/update', { id, checkpoint: { taskSpaceId, pageLabel, channelId, videoId } })
   console.log(JSON.stringify(data.task.result.checkpoint, null, 2))
+} else if (command === 'checkpoint-page') {
+  const id = rest[0], taskSpaceId = Number(flags.space), pageLabel = flags.page
+  if (!id || !Number.isSafeInteger(taskSpaceId) || taskSpaceId < 1 || typeof pageLabel !== 'string' || !/^p\d+$/.test(pageLabel)) {
+    console.error('用法: desk_queue.mjs checkpoint-page <taskId> --space <空间ID> --page <实际上传页标签>')
+    process.exit(1)
+  }
+  const data = await api('/api/agent/tasks/update', { id, pageCheckpoint: { taskSpaceId, pageLabel } })
+  console.log(JSON.stringify(data.task.result.pageCheckpoint, null, 2))
 } else if (command === 'await-login') {
   const id = rest[0]
   const space = Number(flags.space)
@@ -138,6 +162,9 @@ if (command === 'list') {
     message: typeof flags.message === 'string' ? flags.message : '已核对平台发布并回写回执',
     receipt: {
       status: flags.status,
+      ...(typeof flags['native-type'] === 'string' && typeof flags['native-id'] === 'string' && typeof flags['profile-id'] === 'string' && {
+        accountIdentity: { nativeType: flags['native-type'], nativeId: flags['native-id'], profileId: flags['profile-id'] },
+      }),
       submittedAt: flags.time,
       url: typeof flags.url === 'string' ? flags.url : '',
       account: typeof flags.account === 'string' ? flags.account : '',
@@ -167,9 +194,11 @@ if (command === 'list') {
 用法:
   list [--active] [--status <st>] [--json]
   show <taskId>
-  enqueue --work <workId> --platforms <p1,p2> [--note "..."]
+  accounts [--platform <id>] [--json]
+  enqueue --work <workId> --platforms <p1,p2> [--accounts <platform=bindingId,...>] [--note "..."]
   claim <taskId> [--message "..."]
   checkpoint <taskId> --space <空间ID> --page <标签> --channel <Studio频道ID> [--video <作品ID>]
+  checkpoint-page <taskId> --space <空间ID> --page <实际上传页标签>
   await-login <taskId> --space <正整数> --page <label> --message "..."
   await-user <taskId> [--space <id>] [--page <label>] [--screenshot <path>] [--message "..."]
   complete <taskId> --status <published|listed|queued> --time <YYYY-MM-DDTHH:mm> [--url <url>] [--account <acc>] [--message <核对依据>]

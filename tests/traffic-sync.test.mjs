@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setImmediate } from 'node:timers/promises'
 import test from 'node:test'
+import { runInNewContext } from 'node:vm'
 import { createTrafficSync } from '../traffic-sync.mjs'
 
 const hour = 3_600_000
@@ -15,7 +16,7 @@ function work(id, platform, extra = {}) {
 function row(id, title, extra = {}) {
   return { id, title, metrics: { 观看数: 12, 收藏数: null }, units: { 观看数: '次', 收藏数: '次' }, ...extra }
 }
-function fixture(t, works, savedState) {
+function fixture(t, works, savedState, options = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'desk-traffic-test-'))
   const data = { works, snapshots: [] }, connections = [], jobs = []
   const supplementalJobs = []
@@ -23,7 +24,7 @@ function fixture(t, works, savedState) {
   let time = startTime
   function connect() {
     const db = new DatabaseSync(join(dir, 'test.sqlite'))
-    const service = createTrafficSync({ db, now: () => time, catalog: () => ({ data }), probe(job) {
+    const service = createTrafficSync({ db, now: () => time, catalog: () => ({ data }), accountBinding: options.accountBinding, probe(job) {
       if (job.mode === 'followers') {
         supplementalJobs.push(job)
         return Promise.resolve({ status: 'ok', platform: job.platform, account: job.account, rows: [], complete: true,
@@ -57,6 +58,328 @@ function fixture(t, works, savedState) {
     },
   }
 }
+
+const boundAccount = (extra = {}) => ({ version: 1, id: 'binding-fixture', platform: 'xhs', account: 'fixture',
+  profileId: 'profile-fixture', profileName: 'Fixture Profile', nativeType: 'xhs.user', nativeId: 'a'.repeat(24),
+  displayName: '旧昵称', verifiedAt: '2026-06-01 08:00:00', revision: 1, ...extra })
+
+// Only in-memory Page/SDK fixtures are installed. No Ego process or network request runs.
+function readerFixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'traffic-bound-reader-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const calls = [], results = [], spaces = new Map()
+  let plan, sequence = 0
+  t.mock.method(console, 'log', line => {
+    assert.ok(line.startsWith('TRAFFIC_PLATFORM_JSON='))
+    results.push(JSON.parse(line.slice('TRAFFIC_PLATFORM_JSON='.length)))
+  })
+  function page(label) {
+    let location
+    return { label,
+      async goto(url) { calls.push(['goto',label,url]); location = new URL(url) },
+      async close() { calls.push(['close',label]); if (plan.closeError) throw plan.closeError },
+      async evaluate(fn, arg) {
+        calls.push(['evaluate',label,fn.name])
+        if (fn.name === 'identityView' && plan.identityError) return { error: plan.identityError }
+        if (fn.name === 'creatorList') return plan.listError ? { error: plan.listError } : {
+          items: plan.items ?? [], total: (plan.items ?? []).length, kind: 'scroll', ended: true,
+        }
+        const nativeId = label === 'p2' ? plan.finalId ?? plan.nativeId : fn.name === 'readApi' ? plan.readerId ?? plan.nativeId : plan.nativeId
+        const fetch = async path => {
+          assert.ok(!String(path).startsWith('http') || String(path).startsWith('https://api.bilibili.com/'))
+          const user = { userId: nativeId, userName: plan.name, uid: nativeId, nickname: plan.name, follower_count: 0 }
+          const data = String(path).endsWith('overall_new') ? { thirty: { fans_count: 0, fans_list: [] } } : user
+          return { ok: true, status: 200, json: async () => ({ code: 0, status_code: 0, user, data }) }
+        }
+        return structuredClone(await runInNewContext(`(${fn})(arg)`, {
+          arg, location, URL, AbortSignal, fetch, document: { querySelectorAll: () => [], body: { innerText: '' } },
+        }))
+      },
+    }
+  }
+  function install(key, value) {
+    const original = globalThis[key]
+    globalThis[key] = value
+    t.after(() => { if (original === undefined) delete globalThis[key]; else globalThis[key] = original })
+  }
+  install('profiles', async () => {
+    calls.push(['profiles'])
+    if (plan.profilesError) throw plan.profilesError
+    return plan.profiles ?? [{ id: 'profile-fixture', name: 'Renamed Profile', isDefault: false }]
+  })
+  install('listTaskSpaces', async () => {
+    calls.push(['listTaskSpaces'])
+    if (plan.spacesError) throw plan.spacesError
+    if (plan.spacesMissing) return []
+    return [...spaces.values()].map(s => ({ id: s.spaceId, name: s.name, ownership: s.ownership,
+      profileId: plan.actualProfileId ?? s.profileId }))
+  })
+  install('taskSpace', async (name, options) => {
+    calls.push(['taskSpace',name,options])
+    const p1 = page('p1')
+    const space = { spaceId: spaces.size + 10, name, profileId: options?.profileId ?? 'default', ownership: 'agent',
+      page(label) { assert.equal(label,'p1'); return p1 },
+      async pages() { return plan.pageMissing ? [] : [p1] },
+      async newPage() { calls.push(['newPage',space.spaceId]); return page('p2') },
+      async handOff() { calls.push(['handOff',space.spaceId]); space.ownership = 'agentDelegatedToUser' },
+      async finish(options) { calls.push(['finish',space.spaceId,options]) },
+    }
+    spaces.set(space.spaceId,space)
+    return space
+  })
+  install('takeOverTaskSpace', async id => {
+    calls.push(['takeOverTaskSpace',id])
+    const space = spaces.get(id)
+    space.ownership = 'agent'
+    if (plan.takeoverProfileId) space.profileId = plan.takeoverProfileId
+    return space
+  })
+  return { calls, spaces, async run(job = {}, options = {}) {
+    plan = { name: '实际新昵称', nativeId: 'a'.repeat(24), ...options }
+    const file = join(dir, `job-${++sequence}.json`)
+    writeFileSync(file, JSON.stringify({ platform: 'xhs', mode: 'account', account: 'fixture', interactive: false,
+      works: [], accountBinding: boundAccount(), ...job }), { mode: 0o600 })
+    const script = new URL('../scripts/traffic-platform.mjs', import.meta.url)
+    script.searchParams.set('job',file)
+    await import(script.href)
+    return results.at(-1)
+  } }
+}
+
+test('verified receipt rename resolves by native identity and preserves canonical refs and historical observations', async t => {
+  const binding = boundAccount({account:'A'}), identity = {nativeType:binding.nativeType,nativeId:binding.nativeId,profileId:binding.profileId}
+  let current = null
+  const lookups = []
+  const post = work('renamed','xhs',{account:'A',platformWorkId:'native'})
+  const f = fixture(t,[post],undefined,{accountBinding(platform,name,observed) {
+    lookups.push({platform,name,observed})
+    return current && (name==='A' || observed?.nativeId===binding.nativeId) ? current : null
+  }})
+  f.start('xhs',{account:'A'})
+  await f.ok([row('native','renamed')],{accountId:binding.nativeId})
+  f.advance(1)
+  Object.assign(post.channels.xhs,{account:'新昵称 B',configuredAccount:'A',accountIdentity:identity})
+  current = binding
+  assert.equal(f.service.mergeSnapshots(f.data).length,1,'renaming a verified receipt does not hide the old local snapshot before a new read')
+  const started = f.start('xhs',{account:'新昵称 B'})
+  assert.equal(started.task.account,'A'); assert.equal(started.task.sourceAccount,'新昵称 B')
+  assert.equal(f.jobs.at(-1).accountBinding.profileId,binding.profileId)
+  assert.ok(lookups.some(call=>call.name==='新昵称 B' && JSON.stringify(call.observed)===JSON.stringify(identity)))
+  const ref = JSON.parse(f.db.prepare('SELECT payload FROM traffic_state').get().payload).task.targets[0]
+  assert.equal(ref.account,'A'); assert.equal(ref.sourceAccount,'新昵称 B'); assert.deepEqual(ref.accountIdentity,identity)
+  await f.ok([row('native','renamed',{metrics:{观看数:0,收藏数:null},metricGroups:[{
+    source:'详情',window:'累计',metrics:{完播率:0},units:{完播率:'%'},
+  }]})],{accountId:binding.nativeId,observedAccount:'新昵称 B'})
+  const state = f.service.state(), snapshots = f.service.mergeSnapshots(f.data)
+  assert.equal(state.task.report.matched,1); assert.equal(snapshots.length,2)
+  assert.deepEqual(snapshots.map(s=>s.account),['A','A'])
+  assert.equal(snapshots[0].sourceAccount,'新昵称 B'); assert.equal(snapshots[0].observedAccount,'新昵称 B')
+  assert.deepEqual(snapshots[0].units,{观看数:'次',收藏数:'次'})
+  assert.deepEqual(snapshots[0].metricGroups[0].metrics,{完播率:0})
+})
+
+test('alias A merged into B plans canonical tasks, matches old refs, retains skips and archives both account histories', async t => {
+  const binding = boundAccount({account:'B'})
+  let merged = false
+  const f = fixture(t,[work('old','xhs',{account:'A',platformWorkId:'native'}),work('skipped','xhs',{account:'A',platformWorkId:'missing'})],undefined,{
+    accountBinding(platform,name) {return merged && ['A','B'].includes(name) ? binding : null},
+  })
+  f.start('xhs',{account:'A',workIds:['old']})
+  await f.ok([row('native','old')],{accountId:binding.nativeId})
+  f.data.works.push(work('inferred','xhs',{account:'',platformWorkId:'discovered'}))
+  merged = true; f.advance(1)
+  const {batch} = f.startAll('works')
+  const active = batch.entries.filter(e=>e.status==='running' || e.status==='queued')
+  assert.deepEqual(active.map(e=>[e.account,e.sourceAccount]),[['B','A']])
+  assert.equal(f.jobs.at(-1).account,'B'); assert.equal(f.jobs.at(-1).accountBinding.account,'B')
+  await f.ok([row('native','old',{metrics:{观看数:0,收藏数:null}}),row('discovered','inferred')],{
+    accountId:binding.nativeId,skipped:[{workId:'skipped',reason:'work_not_found'}],
+  })
+  assert.equal(f.service.state().task.report.matched,2)
+  assert.deepEqual(f.service.state().task.report.skipped,[{workId:'skipped',reason:'work_not_found'}])
+  assert.deepEqual(f.service.mergeSnapshots(f.data).map(s=>s.account),['B','B','A'])
+  assert.equal(f.service.state().schedule.find(s=>s.workId==='old').lastAttemptAt,'2026-06-01 09:00:00.000')
+  f.advance(1)
+  const scan = f.start('xhs',{mode:'account',account:'A'})
+  assert.equal(scan.task.account,'B')
+  await f.ok([row('native','old')],{accountId:binding.nativeId})
+  assert.equal(f.service.state().accounts.find(a=>a.account==='B').items[0].workId,'old')
+})
+
+test('verified identity cannot turn another real configured account into an alias', async t => {
+  const owner = boundAccount({account:'Canonical A'}), other = boundAccount({account:'Other C',nativeId:'b'.repeat(24),profileId:'profile-other'})
+  const identity = {nativeType:owner.nativeType,nativeId:owner.nativeId,profileId:owner.profileId}
+  const f = fixture(t,[work('post','xhs',{account:'新昵称 B',configuredAccount:'Other C',accountIdentity:identity})],undefined,{
+    accountBinding(platform,name,observed) {return observed?.nativeId===owner.nativeId || name==='Canonical A' ? owner : name==='Other C' ? other : null},
+  })
+  assert.equal(f.start('xhs',{account:'新昵称 B'}).errorStatus,400)
+  assert.equal(f.jobs.length,0)
+})
+
+test('new tasks freeze bindings before queued work, retry, login resume and restart', async t => {
+  const original = boundAccount(), snapshot = structuredClone(original), lookups = []
+  let current = original
+  const f = fixture(t, [work('A','xhs',{ account: 'A' }), work('B','xhs',{ account: 'B' })], undefined, {
+    accountBinding(platform, account) { lookups.push([platform,account]); return { ...current, platform, account } },
+  })
+  const { batch } = f.startAll('works')
+  const boundEntries = batch.entries.filter(e => ['A','B'].includes(e.account))
+  assert.deepEqual(boundEntries.map(e => e.accountBinding.profileId), ['profile-fixture','profile-fixture'])
+  const lookupsAtCreation = structuredClone(lookups)
+  current.profileId = 'replacement-profile'; current.revision = 2
+  await f.reply({ status: 'error', reason: 'browser_timeout' })
+  assert.equal(f.jobs[1].accountBinding.profileId,snapshot.profileId)
+  await f.reply({ status: 'error', reason: 'profile_unavailable' })
+  assert.equal(f.jobs[2].accountBinding.profileId,snapshot.profileId, 'queued entry was already pinned')
+  await f.reply({ status: 'awaiting_login', taskSpaceId: 88, pageLabel: 'p1' })
+  const svc = f.connect(), waiting = svc.state().batch.entries.find(e => e.status === 'awaiting_login')
+  current = null
+  svc.request({ action: 'resume', taskId: waiting.id })
+  assert.equal(f.jobs.at(-1).taskSpaceId,88)
+  assert.deepEqual(f.jobs.at(-1).accountBinding,{ ...snapshot, account: 'B' })
+  await f.reply({ status: 'error', reason: 'account_mismatch' })
+  svc.request({ action: 'retry', batchId: batch.id, taskId: boundEntries[0].id })
+  assert.deepEqual(f.jobs.at(-1).accountBinding,{ ...snapshot, account: 'A' })
+  assert.deepEqual(lookups,lookupsAtCreation)
+  await f.reply({ status: 'ok', platform: 'xhs', account: 'A', accountId: snapshot.nativeId,
+    observedAccount: '改名后的真实账号', rows: [], complete: true })
+  assert.equal(svc.state().batch.entries.find(e => e.account === 'A').observedAccount,'改名后的真实账号')
+})
+
+test('persisted legacy tasks never acquire a newly available binding on resume, lease replay or retry', async t => {
+  let lookups = 0, available = null
+  const f = fixture(t,[work('post','xhs')],undefined,{ accountBinding() { lookups++; return available } })
+  const { batch, task } = f.startAll('works')
+  await f.reply({ status: 'awaiting_login', taskSpaceId: 42, pageLabel: 'p1' })
+  const saved = JSON.parse(f.db.prepare('SELECT payload FROM traffic_state WHERE id=1').get().payload)
+  for (const entry of saved.batch.entries) delete entry.accountBinding
+  f.db.prepare('UPDATE traffic_state SET payload=?').run(JSON.stringify(saved))
+  available = boundAccount({ profileId:'newly-bound-profile' })
+  const before = lookups
+  const svc = f.connect()
+  svc.request({ action: 'resume', taskId: task.id })
+  assert.equal(Object.hasOwn(f.jobs.at(-1),'accountBinding'),false)
+  f.advance(1)
+  const restarted = f.connect()
+  restarted.start()
+  assert.equal(Object.hasOwn(f.jobs.at(-1),'accountBinding'),false)
+  await f.reply({ status: 'error', reason: 'browser_error' })
+  restarted.request({ action: 'retry', batchId: batch.id, taskId: task.id })
+  assert.equal(Object.hasOwn(f.jobs.at(-1),'accountBinding'),false)
+  assert.equal(lookups,before)
+  await f.ok([])
+  // Retire the superseded claim before fixture teardown.
+  await f.reply({ status: 'error', reason: 'browser_error' },f.jobs[1])
+})
+
+test('bound tasks reject a different native ID before any work or follower data is stored', async t => {
+  const binding = boundAccount()
+  const f = fixture(t,[work('post','xhs',{ platformWorkId: 'native' })],undefined,{ accountBinding: () => binding })
+  for (const accountId of [undefined,'b'.repeat(24)]) {
+    f.start('xhs')
+    await f.ok([row('native','post',{ metrics: { 观看数: 0 } })],{ accountId })
+    assert.equal(f.service.state().task.lastFailure.reason,'account_mismatch')
+    assert.equal(f.service.state().task.attempts,1)
+    assert.deepEqual(f.service.mergeSnapshots(f.data),[])
+  }
+  for (const reason of ['profile_unavailable','profile_mismatch','profile_unverified','space_unavailable','account_mismatch']) {
+    f.start('xhs')
+    await f.reply({ status: 'error',reason,platform:'xhs',account:'fixture',
+      follower:{account:'fixture',accountId:binding.nativeId,total:0,source:'fixture',capturedAt:new Date(startTime).toISOString()} })
+    assert.equal(f.service.state().task.lastFailure.reason,reason)
+    assert.equal(f.service.state().task.attempts,1)
+    assert.deepEqual(f.service.followerSnapshots(),[])
+  }
+  f.start('xhs')
+  await f.ok([row('native','post',{metrics:{观看数:0,收藏数:null}})],{accountId:binding.nativeId})
+  assert.deepEqual(f.service.mergeSnapshots(f.data)[0].metrics,{观看数:0,收藏数:null})
+})
+
+test('bound reader routes the exact Profile, accepts a renamed native identity and verifies on a temporary Page', async t => {
+  const f = readerFixture(t)
+  const r = await f.run({ collectFollowers: true, sourceAccount:'原 alias' },{ items: [{ id:'c'.repeat(24),title:'一条笔记',values:['0','—','0','0','0'] }] })
+  assert.equal(r.sourceAccount,'原 alias')
+  assert.equal(r.status,'ok'); assert.equal(r.account,'fixture'); assert.equal(r.observedAccount,'实际新昵称')
+  assert.equal(r.accountId,boundAccount().nativeId)
+  assert.deepEqual(r.accountBinding,boundAccount())
+  assert.deepEqual(f.calls.find(c => c[0] === 'taskSpace')[2],{profileId:'profile-fixture'})
+  assert.deepEqual(r.rows[0].metrics,{观看数:0,评论数:null,点赞数:0,收藏数:0,分享数:0})
+  assert.equal(r.follower.account,'fixture'); assert.equal(r.follower.observedAccount,'实际新昵称'); assert.equal(r.follower.total,0)
+  assert.deepEqual(f.calls.filter(c => c[0] === 'evaluate' && c[2] === 'identityView').map(c=>c[1]),['p1','p2'])
+  assert.equal(f.calls.filter(c=>c[0]==='newPage').length,1)
+  assert.deepEqual(f.calls.filter(c=>c[0]==='close'),[['close','p2']])
+  assert.equal(f.calls.at(-1)[0],'finish')
+  const empty = await f.run()
+  assert.deepEqual([empty.status,empty.complete,empty.rows.length],['ok',true,0])
+  const followers = await f.run({mode:'followers'})
+  assert.equal(followers.follower.total,0)
+  assert.deepEqual(followers.rows,[])
+  const works = await f.run({mode:'works',works:[{workId:'missing',id:'c'.repeat(24),title:'一条笔记'}]})
+  assert.equal(works.status,'ok'); assert.equal(works.complete,true)
+  assert.deepEqual(works.skipped,[{workId:'missing',reason:'work_not_found'}])
+})
+
+test('bound reader refuses unavailable or mismatched Profiles before touching any Page', async t => {
+  const f = readerFixture(t)
+  for (const [options,reason] of [[{profiles:[]},'profile_unavailable'],[{profilesError:Error('private path')},'profile_unavailable'],
+    [{actualProfileId:'default'},'profile_mismatch'],[{actualProfileId:''},'profile_unverified'],
+    [{spacesMissing:true},'space_unavailable'],[{spacesError:Error('private path')},'profile_unverified']]) {
+    const before = f.calls.length
+    assert.deepEqual(await f.run({},options),{status:'error',reason})
+    const calls = f.calls.slice(before)
+    assert.equal(calls.some(c=>['goto','evaluate','newPage','finish','takeOverTaskSpace'].includes(c[0])),false)
+    if (reason==='profile_unavailable') assert.equal(calls.some(c=>c[0]==='taskSpace'),false)
+  }
+})
+
+test('bound reader checks native type and ID before collection and rejects switches afterwards', async t => {
+  const f = readerFixture(t)
+  for (const [job,options] of [[{}, {nativeId:'b'.repeat(24)}],[{accountBinding:boundAccount({nativeType:'douyin.uid'})},{}]]) {
+    const before = f.calls.length
+    assert.deepEqual(await f.run(job,options),{status:'error',reason:'account_mismatch'})
+    assert.equal(f.calls.slice(before).some(c=>c[2]==='creatorList'),false)
+  }
+  for (const options of [{readerId:'b'.repeat(24)},{finalId:'b'.repeat(24)}]) {
+    const before = f.calls.length
+    assert.deepEqual(await f.run({collectFollowers:true},options),{status:'error',reason:'account_mismatch'})
+    if (options.finalId) assert.deepEqual(f.calls.slice(before).filter(c=>c[0]==='close'),[['close','p2']])
+  }
+  const partial = await f.run({collectFollowers:true},{listError:'list_unverified'})
+  assert.equal(partial.reason,'list_unverified'); assert.equal(partial.follower.total,0)
+  assert.equal(partial.follower.account,'fixture'); assert.equal(partial.accountId,boundAccount().nativeId)
+  assert.deepEqual(await f.run({collectFollowers:true},{listError:'list_unverified',finalId:'b'.repeat(24)}),{status:'error',reason:'account_mismatch'})
+  assert.deepEqual(await f.run({}, { finalId:'b'.repeat(24),closeError:Error('Timeout closing private identity Page') }),
+    {status:'error',reason:'account_mismatch'},'identity mismatch keeps its business reason if auxiliary cleanup also fails')
+})
+
+test('bound reader resumes the original delegated space, rechecks its Profile and keeps login/cancel handoff semantics', async t => {
+  const f = readerFixture(t)
+  const waiting = await f.run({interactive:true},{identityError:'login_required'})
+  assert.deepEqual(waiting,{status:'awaiting_login',taskSpaceId:10,pageLabel:'p1'})
+  assert.equal(f.calls.some(c=>c[0]==='finish'),false)
+  const job = {interactive:true,taskSpaceId:10,pageLabel:'p1'}
+  let before = f.calls.length
+  assert.deepEqual(await f.run(job,{actualProfileId:'another'}),{status:'error',reason:'profile_mismatch'})
+  assert.equal(f.calls.slice(before).some(c=>['takeOverTaskSpace','taskSpace','goto','finish'].includes(c[0])),false)
+  before = f.calls.length
+  assert.equal((await f.run(job)).status,'ok')
+  assert.deepEqual(f.calls.slice(before).filter(c=>c[0]==='takeOverTaskSpace'),[['takeOverTaskSpace',10]])
+  assert.equal(f.calls.slice(before).some(c=>c[0]==='taskSpace'),false)
+  // A Profile change between metadata inspection and takeover is also rejected.
+  const second = await f.run({interactive:true},{identityError:'login_required'})
+  before = f.calls.length
+  assert.deepEqual(await f.run({interactive:true,taskSpaceId:second.taskSpaceId,pageLabel:'p1'},
+    {takeoverProfileId:'another'}),{status:'error',reason:'profile_mismatch'})
+  assert.equal(f.calls.slice(before).some(c=>['goto','finish'].includes(c[0])),false)
+})
+
+test('unbound reader never calls Profile APIs or creates an identity Page', async t => {
+  const f = readerFixture(t)
+  const r = await f.run({accountBinding:null},{name:'fixture'})
+  assert.equal(r.status,'ok')
+  assert.equal(f.calls.some(c=>['profiles','listTaskSpaces','newPage'].includes(c[0])),false)
+  assert.equal(f.calls.find(c=>c[0]==='taskSpace')[2],undefined)
+})
 
 test('account partial pages and failed identity checks preserve the latest full inventory and original metrics', async t => {
   const f = fixture(t, [work('registered', 'xhs', { platformWorkId: 'native' })])

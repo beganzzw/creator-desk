@@ -1,6 +1,9 @@
 /* Server protocol • ego-browser nodejs -e "await import(<module file URL>)".
  * URL.searchParams.set('job', absolutePrivateTempJsonPath). Runner owns/deletes file.
- * JSON {platform,account,mode:'works'|'account'|'followers',collectFollowers?:boolean,interactive:boolean,works:[{workId,id?:platformNativeId,title,platformTitle?,body?,url?}],taskSpaceId?:number,pageLabel?:'p1'}.
+ * JSON {platform,account,accountBinding?:{version:1,id,platform,account,profileId,profileName,nativeType,nativeId,displayName,verifiedAt,revision},mode:'works'|'account'|'followers',collectFollowers?:boolean,interactive:boolean,works:[{workId,id?:platformNativeId,title,platformTitle?,body?,url?}],taskSpaceId?:number,pageLabel?:'p1'}.
+ * Bound tasks verify the selected Profile and native identity before reading and on a disposable identity Page afterwards.
+ * Their result keeps canonical account for storage, sourceAccount for the original catalog label,
+ * observedAccount for the live name, and the original accountBinding.
  * interactive:false is unattended. Resume interactively with the same job and both space fields.
  * Read TRAFFIC_PLATFORM_JSON=<one JSON object> on stdout or stderr.
  * ok {status:'ok',platform,platformName,account,complete,rows:[{id:string|null,title,url?,metrics:{中文指标:number|null},units:{中文指标:string},source:string}],skipped:[{workId,reason}]}.
@@ -17,6 +20,7 @@
  * null vs measured zero, official-article query allowlisting, and dedicated reader source labels.
  */
 import { readerReason as safeReason } from './traffic-reader-errors.mjs'
+import { accountEntries, inspectAccount } from './browser-account-session.mjs'
 import { open, lstat } from 'node:fs/promises'
 import { metricUnits as units } from '../traffic-metrics.mjs'
 import { isAbsolute } from 'node:path'
@@ -53,6 +57,14 @@ async function jobInput() {
     if (!w || !safeText(w.workId,256) || !w.workId.trim() || /[\r\n]/.test(w.workId) || ids.has(w.workId) || !safeText(w.title,2000) ||
         [['id',256],['url',8192],['body',100000],['platformTitle',2000]].some(([k,max])=>w[k]!=null && !safeText(w[k],max))) fail('invalid_job')
     ids.add(w.workId)
+  }
+  if (job.sourceAccount != null && (!safeText(job.sourceAccount,128) || !job.sourceAccount.trim() || /[\r\n]/.test(job.sourceAccount))) fail('invalid_job')
+  if (job.accountBinding != null) {
+    const b = job.accountBinding
+    const bindingText = value => safeText(value,256) && value.trim().length > 0 && !/[\r\n]/.test(value)
+    if (b.version !== 1 || b.platform !== job.platform || b.account !== job.account ||
+        !['id','profileId','profileName','nativeType','nativeId','displayName','verifiedAt'].every(key => bindingText(b[key])) ||
+        !Number.isSafeInteger(b.revision) || b.revision < 1) fail('invalid_job')
   }
   if ('taskSpaceId' in job || 'pageLabel' in job) {
     if (!job.interactive || !Number.isSafeInteger(job.taskSpaceId) || job.taskSpaceId < 1 || job.pageLabel !== 'p1') fail('invalid_resume')
@@ -151,39 +163,96 @@ function candidates(work, rows, platform, complete) {
   })
 }
 
+async function requireProfile(profileId) {
+  let available
+  try { available = await profiles() } catch { fail('profile_unavailable') }
+  if (!Array.isArray(available) || available.filter(row => row?.id === profileId).length !== 1) fail('profile_unavailable')
+}
+async function spaceEntry(id, profileId) {
+  let entries
+  try { entries = await listTaskSpaces() } catch { fail('profile_unverified') }
+  if (!Array.isArray(entries)) fail('profile_unverified')
+  const matches = entries.filter(row => row?.id === id)
+  if (matches.length !== 1) fail('space_unavailable')
+  const entry = matches[0]
+  if (typeof entry.profileId !== 'string' || !entry.profileId.trim()) fail('profile_unverified')
+  if (entry.profileId !== profileId) fail('profile_mismatch')
+  return entry
+}
+async function boundIdentity(page, platform, binding) {
+  await page.goto(accountEntries[platform], { timeout: 15000 })
+  const identity = await inspectAccount(page, platform)
+  if (identity?.error) fail(identity.error)
+  if (!safeText(identity?.name,128) || !identity.name.trim()) fail('account_unverified')
+  if (identity.nativeType !== binding.nativeType || identity.nativeId !== binding.nativeId) fail('account_mismatch')
+  return identity
+}
+
 async function run() {
-  const job = await jobInput(), {platform,mode,works,account,interactive,taskSpaceId} = job
-  const binding = createHash('sha256').update(JSON.stringify([platform,mode,account,works.map(w=>[w.workId,w.id,w.title,w.platformTitle,w.body,w.url])])).digest('hex').slice(0,24)
+  const job = await jobInput(), {platform,mode,works,account,interactive,taskSpaceId,accountBinding} = job
+  const scope = [platform,mode,account,works.map(w=>[w.workId,w.id,w.title,w.platformTitle,w.body,w.url])]
+  if (accountBinding) scope.push(accountBinding)
+  const binding = createHash('sha256').update(JSON.stringify(scope)).digest('hex').slice(0,24)
   const prefix = `工作台流量 ${platform} ${binding} `
+  if (accountBinding) await requireProfile(accountBinding.profileId)
   let space
   if (taskSpaceId) {
-    const entry = (await listTaskSpaces()).find(s=>s.id===taskSpaceId)
+    const entry = accountBinding ? await spaceEntry(taskSpaceId, accountBinding.profileId) : (await listTaskSpaces()).find(s=>s.id===taskSpaceId)
     if (!entry?.name.startsWith(prefix) || entry.ownership !== 'agentDelegatedToUser') fail('invalid_resume')
     space = await takeOverTaskSpace(taskSpaceId)
-  } else space = await taskSpace(prefix + randomUUID())
-  let handedOff=false, readFailed=false, follower, followerError
+  } else space = accountBinding ? await taskSpace(prefix + randomUUID(), { profileId: accountBinding.profileId }) : await taskSpace(prefix + randomUUID())
+  let handedOff=false, readFailed=false, follower, followerError, observed, rechecking=false, cleanupAllowed=!accountBinding
+  const identityFields = () => accountBinding ? { accountBinding, accountId: accountBinding.nativeId,
+    ...(job.sourceAccount && { sourceAccount: job.sourceAccount }), observedAccount: observed.name } : {}
+  const checkProfile = async () => {
+    cleanupAllowed = false
+    if (!Number.isSafeInteger(space?.spaceId) || space.spaceId < 1 || (taskSpaceId && space.spaceId !== taskSpaceId)) fail('space_unavailable')
+    const entry = await spaceEntry(space.spaceId, accountBinding.profileId)
+    if (entry.ownership !== 'agent' || !entry.name?.startsWith(prefix)) fail('invalid_resume')
+    cleanupAllowed = true
+  }
+  const verifyAfter = async () => {
+    if (!accountBinding) return
+    rechecking = true
+    await checkProfile()
+    // Do not navigate or inspect the collector's Page while it may hold detail/list state.
+    const identityPage = await space.newPage()
+    let verificationFailed = false
+    try { await boundIdentity(identityPage, platform, accountBinding) }
+    catch (e) {
+      verificationFailed = true
+      if (safeReason(e) === 'login_required') fail('account_unverified')
+      throw e
+    } finally {
+      try { await identityPage.close() } catch (e) { if (!verificationFailed) throw e }
+    }
+  }
   try {
-    if (taskSpaceId && !(await space.pages()).some(p=>p.label==='p1')) fail('resume_page_missing')
+    if (accountBinding) await checkProfile()
+    if ((taskSpaceId || accountBinding) && !(await space.pages()).some(p=>p.label==='p1')) fail('resume_page_missing')
     const page = space.page('p1')
+    if (accountBinding) observed = await boundIdentity(page, platform, accountBinding)
+    const readerAccount = observed?.name ?? account
     let reply
     if (mode === 'followers' || job.collectFollowers === true) {
       try {
         const read = ['douyin','xhs'].includes(platform) ? (await import('./traffic-domestic.mjs')).readDomesticFollowers :
           (await import('./traffic-followers-other.mjs')).readOtherFollowers
-        follower = await read(page, { platform, account })
+        follower = await read(page, { platform, account: readerAccount })
         if (!follower) fail('followers_unavailable')
-        if (follower.account !== account) fail('account_mismatch')
+        if (follower.account !== readerAccount || (accountBinding && follower.accountId != null && follower.accountId !== accountBinding.nativeId)) fail('account_mismatch')
+        if (accountBinding) follower = { ...follower, account, accountId: accountBinding.nativeId, observedAccount: readerAccount }
       } catch (e) {
-        if (mode === 'followers') throw e
+        if (mode === 'followers' || (accountBinding && /account|owner|identity/.test(safeReason(e)))) throw e
         follower = null
         followerError = safeReason(e)
       }
     }
-    if (mode === 'followers') reply = { account: follower.account, accountId: follower.accountId, rows: [], complete: true }
-    else if (domestic.has(platform)) reply = await (await import('./traffic-domestic.mjs')).readDomestic(page,{platform,mode,works,account})
-    else if (platform==='stickers') reply = await (await import('./sticker-albums.mjs')).readStickerTraffic(page,{account})
-    else reply = await (await import('./traffic-other.mjs')).readOther(page,{platform,account,works})
-    if (reply.account !== account) fail('account_mismatch')
+    if (mode === 'followers') reply = { account: readerAccount, accountId: follower.accountId, rows: [], complete: true }
+    else if (domestic.has(platform)) reply = await (await import('./traffic-domestic.mjs')).readDomestic(page,{platform,mode,works,account:readerAccount})
+    else if (platform==='stickers') reply = await (await import('./sticker-albums.mjs')).readStickerTraffic(page,{account:readerAccount})
+    else reply = await (await import('./traffic-other.mjs')).readOther(page,{platform,account:readerAccount,works})
+    if (reply.account !== readerAccount || (accountBinding && reply.accountId != null && reply.accountId !== accountBinding.nativeId)) fail('account_mismatch')
     if (!Array.isArray(reply.rows) || typeof reply.complete !== 'boolean') fail('unverified_result')
     const all = reply.rows.map(r=>sanitizeRow(r,platform)), skipped=[], selected=new Set()
     const nativeSkips = new Map((reply.skipped || []).map(s=>[s.workId,safeReason(s.reason)]))
@@ -205,7 +274,8 @@ async function run() {
       follower = null
       followerError = 'account_changed'
     }
-    return {status:'ok',platform,platformName:platforms[platform][0],account,...(reply.accountId && {accountId:reply.accountId}),complete:reply.complete,
+    await verifyAfter()
+    return {status:'ok',platform,platformName:platforms[platform][0],account,...(reply.accountId && {accountId:reply.accountId}),...identityFields(),complete:reply.complete,
       ...(follower && { follower }), ...(followerError && { followerError }),
       rows:mode==='account'?all:[...selected],skipped,...(reply.reason && {reason:safeReason(reply.reason)})}
   } catch(e) {
@@ -213,7 +283,10 @@ async function run() {
     const reason = safeReason(e)
     if (reason !== 'login_required') {
       // A work-list or detail failure can follow a separately verified account read.
-      if (follower && !/account|owner|identity/.test(reason)) return {status:'error',reason,platform,account,follower}
+      if (follower && !rechecking && !/account|owner|identity|profile|space/.test(reason)) {
+        await verifyAfter()
+        return {status:'error',reason,platform,account,...identityFields(),follower}
+      }
       throw e
     }
     if (!interactive) return {status:'login_required'}
@@ -221,7 +294,7 @@ async function run() {
     handedOff=true
     return {status:'awaiting_login',taskSpaceId:space.spaceId,pageLabel:'p1'}
   } finally {
-    if (!handedOff) {
+    if (!handedOff && cleanupAllowed) {
       try { await space.finish({keep:[]}) } catch (cleanupError) { if (!readFailed) throw cleanupError }
     }
   }

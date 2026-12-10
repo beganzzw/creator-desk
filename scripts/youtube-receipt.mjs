@@ -1,33 +1,40 @@
 // Run with ego-browser nodejs -e "await import(moduleUrl)". The URL takes task and desk.
+import { receiptBinding, checkReceiptIdentity, receiptAccountIdentity, verifyReceiptProfile, verifyReceiptSpace, ReceiptProfileUnavailable } from './published-receipt.mjs'
 const studio = 'https://studio.youtube.com'
 const unavailable = { outcome: 'unavailable' }
 const scanBudgetMs = 55_000
 const maxListPages = 3
 
-async function readTask(params) {
-  const id = params.get('task')
-  const address = params.get('desk')
-  const port = address?.match(/^http:\/\/127\.0\.0\.1:(\d+)\/?$/)?.[1]
-  if (!/^task-[\da-f]+$/i.test(id || '') || !Number(port)) return
-  const response = await fetch(new URL(`/api/agent/tasks/${id}`, address), {
-    method: 'GET', redirect: 'error', signal: AbortSignal.timeout(3000),
-  })
-  if (!response.ok) return
-  const { task } = await response.json()
-  if (task?.id !== id || task.platform !== 'youtube' || task.status !== 'awaiting_user') return
-  const materials = task.result?.preparedMaterials ?? task.details?.materials
-  if (typeof materials?.title !== 'string' || !materials.title.trim() || typeof materials.body !== 'string') return
+export function parseYoutubeTask(task, id = task?.id) {
+  if (!/^task-[\da-f]+$/i.test(id || '') || task?.id !== id || task.platform !== 'youtube' || task.status !== 'awaiting_user') return unavailable
+  const materials = task.result?.preparedMaterials ?? task.result?.receiptMaterials ?? task.details?.materials
+  if (typeof materials?.title !== 'string' || !materials.title.trim() || typeof materials.body !== 'string') return unavailable
+  let accountBinding
+  try { accountBinding = receiptBinding(task) } catch { return { outcome: 'unavailable', reason: 'binding_unverified' } }
   const channel = task.details?.channel
-  const expectedAccounts = [task.result?.expectedAccount, channel?.account,
+  const expectedAccounts = accountBinding ? [] : [task.result?.expectedAccount, channel?.account,
     task.mode === 'receipt' ? channel?.configuredAccount?.trim() : ''].filter(Boolean)
   const binding = task.result?.botBinding
   const videoId = task.result?.checkpoint?.videoId
-  if (binding && (!/^UC[\w-]{22}$/.test(binding.channelId) || !/^[\w-]{11}$/.test(videoId))) return
-  return { id, title: materials.title, expectedAccounts, channelId: binding?.channelId, videoId }
+  if (binding && (!/^UC[\w-]{22}$/.test(binding.channelId) || !/^[\w-]{11}$/.test(videoId))) return unavailable
+  if (accountBinding && binding && binding.channelId !== accountBinding.nativeId) return { outcome: 'account_mismatch' }
+  if (binding && task.result?.checkpoint?.channelId && task.result.checkpoint.channelId !== binding.channelId) return { outcome: 'account_mismatch' }
+  return { context: { id, title: materials.title, expectedAccounts, channelId: accountBinding?.nativeId || binding?.channelId,
+    videoId: binding ? videoId : undefined, accountBinding } }
+}
+
+async function readTask(params, fetchTask) {
+  const id = params.get('task'), address = params.get('desk')
+  const port = address?.match(/^http:\/\/127\.0\.0\.1:(\d{1,5})\/?$/)?.[1]
+  if (!/^task-[\da-f]+$/i.test(id || '') || !port || Number(port) < 1 || Number(port) > 65535 || params.getAll('task').length !== 1 || params.getAll('desk').length !== 1) return unavailable
+  const response = await fetchTask(new URL(`/api/agent/tasks/${id}`, address), {
+    method: 'GET', redirect: 'error', signal: AbortSignal.timeout(3000),
+  })
+  return response.ok ? parseYoutubeTask((await response.json())?.task, id) : unavailable
 }
 
 // Serialized into Page.evaluate. Every listing action is bound to its current channel and rows.
-function inspectStudio({ studio, path, title, expectedAccounts, channelId, videoId, advance, after }) {
+export function inspectStudio({ studio, path, title, expectedAccounts, channelId, videoId, advance, after }) {
   const route = location.pathname.replace(/\/$/, '')
   if (/^\/sorry(?:\/|$)/.test(route)) return { outcome: 'unavailable' }
   if (location.origin === 'https://accounts.google.com') return { outcome: 'login' }
@@ -131,8 +138,7 @@ async function bounded(promise, ms) {
   } finally { clearTimeout(timer) }
 }
 
-async function browse(page, task) {
-  const deadline = Date.now() + scanBudgetMs
+async function browse(page, task, deadline) {
   const remaining = () => Math.max(1, deadline - Date.now())
   async function goto(path) {
     const timeout = Math.min(15_000, remaining())
@@ -155,16 +161,14 @@ async function browse(page, task) {
   const root = await observe({ channelId: task.channelId }, sample => sample &&
     (!task.channelId || sample.channelId !== task.channelId || sample.account))
   if (!root || root.outcome) return root ?? unavailable
-  if (task.channelId) {
-    if (root.channelId !== task.channelId) return { outcome: 'account_mismatch' }
-    return readDetail(task.videoId, root.account)
-  }
+  if (task.channelId && root.channelId !== task.channelId) return { outcome: 'account_mismatch' }
+  if (task.videoId) return readDetail(task.videoId, root.account)
   let account
   const matches = new Map()
   for (const tab of ['upload', 'short']) {
     const path = `/channel/${root.channelId}/videos/${tab}`
     await goto(path)
-    const expectedAccounts = account ? [...task.expectedAccounts, account] : task.expectedAccounts
+    const expectedAccounts = task.accountBinding ? [] : account ? [...task.expectedAccounts, account] : task.expectedAccounts
     let after, complete = false
     const seen = new Set()
     for (let i = 0; i < maxListPages; i++) {
@@ -187,7 +191,7 @@ async function browse(page, task) {
       if (view.end) { complete = true; break }
       if (i === maxListPages - 1) break
       after = view.signature
-      await evaluate({ path, title: task.title, expectedAccounts: [...expectedAccounts, account], advance: after })
+      await evaluate({ path, title: task.title, expectedAccounts: task.accountBinding ? [] : [...expectedAccounts, account], advance: after })
     }
     if (!complete) return unavailable
   }
@@ -214,7 +218,11 @@ async function browse(page, task) {
       const url = links.find(link => link.includes('/shorts/')) || links[0]
       const match = title ? '标题完全匹配' : '与上传时登记的草稿 ID 一致'
       const evidence = `YouTube Studio 作品详情：频道 ${account}（${root.channelId}），作品 ID ${videoId} ${match}，公开，平台发布时间 ${publishedAt.replace('T', ' ')}（北京时间）。`
-      return { receipt: { status: 'published', submittedAt: publishedAt.slice(0, 16), account, channelId: root.channelId, videoId, ...(url && { url }), evidence } }
+      const identity = { nativeType: 'youtube.channel', nativeId: root.channelId }
+      const failure = checkReceiptIdentity(task.accountBinding, identity)
+      if (failure) return failure
+      return { receipt: { status: 'published', submittedAt: publishedAt.slice(0, 16), account, channelId: root.channelId, videoId, ...(url && { url }), evidence,
+        ...(task.accountBinding && { accountIdentity: receiptAccountIdentity(task.accountBinding, identity) }) } }
     }
     if (detail.privacy === 'VIDEO_PRIVACY_SCHEDULED') return hint === 'draft' || detail.isDraft ? unavailable : { outcome: 'scheduled' }
     if (detail.isDraft) return hint === 'scheduled' ? unavailable : { outcome: 'draft' }
@@ -244,20 +252,35 @@ function publicLink(value, id) {
   return url.pathname === '/watch' && url.search === `?v=${id}` ? value : ''
 }
 
-async function run() {
+export async function runYoutubeReceipt(params, { fetch: fetchTask = globalThis.fetch, taskSpace: openSpace = globalThis.taskSpace,
+  profiles: listProfiles = globalThis.profiles, listTaskSpaces: listSpaces = globalThis.listTaskSpaces, timeoutMs = scanBudgetMs } = {}) {
+  const budget = Number.isFinite(timeoutMs) ? Math.min(scanBudgetMs, Math.max(10, timeoutMs)) : scanBudgetMs
+  const deadline = Date.now() + budget, cleanupMs = Math.min(2500, Math.floor(budget / 10)), workDeadline = deadline - cleanupMs
+  const call = (operation, cap = 3000) => bounded(Promise.resolve().then(operation), Math.max(1, Math.min(cap, workDeadline - Date.now())))
+  let opening, space, result
   try {
-    const task = await readTask(new URL(import.meta.url).searchParams)
-    if (!task) return unavailable
-    const opening = taskSpace(`YouTube receipt ${task.id} ${Date.now()}`)
-    let space
-    try {
-      space = await bounded(opening, 3000)
-      return await browse(space.page('p1'), task)
-    } finally {
-      if (space) await bounded(space.finish({ keep: [] }), 2500)
-      else void opening.then(lateSpace => lateSpace.finish({ keep: [] })).catch(() => {})
-    }
-  } catch { return unavailable }
+    const parsed = await call(() => readTask(params, fetchTask))
+    if (!parsed.context) return parsed
+    const task = parsed.context
+    await call(() => verifyReceiptProfile(task.accountBinding, listProfiles)).catch(error => { throw task.accountBinding ? new ReceiptProfileUnavailable() : error })
+    space = await call(() => {
+      opening = Promise.resolve().then(() => task.accountBinding ? openSpace(`YouTube receipt ${task.id} ${crypto.randomUUID()}`, { profileId: task.accountBinding.profileId }) : openSpace(`YouTube receipt ${task.id} ${Date.now()}`))
+      return opening
+    }).catch(error => { throw task.accountBinding ? new ReceiptProfileUnavailable() : error })
+    await call(() => verifyReceiptSpace(task.accountBinding, space, listSpaces)).catch(error => { throw task.accountBinding ? new ReceiptProfileUnavailable() : error })
+    result = await bounded(browse(space.page('p1'), task, workDeadline), Math.max(1, workDeadline - Date.now()))
+    await call(() => verifyReceiptSpace(task.accountBinding, space, listSpaces)).catch(error => { throw task.accountBinding ? new ReceiptProfileUnavailable() : error })
+  } catch (error) {
+    result = error instanceof ReceiptProfileUnavailable ? { outcome: 'unavailable', reason: 'profile_unavailable' } : unavailable
+  } finally {
+    if (space) {
+      try { await bounded(Promise.resolve().then(() => space.finish({ keep: [] })), Math.max(1, Math.min(cleanupMs, deadline - Date.now()))) }
+      catch { result = unavailable }
+    } else if (opening) void opening.then(lateSpace => lateSpace.finish({ keep: [] })).catch(() => {})
+  }
+  return result ?? unavailable
 }
 
-console.log('YOUTUBE_RECEIPT_JSON=' + JSON.stringify(await run()))
+if (new URL(import.meta.url).searchParams.has('task')) {
+  console.log('YOUTUBE_RECEIPT_JSON=' + JSON.stringify(await runYoutubeReceipt(new URL(import.meta.url).searchParams)))
+}

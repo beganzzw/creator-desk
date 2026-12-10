@@ -80,20 +80,29 @@ test('a cancelled native read cannot write a receipt or diagnostic after the nex
   } finally { f.close() }
 })
 
-test('native timeouts record a bounded reason and release their slot without accepting a late receipt', async () => {
+test('native recovery timeouts free the slot and reject late receipts after another task starts', async () => {
   let callback, commits = 0
-  const f = fixture({ receiptTimeoutMs: 20,
+  const f = fixture({ receiptTimeoutMs: 30,
     readPublished(_task, _address, done) { callback = done; return { kill() { setImmediate(() => done(null)) } } },
     commitReceipt() { commits++ },
   })
   try {
-    f.insert('task-abc', 'wechat'); f.runner.start()
-    await until(() => f.runner.activeTaskId() === null)
-    callback({ receipt: { status: 'published' } })
+    f.insert('task-abc', 'wechat')
+    f.db.prepare("UPDATE agent_tasks SET result_json = json_set(result_json, '$.receiptRecovery', json('true'), '$.manualPublished', json('true'), '$.receiptMaterials', json(?)) WHERE id = ?")
+      .run(JSON.stringify({ title: '合成已发作品', body: '合成核对正文' }), 'task-abc')
+    f.insert('task-def', 'channels')
+    f.runner.start()
+    await until(() => f.runner.checkingReceipt('task-def'))
+    const saved = f.result()
+    callback({ receipt: { status: 'published', account: '合成账号' } })
     assert.equal(commits, 0)
-    const last = f.result().receiptChecks.at(-1)
-    assert.equal(last.outcome, 'timeout')
-    assert.equal(last.reader, 'native-wechat')
-    assert.match(f.result().message, /核对超时/)
+    assert.deepEqual(f.result(), saved)
+    assert.equal(f.runner.activeTaskId(), 'task-def')
+    assert.equal(saved.receiptRecovery, true)
+    assert.equal(saved.manualPublished, true)
+    assert.deepEqual(saved.receiptMaterials, { title: '合成已发作品', body: '合成核对正文' })
+    assert.equal(saved.receiptChecks.at(-1).outcome, 'timeout')
+    assert.equal(saved.receiptChecks.at(-1).reader, 'native-wechat')
+    assert.match(saved.message, /核对超时/)
   } finally { f.close() }
 })

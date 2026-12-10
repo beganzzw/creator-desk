@@ -295,7 +295,7 @@ function PublishHelp({ dialog: { workId, platformId }, request, setDialog }) {
 }
 
 function AccountsDialog({ dialog, setDialog, request, refresh }) {
-  const { catalog, platform: platformInfo } = useDesk()
+  const { catalog, platform: platformInfo, when } = useDesk()
   const initial = dialog.platform || catalog.platforms[0]?.id || ''
   const [platformId, setPlatformId] = useState(initial)
   const [state, setState] = useState(null)
@@ -304,36 +304,75 @@ function AccountsDialog({ dialog, setDialog, request, refresh }) {
   const [canonical, setCanonical] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [accountsError, setAccountsError] = useState('')
+  const [accountsAttempt, retryAccounts] = useState(0)
+  const [profiles, setProfiles] = useState(null)
+  const [profilesError, setProfilesError] = useState('')
+  const [profilesAttempt, retryProfiles] = useState(0)
+  const [profileChoices, setProfileChoices] = useState({})
+  const pending = useRef(false)
+  const mounted = useRef(false)
+  const accountsRead = useRef(null)
 
-  useEffect(() => { if (dialog.platform) setPlatformId(dialog.platform) }, [dialog.platform])
   useEffect(() => {
-    let current = true
-    request('/api/accounts').then(data => { if (current) setState(data) }).catch(e => { if (current) setError(e.message) })
-    return () => { current = false }
-  }, [request])
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+  useEffect(() => { if (dialog.platform && !pending.current) setPlatformId(dialog.platform) }, [dialog.platform])
+  useEffect(() => {
+    const controller = new AbortController()
+    accountsRead.current = controller
+    setAccountsError('')
+    request('/api/accounts', undefined, controller.signal).then(data => {
+      if (!controller.signal.aborted) setState(data)
+    }).catch(e => { if (!controller.signal.aborted) setAccountsError(e.message) })
+    return () => controller.abort()
+  }, [request, accountsAttempt])
+  useEffect(() => {
+    const controller = new AbortController()
+    setProfilesError('')
+    setProfiles(null)
+    request('/api/browser/profiles', undefined, controller.signal).then(data => {
+      if (controller.signal.aborted) return
+      if (data.error) throw new Error(data.error)
+      setProfiles(data.profiles ?? [])
+    }).catch(e => { if (!controller.signal.aborted) setProfilesError(e.message) })
+    return () => controller.abort()
+  }, [request, profilesAttempt])
 
   const rows = (state?.accounts ?? []).filter(row => row.platform === platformId)
   const groups = new Map()
   for (const row of rows) {
-    const group = groups.get(row.canonical) ?? { canonical: row.canonical, aliases: [] }
+    const name = row.canonical || row.account
+    const group = groups.get(name) ?? { canonical: name, aliases: [], binding: null }
     group.aliases.push(row)
-    groups.set(row.canonical, group)
+    group.binding ||= row.binding ?? (state?.bindings ?? []).find(binding => binding.platform === platformId && binding.account === name)
+    groups.set(name, group)
   }
+  const supported = state?.supportedPlatforms?.includes(platformId)
   const options = selected.size > 0 ? [...selected] : [...groups.keys()]
   const currentCanonical = options.includes(canonical) ? canonical : options[0] ?? ''
 
-  async function write(body) {
+  async function write(body, binding = false) {
+    if (pending.current) return
+    pending.current = true
+    accountsRead.current?.abort()
     setBusy(true)
     setError('')
     try {
-      const result = await request('/api/accounts', body)
+      const result = await request(binding ? '/api/accounts/binding' : '/api/accounts', body)
+      if (result.accounts && mounted.current) setState(result.accounts)
       if (result.catalog) await refresh({ saved: result.catalog })
-      if (result.accounts) setState(result.accounts)
-      setAccount('')
-      setSelected(new Set())
-      setCanonical('')
-    } catch (e) { setError(e.message) }
-    finally { setBusy(false) }
+      if (!binding && mounted.current) {
+        setAccount('')
+        setSelected(new Set())
+        setCanonical('')
+      }
+    } catch (e) { if (mounted.current) setError(e.message) }
+    finally {
+      pending.current = false
+      if (mounted.current) setBusy(false)
+    }
   }
 
   function toggle(value) {
@@ -344,20 +383,23 @@ function AccountsDialog({ dialog, setDialog, request, refresh }) {
       return next
     })
   }
+  const close = () => { if (!pending.current) setDialog(dialog.returnEnqueue ?? null) }
 
-  return <Modal id="accounts" titleId="accounts-title" className="dialog-lg" setDialog={setDialog}>
+  return <Modal id="accounts" titleId="accounts-title" className="dialog-lg" setDialog={close}>
     <form onSubmit={event => { event.preventDefault(); if (account.trim()) void write({ action: 'add', platform: platformId, account }) }}>
       <DialogHeader id="accounts" titleId="accounts-title" title="账号管理" closeLabel="关闭账号管理">
         {platformInfo(platformId)?.name ?? platformId}
       </DialogHeader>
-      <div className="dialog-body accounts-body fields">
+      <div className="dialog-body accounts-body fields" aria-busy={busy}>
         <label className="wide">平台<FilterSelect name="platform" label="平台" choices={catalog.platforms.map(item => [item.id, item.name])}
-          filter={{ platform: platformId }} setFilter={next => {
+          disabled={busy} menuClassName="account-profile-menu" filter={{ platform: platformId }} setFilter={next => {
+            if (pending.current) return
             setPlatformId(next.platform)
             setSelected(new Set())
             setCanonical('')
+            setError('')
           }} /></label>
-        <label className="wide accounts-add">账号名称
+        <label className="wide accounts-add">目标账号名称
           <span className="accounts-add-row">
             <input maxLength={128} value={account} disabled={busy}
               onChange={event => setAccount(event.target.value)} />
@@ -365,26 +407,58 @@ function AccountsDialog({ dialog, setDialog, request, refresh }) {
           </span>
         </label>
         <FormError message={error} />
-        {groups.size === 0 ? <p className="empty-state">这个平台还没有账号记录。</p> : <div className="accounts-groups">
-          {[...groups.values()].map(group => <section className="accounts-group" key={group.canonical}>
-            <h3>{group.canonical}<small>{group.aliases.length} 个名称</small></h3>
-            <ul>{group.aliases.map(row => <li key={`${row.platform}:${row.account}`}>
-              <label className="account-choice">
-                <input type="checkbox" checked={selected.has(row.account)} disabled={busy} onChange={() => toggle(row.account)} />
-                <span>{row.account}</span>
-              </label>
-              <span className="work-sub">{row.sources.join(' · ') || (row.registered ? '手动登记' : '已发现')}</span>
-              {row.account !== row.canonical && <Action className="text-button" disabled={busy}
-                onClick={() => write({ action: 'reset', platform: platformId, account: row.account })}>恢复默认</Action>}
-            </li>)}
-            </ul>
-          </section>)}
+        {accountsError && <div className="wide account-load-error"><FormError message={accountsError} />
+          <Action disabled={busy} onClick={() => retryAccounts(value => value + 1)}>重试读取账号</Action>
         </div>}
+        {profilesError && <div className="wide account-load-error"><FormError message={profilesError} />
+          <Action disabled={busy} onClick={() => retryProfiles(value => value + 1)}>重试读取登录环境</Action>
+        </div>}
+        {!state && !accountsError && <p className="wide" role="status">正在读取账号…</p>}
+        {state && (groups.size === 0 ? <p className="empty-state">这个平台还没有账号记录。</p> : <div className="accounts-groups wide">
+          {[...groups.values()].map(group => {
+            const binding = group.binding
+            const key = JSON.stringify([platformId, group.canonical])
+            const profileId = profileChoices[key] ?? binding?.profileId ?? ''
+            const profileAvailable = profiles?.some(profile => profile.id === profileId)
+            return <section className="accounts-group" key={key} aria-label={`目标账号 ${group.canonical}`}>
+              <h3>目标账号 · {group.canonical}<small>{group.aliases.length} 个名称</small></h3>
+              <ul>{group.aliases.map(row => <li key={`${row.platform}:${row.account}`}>
+                <label className="account-choice">
+                  <input type="checkbox" checked={selected.has(row.account)} disabled={busy} onChange={() => toggle(row.account)} />
+                  <span>{row.account}</span>
+                </label>
+                <span className="work-sub">{(row.sources ?? []).join(' · ') || (row.registered ? '手动登记' : '已发现')}</span>
+                {row.account !== row.canonical && <Action className="text-button" disabled={busy}
+                  onClick={() => write({ action: 'reset', platform: platformId, account: row.account })}>恢复默认</Action>}
+              </li>)}</ul>
+              <dl className="account-binding-data">
+                <div><dt>登录环境</dt><dd>{binding ? binding.profileName || '名称未记录' : '未绑定'}</dd></div>
+                <div><dt>实读账号</dt><dd>{binding ? binding.displayName || binding.account : '未核验'}</dd></div>
+                {binding?.verifiedAt && <div><dt>核验时间</dt><dd><time dateTime={binding.verifiedAt}>{when(binding.verifiedAt)}</time></dd></div>}
+              </dl>
+              {binding && <details className="account-native-details"><summary>账号资料</summary>
+                <dl className="account-binding-data"><div><dt>平台账号 ID</dt><dd>{binding.nativeId}</dd></div></dl>
+              </details>}
+              {supported && <div className="account-binding-actions">
+                <label>登录环境<FilterSelect name="profile" label={`${group.canonical}的登录环境`}
+                  choices={[[ '', profiles?.length === 0 ? '无可用登录环境' : '未选择登录环境' ], ...(profiles ?? []).map(profile => [profile.id, profile.name || '未命名登录环境'])]}
+                  disabled={busy || !profiles?.length} filter={{ profile: profileAvailable ? profileId : '' }}
+                  setFilter={next => setProfileChoices(current => ({ ...current, [key]: next.profile }))} menuClassName="account-profile-menu" /></label>
+                <Action className="btn btn-primary" disabled={busy || !profileAvailable}
+                  onClick={() => write({ platform: platformId, account: group.canonical, profileId, expectedRevision: binding?.revision ?? null }, true)}>
+                  {busy ? '处理中…' : binding ? '重新核对绑定' : '核对并绑定'}
+                </Action>
+                {binding && <Action className="btn btn-pill" disabled={busy}
+                  onClick={() => write({ action: 'unbind', platform: platformId, account: group.canonical, expectedRevision: binding.revision }, true)}>解除绑定</Action>}
+              </div>}
+            </section>
+          })}
+        </div>)}
       </div>
       <footer className="dialog-footer">
-        <Cancel id="accounts">关闭</Cancel>
+        <Cancel id="accounts">{dialog.returnEnqueue ? '返回交接' : '关闭'}</Cancel>
         {options.length > 0 && <label className="accounts-merge">统一为
-          <FilterSelect name="canonical" label="统一为" choices={options.map(value => [value, value])}
+          <FilterSelect name="canonical" label="统一为" choices={options.map(value => [value, value])} disabled={busy} menuClassName="account-profile-menu"
             filter={{ canonical: currentCanonical }} setFilter={next => setCanonical(next.canonical)} />
         </label>}
         {options.length > 0 && <Action className="btn btn-primary" disabled={busy || selected.size < 2 || !currentCanonical}
@@ -446,7 +520,7 @@ export default function Dialogs({ dialog, setDialog, refresh, reportError, actio
     case 'handoff': content = work && <HandoffDialog work={work} dialog={dialog} request={request} setDialog={setDialog} />; break
     case 'handoff-bots': content = <HandoffBotDialog request={request} setDialog={setDialog} />; break
     case 'model':
-      if (task && (task.status === 'awaiting_login' || (task.status === 'queued' && task.autoStart !== true))) {
+      if (task && (task.status === 'awaiting_login' || task.canResume === true || (task.status === 'queued' && task.autoStart !== true))) {
         content = <ModelDialog task={task} {...props} />
       }
       break

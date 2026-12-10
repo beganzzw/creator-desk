@@ -1,24 +1,61 @@
 ---
 name: creator-desk-agent
-description: 处理本机「洞察」工作台的待发任务。用 ego-browser 填好发布页，交还给用户提交，随后在独立页面核对平台回执。
+description: 连接本地「洞察」工作台（http://127.0.0.1:8789）的 Agent 待发任务队列，读取待发作品的成片、封面、标题、正文与话题，调用 ego-browser 自动填好各平台发布页（含封面、AI 生成声明、合集等复杂表单）并回读核对，停在最终「发布」按钮前交给用户确认；用户发完后自动核对公开页并回写回执。触发：处理工作台待发任务、跑一下 Agent 任务队列、帮我把工作台里的作品自动填好、检查待发队列、回写工作台回执。
 ---
 
-# 洞察工作台 Agent
+# 洞察 · Agent 自动发布准备
 
-使用本技能同目录的 `scripts/desk_queue.mjs` 读写任务。工作台启动的会话会设置 `CREATOR_DESK_SKILL_DIR` 和 `CREATOR_DESK_URL`。手动会话中按实际加载的 `SKILL.md` 所在目录定位脚本，在作品工作区运行 `creator-desk start --no-open` 可启动服务。
+本技能用于让本地 Agent 对接 `D:\自媒体\自媒体工作台` 的任务队列（默认 `http://127.0.0.1:8789`），通过 `ego-browser` 把用户在工作台勾选的待发作品逐平台自动填好。
+
+工作台导航「Bot」打开统一的 Bot 工作台（旧入口为 Agent 队列，`#agent` 链接仍可用）。本技能处理其中的发布准备与回执任务；素材质检和其他 Bot 的交接任务保留各自执行与验收流程。
+
+## 安全红线（必须遵守）
+
+1. **绝不代点最终「发布 / 发表 / 投稿 / Publish」按钮**（除非用户在当前轮对话里明确逐条书面要求代点发布）。默认动作永远停在「全部填完、回读无误、等你点发布」。
+2. **绝不重复提交**：接单前先核对 `details.blocked` 字段和平台作品管理页，若已有同标题已发布/审核中记录，立刻停止并回报用户。
+3. **登录与人工验证由用户完成**：通过 `ego-browser` 复用用户本机登录态。任何阶段遇到平台登录、扫码、二次验证或验证码，按下文「等待登录与继续」交还浏览器并结束本次会话。
+4. **绝不编造发布时间或链接**：回写回执时，时间、状态与公开链接必须来自平台页面实际读取到的内容。
+
+## 指定账号与登录环境
+
+任务含 `result.accountProtocol=1` 时，`result.accountBinding` 是接单时冻结的真实账号与 Ego Lite Profile，不随账号管理后续修改而改变。新协议记录不完整、环境不存在、原空间不属于该 Profile 或原生账号 ID 不符时停止；不得退回默认环境，也不重新绑定原任务。
+
+- 准备前工作台已按明确的 `profileId` 创建并核对 `result.taskSpaceId / result.pageLabel`。先重新 show，沿用这一个空间进入上传入口，不能另建空间。首次选文件前，YouTube 继续用 `checkpoint --channel`；其他平台用 `checkpoint-page <taskId> --space <空间ID> --page <实际上传页标签>`。服务端重新核对空间和原生账号身份，成功后才能选文件。
+- 交接顺序：指定账号任务保持原空间处于 Agent 控制，先调用 CLI `await-login` 或 `await-user`，由服务端核验后交还。CLI 成功即结束，不提前调用 `handOff()`，也不在成功后重复交还。已经交还时无法枚举原页签，须在用户从工作台继续后恢复。
+- 继续原页时保留同一个 Profile、空间、作品和上传；不能用新上传解决原页丢失。交还前再核对实际账号。服务器拒绝其他空间的交接及未经核实的完成状态。
+- 回执在 `taskSpace('receipt <taskId>', {profileId: result.accountBinding.profileId})` 的独立只读空间进行。读取实际原生身份，不能用昵称、作品 ID 或当前账号表替代。`complete` 附 `--native-type <实读身份类型> --native-id <实读账号ID> --profile-id <实际环境ID>`。原生 ID 相同的昵称变更可以接受，昵称相同而 ID 不同必须停止。
+- 没有新协议标记的旧任务沿用原有记录，不补当前绑定、不迁移原页。手工登记不能代替新协议任务的核对完成。
+
+这套约束保护任务选择、交接和回执；通用浏览器工具本身仍可访问其他空间，执行者必须遵守任务授权范围。
+
+## 配套 CLI 脚本
+
+所有队列读写使用本技能自带脚本（零依赖，需 Node.js 24，可通过环境变量 `CREATOR_DESK_URL` 覆盖地址）：
 
 ```powershell
-$skillDir = $env:CREATOR_DESK_SKILL_DIR
-if (!$skillDir) { $skillDir = Read-Host '输入当前 SKILL.md 所在目录的完整路径' }
-$cli = Join-Path $skillDir 'scripts/desk_queue.mjs'
+$cli = "D:/自媒体/.pi/skills/creator-desk-agent/scripts/desk_queue.mjs"
+node $cli list --active          # 查看待接单 / 填写中 / 待用户点发布的任务
+node $cli accounts --platform douyin --json  # 查看已核实的账号绑定及 binding ID
+node $cli show <taskId>          # 查看单条任务的完整素材、本地文件路径与文案
+node $cli claim <taskId> --message "开始在 ego-browser 中打开上传页"
+node $cli await-login <taskId> --space <spaceId> --page <label> --message "请在原页面完成扫码登录，然后回工作台继续"
+node $cli await-user <taskId> --space <spaceId> --page <label> --message "成片、双封面、文案与声明已填好，请核对后点发布"
+node $cli complete <taskId> --status published --time "2026-12-04T20:30" --url "https://..." --account "账号名"
+node $cli fail <taskId> --message "具体受阻原因"
 ```
 
-## 读取任务
+## 工作台自动启动的单任务会话
 
-- 自动会话执行 `node $cli show $env:CREATOR_DESK_TASK`。只处理分配的任务。`CREATOR_DESK_PHASE=receipt` 时直接进入回执核对。
-- 手动会话执行 `node $cli list --active`，用 `node $cli show <taskId>` 核对指定任务。根据用户要求可用 `enqueue --work <workId> --platforms <p1,p2>` 入队，对准备处理的 `queued` 任务执行 `claim <taskId>`。
-- 准备表单前确认任务为 `running`。读取 `details.blocked`、平台账号和作品管理页，已有发布或审核记录时停止。读取 `details.platform.upload`、`details.assets[].path`、`details.materials` 以及任务备注，确认素材齐全后执行下列发布前检查。
+工作台启动的 Pi 子进程会设置 `CREATOR_DESK_TASK`，值为本次分配的任务 ID。若 `CREATOR_DESK_PHASE=receipt`，直接按第 4 节核对回执后退出。其余自动会话只准备该任务的表单。先执行 `node $cli show <taskId>`，确认状态为 `running`，核对 `details.blocked` 和必需素材，并执行「发布前检查成片和公开文案」。收到取消或状态冲突就停止操作，最终发布由用户在平台页面完成。
 
+若 `result.resumeAfterLogin` 或 `result.resumeFromPage` 为 `true`，先按下一节恢复原页。首次执行才按第 2 节打开上传入口。填好并回读后，保留页面，用 `await-user` 回写并结束子进程。缺素材、平台报错、无法确认目标账号等一般失败，用 `fail` 写明平台、具体原因和用户下一步，然后退出。
+
+
+## 填表中断后的原页恢复
+
+超时、执行进程退出或服务重启后，已记录原页的任务可从工作台「继续原页」恢复。收到 `result.resumeFromPage=true` 时沿用 `taskSpaceId` 和 `pageLabel`，核对原页的实际状态后仅补缺项；不得再次选择已上传的成片，也不另建上传草稿。原页或上传状态不能确认时，保留页面并说明具体阻点。
+
+若用户已经在原页手动发表，应从工作台点击该任务的「核对已发」，由独立的 receipt 阶段读取账号、唯一作品和实际时间。prepare 阶段发现已有发表记录时停止填表，不能以“用户已发”为由绕过阶段权限自行 complete 或再次上传。公众平台服务规则、登录、验证码等仍由用户在原页确认。
 ## Pi 发布 Bot 的 YouTube 草稿交接
 
 任务有 `result.botBinding` 时，先核对当前 Studio 频道 ID。首次到达已核对的上传页面后，在选文件前执行 `node $cli checkpoint <taskId> --space <空间ID> --page <标签> --channel <频道ID>`。YouTube 显示作品 ID 后，立即用同一命令加 `--video <作品ID>` 更新记录，再继续填写。交还前确认登记的作品 ID 和当前页面一致。
@@ -33,20 +70,49 @@ $cli = Join-Path $skillDir 'scripts/desk_queue.mjs'
 2. **文案**。核对 `details.materials.title`、`body`、`topics` 和本次准备使用的首评。默认省略纯制作说明，例如「AI 画面演绎」「使用 AI 生成画面或配音」。若旧文案带有明确独立的制作说明，在本次平台填表时去掉该说明，保留已经确定的标题、正文含义、话题与史料出处。作品以 AI 为主题时保留相关内容。用户明确要求或平台明确规定公开标注时，按该次要求填写。
 3. **平台声明和回读**。根据素材事实和平台要求，填写发布页上独立的合成内容声明。填好后核对平台草稿预览、公开文案和声明状态。登录恢复时用最新任务素材重新核对，避免把已去掉的说明从旧草稿带回来。
 
-## 填写与交还
+## 等待登录与继续
 
-1. 阅读当前安装的 `ego-browser` 技能。首次执行时打开任务给出的上传入口。若 `result.resumeAfterLogin=true`，先用 `result.taskSpaceId` 取回原空间，定位 `result.pageLabel`，核对平台、账号、作品、已填字段和上传进度，按发布前检查结果更新旧草稿。
-2. 遇到登录、扫码或验证码时记录当前空间 ID 和原标签，执行 `await task.handOff()`。交还成功后用 `await-login <taskId> --space <spaceId> --page <label> --message "请在原页面完成验证，然后回工作台继续"` 回写并退出。
-3. 确认目标账号后，按平台要求补齐成片、封面、标题、正文、话题，以及用户指定的合集、可见范围和 AI 声明。等待已有上传或转码完成，逐项回读核对。无法确认账号、原页、素材或填写结果时，用 `fail <taskId> --message "具体原因"` 回写并退出。
-4. 保留页面并执行 `await task.handOff()`，用 `await-user <taskId> --space <spaceId> --page <label> --message "已核对的内容和待用户确认事项"` 回写。最终的发布、投稿、发表或预约发布均由用户操作。
+1. 指定账号的新协议任务先按上文「指定账号与登录环境」通过 CLI 回写，再由服务端交还；以下手动 `handOff` 顺序仅适用于旧任务。遇到平台登录或人工验证时，记录当前任务空间的 `task.spaceId`（正整数）与需要继续填写的原页 `page.label`。执行 `await task.handOff()`，保留空间及标签。交还成功后执行 `node $cli await-login <taskId> --space <spaceId> --page <label> --message "请在原浏览器页面完成登录或验证，然后回工作台点继续"`，让工作台显示 `awaiting_login`。立即结束本次子进程，由工作台在用户继续后启动下一次会话。交还失败用 `fail` 报告具体错误。
+2. 继续后的 `show` 返回 `result.resumeAfterLogin=true`。读取 `result.taskSpaceId`、`result.pageLabel` 和本机当前的 `ego-browser skill` 说明，按其接管步骤取回该空间，核对标签列表并定位记录的同一页。空间或标签丢失时，用 `fail` 说明哪个页面需要用户核对，停止操作。
+3. 先读取原页网址和页面快照。若仍需登录或验证，重复第 1 步。确认平台及当前账号与任务相符，再核对作品、已上传的视频、转码进度、封面和已填字段。上传或转码中就等待并回读，已完成的上传直接复用，但**若工作台最新的 `details.materials.title` / `body` / `topics` 与页面已填文字不一致（例如 YouTube Studio 暂停时已翻到后续步骤），必须回到对应表单页用按发布前检查准备的最新文案覆盖**，避免沿用旧草稿。各平台标题字数、期号尾标、封面比例与常见确认弹窗见 [各平台发布规范与字段速查](~/.pi/agent/skills/video-common/references/platform-specs.md)。无法判断是否为目标作品或账号时，用 `fail` 说明疑点并退出。全部核对完成后按第 3 节交还，停在最终发布前。
+
+## 手动对话执行流程
+
+### 1. 读取待办队列
+运行 `node $cli list --active --json`：
+- 若本地服务未启动，先提示用户或运行 `node D:/自媒体/自媒体工作台/server.mjs`。
+- 若队列为空，告知用户可先在 [洞察工作台](http://127.0.0.1:8789/#distribution) 点击作品行的「交接给 Bot」，选择 Pi 发布 Bot，再点击「选择发布平台」勾选待发平台，或直接在对话里指定作品与平台。先用 `node $cli accounts --json` 查看已绑定目标；再调用 `node $cli enqueue --work <workId> --platforms <p1,p2> --accounts <平台=bindingId,...>` 入队。未配置登录环境的平台可以沿用旧流程，不传该平台绑定。
+
+### 2. 接单并按平台自动填写
+对每条 `status === "queued"` 的任务：
+1. 调用 `node $cli claim <taskId>` 标记为「填写中」。
+2. 读取 `details` 中的完整素材：
+   - 上传入口：`details.platform.upload`
+   - 成片与封面本地绝对路径：`details.assets[].path`（按平台要求选 3:4 竖封面、4:3 或 16:9 横封面）
+   - 标题、正文、话题：`details.materials.title` / `body` / `topics`
+   - 用户额外备注：`task.note`（如合集名、AI 声明要求）
+3. 执行「发布前检查成片和公开文案」，再读本机的 `ego-browser skill`。首次准备时打开 `details.platform.upload`，恢复时按「等待登录与继续」定位原页：
+   - 遇到登录或人工验证，按「等待登录与继续」交还页面、回写并退出。
+   - 确认当前表单缺少成片后上传，等待平台转码和表单展开。
+   - 填入标题、正文与话题（如平台支持话题联想下拉，按平台规范点选或保留 `#话题`）。
+   - 上传并核对封面（抖音、视频号等需双封面时分别核对 3:4 与 4:3 裁切预览）。
+   - 根据 `task.note` 与作品事实核对「AI 生成内容声明」、合集和可见范围。
+   - 回读页面标题、正文、封面检测状态，并截图留证。
+
+### 3. 停在「发布」前交给用户确认
+- **不要点击最终发布按钮**。
+- 指定账号任务保持 Agent 控制，直接运行下一条 CLI 交还，由工作台核对后执行 `handOff`。旧任务通过 `ego-browser` 保留并交还填好的页面（`await task.handOff()`）。
+- 运行 `node $cli await-user <taskId> --space <spaceId> --page <pageLabel> --message "..."`，同步更新工作台状态为「已填好 · 待你点发布」，说明已填内容、封面与声明核对结果，请用户确认并手动点「发布」。
 
 视频号任务的 `await-user --message` 以 `微信视频号 <账号名> 的发布页已填好。` 开头，账号名取自本次填写时已核对的账号。回执核对会将它与视频号助手的身份信息比对，草稿中没有预填账号时也能定位。
 
-## 核对回执
+### 4. 用户发布后自动核对并回写回执
+自动任务进入 `awaiting_user` 后，工作台会另起回执核对会话。用户也可以在对话里要求立即核对。
 
-手动打开平台发布页也会创建只读回执任务（`mode=receipt`）。直接核对作品管理列表；若任务提供 `result.expectedAccount`，应与平台当前账号及作品所属账号一致。当前仍在编辑、尚无唯一作品记录时，保留任务供下次自动核对。
+手动打开平台发布页也会创建只读回执任务（`mode=receipt`）。直接核对作品管理列表；未绑定原生身份的旧任务若提供 `result.expectedAccount`，应与平台当前账号及作品所属账号一致；指定账号任务按上文的原生身份核对。当前仍在编辑、尚无唯一作品记录时，保留任务供下次自动核对。
 
-1. 用 `show <taskId>` 确认状态仍是 `awaiting_user`。在同一登录配置中新开独立核对页，只读查看作品管理列表或公开作品页（新建空间名须包含 `receipt <taskId>`，并在 `try { ... } finally { await space.finish({ keep: [] }) }` 中关闭）。保留用户已有标签与编辑内容。
-2. 核对平台、账号、唯一匹配的作品内容、平台状态及实际提交或发布时间。视频号可使用 `scripts/channels_receipt.mjs`，按任务提示在独立页读取账号及作品行。比对该行的独有正文、话题、管理动作与平台时间，区分审核、草稿、定时和已发表作品。
-3. 证据齐全时使用 `complete <taskId> --status <published|listed|queued> --time "YYYY-MM-DDTHH:mm" --account "平台显示的账号" --message "核对页、作品匹配依据、平台状态和实际时间"`。时间换算为北京时间。有可见的公开作品链接时加 `--url`。写回成功后，工作台会自动关闭原 Agent 创建的发布空间（保留用户自建标签页）。
-4. 证据不足、需登录或任务状态已变化时退出，交由工作台稍后调度。只关闭本次新开的核对页。所有写回均使用本技能 CLI。
+1. 运行 `node $cli show <taskId>` 确认状态仍为 `awaiting_user`。在同一登录配置下，以独立的核对标签页查看平台作品管理列表或公开作品页（新建临时空间名须包含 `receipt <taskId>`，并在 `try { ... } finally { await space.finish({ keep: [] }) }` 中关闭，避免残留 `about:blank` 空空间）。保留用户正在编辑或确认发布的原标签页。整个核对阶段只读，不能代点发布、更改作品、上传或重新派发。
+2. 核对账号、作品特征及平台状态。结合实际填入的短标题、完整正文、封面与本次交还时间辨认作品。微信视频号可在独立页打开 `https://channels.weixin.qq.com/platform/post/list`（视频号助手 → 内容管理 → 视频），通过页面快照读取 iframe 中的作品列表。外层显示账号，每条记录包含正文和平台时间，可用本期独有的正文片段比对。留意草稿、定时待发、审核中和已发布的区别，并排除之前的同名作品。使用平台显示的实际提交或发布时间，换算为北京时间，不能使用核对时的本机时间。
+3. 确认后运行 `node $cli complete <taskId> --status <published|listed|queued> --time "YYYY-MM-DDTHH:mm" --account "<平台账号>" --message "<页面、匹配到的作品特征、平台状态和时间>"`。能读取到公开作品链接时加 `--url`。审核中记 `queued`，已发布记 `published`，表情包已上架记 `listed`。写回成功后，工作台会自动安全关闭原 Agent 创建的发布空间（保留用户自建标签页）。
+4. **系列台账与发后首评衔接**：回执写完 `complete` 且状态为 `published` 后，若所属系列维护了本地台账或发布记录（如金子 Vlog 的 `脚本/脚本.md`、`分期制作台账.md`），可按对应系列规范同步回写公开时间、作品 ID 与链接；若为抖音作品、已取得真实作品 ID，且该期发布文案中存在**已确认（非候选/待确认）**的纯文字首评文案，按本技能的公开文案规则检查首评，再按系列规范（如 `jinzi-vlog/references/douyin-cli.md`）调用 `douyin-open-cli comment create` 补发并核对结果。若仍标明“首评为候选”或未获授权，则仅记录不自动发评。
+5. 本轮没找到唯一匹配、账号不符、仍是草稿、需要登录、平台未展示可核实的时间等情况，都保留等待状态，结束独立核对会话。工作台会稍后重试。

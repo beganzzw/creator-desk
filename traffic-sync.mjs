@@ -27,6 +27,9 @@
  * statistical day and capturedAt is the actual UTC ISO observation time, including for historical chart points.
  * Account mode supports bilibili/douyin/xhs. Empty eligible.account requires operator input.
  * Registered observations are in catalog.snapshots, newest first. Account-only items stay in accounts.
+ * New tasks pin accountBinding(platform,account,accountIdentity?) once; retries/resumes never consult the live binding registry.
+ * Bound tasks/refs use binding.account; sourceAccount records the catalog label and observedAccount the actual reader name.
+ * Bound reader jobs carry the immutable version-1 accountBinding snapshot and route only to its Profile.
  * Reader success may include accountId. A verified native account ID is pinned per (platform,account).
  * report is null until completion, then {observed,matched,snapshots,unmatched,complete,skipped,metricCoverage}.
  * metricCoverage counts inserted work snapshots with a finite value per metric across all windows, including zero.
@@ -48,6 +51,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { liveStates, platforms } from './catalog.mjs'
+import { validAccountIdentity } from './account-bindings.mjs'
 import { beijingDay, createFollowerStore } from './follower-store.mjs'
 import { publishMaterial } from './publish-material.mjs'
 import { readerReason, temporaryReaderReasons } from './scripts/traffic-reader-errors.mjs'
@@ -64,13 +68,17 @@ const failureLabels = {
   browser_error: '浏览器读取失败，未提供可核验的具体原因。', browser_timeout: '浏览器读取超时。',
   browser_disconnected: '浏览器连接中断。', browser_context_lost: '页面导航导致读取上下文失效。',
   permission_denied: '平台或浏览器拒绝访问。', account_mismatch: '平台账号不符。', account_changed: '平台账号已切换。',
+  profile_unavailable: '原登录环境不可用。', profile_mismatch: '浏览器空间的登录环境与任务绑定不符。',
+  profile_unverified: '无法核实浏览器空间的登录环境。', space_unavailable: '原浏览器空间不可用。',
   login_required: '需要登录。', reader_unavailable: '本机读取脚本不可用。', unverified_result: '平台未返回可核验的数据。',
   account_unverified: '无法核验登录账号。', work_owner_mismatch: '平台作品与当前账号不符。',
   list_unverified: '无法核验平台作品列表。', unreadable_metrics: '平台指标格式无效。',
   invalid_follower_observation: '粉丝读数未通过校验。', login_handoff_failed: '登录窗口交接失败，请手动重试。',
   lease_expired: '读取任务超时，原读取结果已失效。',
 }
-class ObservationError extends Error {}
+class ObservationError extends Error {
+  constructor(message, reason = 'unverified_result') { super(message); this.reason = reason }
+}
 const attemptsOf = t => t.attempts ?? Number(Boolean(t.startedAt || ['running', 'done', 'failed', 'awaiting_login', 'cancelled'].includes(t.status)))
 function latestFailure(t) {
   if (t.lastFailure || t.status !== 'failed') return t.lastFailure ?? null
@@ -168,6 +176,11 @@ const signature = body => text(body).replace(/\s+/gu, '').slice(0, 36)
 
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const label = (value, limit) => typeof value === 'string' && value.length <= limit && text(value) && !/[\u0000-\u001f\u007f]/u.test(value)
+const sameIdentity = (a, b) => Boolean(a && b && a.nativeType === b.nativeType && a.nativeId === b.nativeId)
+function verifiedIdentity(platform, value) {
+  return validAccountIdentity(platform, value) && label(value.profileId, 256)
+    ? { nativeType: value.nativeType, nativeId: value.nativeId, profileId: value.profileId } : undefined
+}
 
 function detailGroups(groups) {
   if (!Array.isArray(groups) || groups.length > 64) return []
@@ -270,7 +283,7 @@ function matchRows(all, rows, task, complete, skippedIds) {
   return proposals
 }
 
-export function createTrafficSync({ db, catalog, probe = readPlatform, now = Date.now }) {
+export function createTrafficSync({ db, catalog, accountBinding = () => null, probe = readPlatform, now = Date.now }) {
   const followerStore = createFollowerStore(db)
   db.exec(`CREATE TABLE IF NOT EXISTS traffic_follower_attempts(platform TEXT,account TEXT,day TEXT NOT NULL,PRIMARY KEY(platform,account));
     CREATE TABLE IF NOT EXISTS traffic_follower_ids(platform TEXT,account TEXT,native_id TEXT NOT NULL,PRIMARY KEY(platform,account));
@@ -333,27 +346,78 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
       const material = publishMaterial(work, c)
       const title = text(work.title), platformTitle = text(c.platformTitle) || material.title
       const account = text(c.account) || text(c.configuredAccount)
+      const accountIdentity = verifiedIdentity(platform, c.accountIdentity)
+      const configuredAccount = text(c.configuredAccount)
       const url = text(c.url), id = identifier(c.platformWorkId) || linkId(platform, url)
       const publishedAt = displayTime(c.publishedAt)
       const revision = digest([title, platformTitle, work.series, id, url, publishedAt, material.body])
       const b = known.get(composite(work.id, platform))
-      const bound = b?.revision === revision && (!account || account === b.account) ? b : null
+      const pinnedIdentity = accountIdentity && b && accountIdRow.get(platform, b.account)?.native_id === accountIdentity.nativeId
+      const bound = b?.revision === revision && (!account || account === b.account || account === b.sourceAccount || sameIdentity(accountIdentity, b.accountIdentity) || pinnedIdentity) ? b : null
+      const names = new Set(bound ? [bound.account, bound.sourceAccount, ...(bound.sourceAccounts ?? []), ...(pinnedIdentity || sameIdentity(accountIdentity, bound.accountIdentity) ? [account] : [])] : [])
+      const idConflict = Boolean(id && linkId(platform, url) && id !== linkId(platform, url))
       return [{ workId: work.id, series: work.series, platform, title, platformTitle, publishedAt, account: account || bound?.account || '',
-        boundAccount: bound?.account, conflict: Boolean((account && c.configuredAccount && account !== c.configuredAccount) || (id && linkId(platform, url) && id !== linkId(platform, url))),
+        configuredAccount, ...(accountIdentity && { accountIdentity }), ...(bound?.sourceAccounts && { sourceAccounts: bound.sourceAccounts }), idConflict,
+        boundAccount: bound?.account, conflict: Boolean((account && configuredAccount && account !== configuredAccount && !(names.has(account) && names.has(configuredAccount))) || idConflict),
         body: material.body, signature: platform === 'channels' ? signature(material.body) : '',
         id: id || bound?.id || '', url: url || bound?.url || '', revision,
         articles: platform === 'wechat' ? [articleKey(url), articleKey(bound?.url)].filter(Boolean) : [] }]
     }))
   }
+  // Resolve only while planning a new round. Runtime projections use the frozen names
+  // and native identity on that task, never today's registry or a page-observed nickname.
+  function planningResolver() {
+    const resolved = new Map()
+    return (platform, account, identity) => {
+      if (!validAccount(account)) return null
+      const key = composite(platform, account, identity)
+      if (!resolved.has(key)) {
+        const binding = accountBinding(platform, account, identity)
+        resolved.set(key, binding == null ? null : structuredClone(binding))
+      }
+      return resolved.get(key)
+    }
+  }
+  function plannedItems(items, resolve) {
+    return items.map(i => {
+      const binding = resolve(i.platform, i.account, i.accountIdentity)
+      const account = binding?.account ?? i.account
+      const configured = i.configuredAccount === i.account ? binding : resolve(i.platform, i.configuredAccount)
+      const configuredAccount = configured?.account ?? i.configuredAccount
+      const sources = [i.account, ...(configuredAccount === account ? [i.configuredAccount] : [])].filter(Boolean)
+      return { ...i, account, sourceAccount: i.account, sourceAccounts: sources, accountBinding: binding,
+        conflict: Boolean(i.idConflict || (i.accountIdentity && binding && !sameIdentity(i.accountIdentity, binding)) ||
+          (account && configuredAccount && account !== configuredAccount)) }
+    })
+  }
+  function plannedAccount(platform, source, items, resolve) {
+    const names = new Set(items.filter(i => i.platform === platform && !i.conflict &&
+      (i.sourceAccount === source || i.account === source)).map(i => i.account).filter(Boolean))
+    return names.size === 1 ? [...names][0] : resolve(platform, source)?.account ?? source
+  }
+  function taskItems(task, items) {
+    if (!task.accountBinding || !task.sourceAccounts) return items
+    const sources = new Set(task.sourceAccounts)
+    return items.map(i => {
+      const inferred = !i.account && task.targets.some(ref => ref.workId === i.workId && !ref.account)
+      const related = inferred || sources.has(i.account) || (!i.account && sources.has(i.candidate)) || sameIdentity(i.accountIdentity, task.accountBinding)
+      const identityConflict = i.accountIdentity && !sameIdentity(i.accountIdentity, task.accountBinding)
+      if (!related) return i
+      return { ...i, sourceAccount: i.account, account: i.account ? task.account : '', candidate: task.account,
+        conflict: Boolean(i.idConflict || identityConflict || (i.configuredAccount && !sources.has(i.configuredAccount))) }
+    })
+  }
   // A candidate only selects the account to query. Keep the catalog account and revision on the
   // target so applyReply still has to verify the reader identity and match the original work.
-  function candidates(items, accountHints = []) {
+  function candidates(items, accountHints = [], resolve) {
     const bySeries = new Map(), byPlatform = new Map()
     function add(map, key, account) {
       if (!map.has(key)) map.set(key, new Set())
       map.get(key).add(account)
     }
-    for (const { platform, account } of [...knownAccounts.all(), ...accountHints]) add(byPlatform, platform, account)
+    for (const { platform, account } of [...knownAccounts.all(), ...accountHints]) {
+      add(byPlatform, platform, resolve ? plannedAccount(platform, account, items, resolve) : account)
+    }
     for (const i of items) if (!i.conflict && validAccount(i.account)) {
       add(byPlatform, i.platform, i.account)
       if (i.series) add(bySeries, composite(i.platform, i.series), i.account)
@@ -372,7 +436,9 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
       const account = i.candidate
       const { start, end } = trackingWindow(i)
       if (!(start <= current && current < end)) return []
-      const a = previous.get(composite(i.workId, i.platform, account, i.publishedAt))
+      const a = [account, i.sourceAccount, ...(i.sourceAccounts ?? [])].filter(Boolean)
+        .map(name => previous.get(composite(i.workId, i.platform, name, i.publishedAt))).filter(Boolean)
+        .sort((a, b) => b.attempt - a.attempt)[0]
       const next = a ? a.attempt + (a.attempt < start + 72 * hour ? 6 * hour : day) : start
       const needsLogin = blocked.has(composite(i.platform, account))
       return [{ workId: i.workId, platform: i.platform, account, nextAt: needsLogin || next >= end ? null : beijing(next),
@@ -424,7 +490,7 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
       accounts: accountViews(), schedule: schedule(items) }
   }
 
-  function select(body, items) {
+  function select(body, items, resolve) {
     const { mode, platform, workIds } = body
     if (!['works', 'account'].includes(mode) || !platformIds.has(platform) || (mode === 'account' && !sweepPlatforms.has(platform))) return error('请选择支持的平台和同步方式。')
     if (workIds !== undefined && (mode !== 'works' || !Array.isArray(workIds) || !workIds.length || workIds.some(id => !text(id)))) return error('请选择有效的作品。')
@@ -433,12 +499,13 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
     let targets = items.filter(i => i.platform === platform && !i.conflict && (!wanted || wanted.has(i.workId)))
     if (wanted && wanted.size !== targets.length) return error('所选作品的发布记录或账号绑定已变化，请刷新。')
     const configured = new Set(targets.map(i => i.account).filter(Boolean))
-    const account = text(body.account) || (configured.size === 1 && (mode === 'account' || targets.every(i => i.account)) ? [...configured][0] : '')
+    const sourceAccount = text(body.account)
+    const account = (sourceAccount && plannedAccount(platform, sourceAccount, targets, resolve)) || (configured.size === 1 && (mode === 'account' || targets.every(i => i.account)) ? [...configured][0] : '')
     if (!account) return error('请输入要核对的平台账号。')
     if (wanted && targets.some(i => i.account && i.account !== account)) return error('所选作品属于不同账号。')
     targets = targets.filter(i => !i.account || i.account === account)
     if (mode === 'works' && !targets.length) return error('此账号没有已发布或已上架的适用作品。')
-    return { mode, platform, account, targets }
+    return { mode, platform, account, sourceAccount: sourceAccount || targets[0]?.sourceAccount || account, targets }
   }
 
   function saveFollowers(task, reply) {
@@ -447,6 +514,7 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
     const pinned = [accountIdRow.get(platform, account), followerId.get(platform, account)].filter(Boolean)
     const id = identifier(f.accountId)
     if (f.account !== account || (f.accountId != null && !id) || pinned.some(p => p.native_id !== id) ||
+        (task.accountBinding && id !== task.accountBinding.nativeId) ||
         (reply.accountId && f.accountId && reply.accountId !== f.accountId)) return { followerError: 'account_mismatch' }
     try {
       const date = beijingDay(Date.parse(f.capturedAt))
@@ -463,6 +531,7 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
     if (reply.platform !== task.platform || reply.account !== task.account || !Array.isArray(reply.rows) || typeof reply.complete !== 'boolean') throw new ObservationError('平台或登录账号身份未核实。')
     const { platform, account } = task
     const accountId = identifier(reply.accountId)
+    if (task.accountBinding && accountId !== task.accountBinding.nativeId) throw new ObservationError('平台账号 ID 与任务绑定不一致。', 'account_mismatch')
     const pinned = accountIdRow.get(platform, account)
     if ((reply.accountId != null && !accountId) || (pinned && pinned.native_id !== accountId)) throw new ObservationError('平台账号 ID 与原绑定不一致，已保留原记录。')
     if (task.mode === 'followers') {
@@ -475,7 +544,7 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
     const captured = reply.capturedAt == null ? completedAt : instant(reply.capturedAt)
     if (!Number.isFinite(captured)) throw new ObservationError('平台采集时间无效。')
     const capturedAt = beijing(captured)
-    const all = candidates(inventory(), accountHints).filter(i => i.platform === platform && (!i.account || i.account === account))
+    const all = taskItems(task, candidates(inventory(), accountHints)).filter(i => i.platform === platform && (!i.account || i.account === account))
     const currentCandidates = new Map(all.map(i => [i.workId, i.candidate]))
     const selected = new Map(task.targets.filter(t => !task.batchId || currentCandidates.get(t.workId) === account).map(t => [t.workId, t]))
     const rows = reply.rows.map(raw => {
@@ -496,14 +565,17 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
       const workId = matched?.item.workId || null
       if (matched) {
         const { item, match } = matched
-        const binding = { workId, platform, account, revision: item.revision, id: row.id || item.id, url: row.url || item.url }
+        const identity = task.accountBinding && verifiedIdentity(platform, task.accountBinding)
+        const attribution = task.accountBinding && task.sourceAccounts ? { sourceAccount: item.sourceAccount ?? item.account,
+          sourceAccounts: task.sourceAccounts, accountIdentity: identity, ...(validAccount(reply.observedAccount) && { observedAccount: reply.observedAccount }) } : {}
+        const binding = { workId, platform, account, ...attribution, revision: item.revision, id: row.id || item.id, url: row.url || item.url }
         saveBinding.run(workId, platform, account, JSON.stringify(binding))
         report.matched++
         const { start, end } = trackingWindow(item)
         const track = !task.automatic || (start <= Math.min(captured, completedAt) && Math.max(captured, completedAt) < end)
         const measured = measuredNames(row.fields)
         if (track && measured.size) {
-          const snapshot = { workId, platform, account, capturedAt, ...row.fields, match, platformWorkId: binding.id || null,
+          const snapshot = { workId, platform, account, ...attribution, capturedAt, ...row.fields, match, platformWorkId: binding.id || null,
             source: { title: text(row.raw.source) || `${platforms.find(p => p.id === platform).name}创作者后台` } }
           if (saveObservation.run(workId, platform, account, captured, JSON.stringify(snapshot)).changes) {
             report.snapshots++
@@ -518,7 +590,9 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
     if (task.mode === 'account') {
       const previous = payload(accountRow.get(platform, account))
       const totals = metricFields(reply) ?? (reply.complete ? inventoryTotals(items) : null)
-      const latest = { platform, account, capturedAt, complete: reply.complete, items, ...totals, lastFullAt: reply.complete ? capturedAt : previous?.lastFullAt ?? null }
+      const latest = { platform, account, ...(task.sourceAccount && { sourceAccount: task.sourceAccount }),
+        ...(task.accountBinding && validAccount(reply.observedAccount) && { observedAccount: reply.observedAccount }),
+        capturedAt, complete: reply.complete, items, ...totals, lastFullAt: reply.complete ? capturedAt : previous?.lastFullAt ?? null }
       if (reply.complete) {
         if (!task.automatic) enrollAccount.run(platform, account, instant(task.startedAt))
         const date = capturedAt.slice(0, 10)
@@ -538,9 +612,17 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
     return report
   }
 
-  function newTask(mode, platform, account, items, automatic, batchId) {
-    return { id: randomUUID(), ...(batchId && { batchId }), mode, platform, account, automatic,
-      targets: items.map(({ workId, revision, publishedAt, account }) => ({ workId, revision, publishedAt, account })),
+  function newTask(mode, platform, account, items, automatic, batchId, resolve, sourceAccount) {
+    // Copy at planning time, including queued batch entries. Never backfill old tasks.
+    const selectedBinding = items.find(i => i.accountBinding?.account === account)?.accountBinding ?? resolve(platform, account)
+    const canonical = selectedBinding?.account ?? account
+    sourceAccount ||= items.find(i => i.sourceAccount && i.sourceAccount !== canonical)?.sourceAccount || account
+    const sourceAccounts = [...new Set([canonical, sourceAccount, ...items.flatMap(i => i.sourceAccounts ?? [i.account])].filter(Boolean))]
+    return { id: randomUUID(), ...(batchId && { batchId }), mode, platform, account: canonical, automatic,
+      ...(selectedBinding && { sourceAccount, sourceAccounts }),
+      accountBinding: selectedBinding == null ? null : structuredClone(selectedBinding),
+      targets: items.map(({ workId, revision, publishedAt, account, sourceAccount, accountIdentity }) => ({ workId, revision, publishedAt, account,
+        ...(selectedBinding && { sourceAccount, ...(accountIdentity && { accountIdentity }) }) })),
       startedAt: null, updatedAt: beijing(now()), status: 'queued', message: '等待采集。', report: null, login: null }
   }
   function setStatus(t, status, message) {
@@ -557,33 +639,39 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
       setStatus(t, 'queued', `${message} 等待自动重试。`)
     } else setStatus(t, 'failed', message)
   }
-  function plan(body, items, automatic, lastMode, works) {
+  function plan(body, items, automatic, lastMode, works, resolve) {
     const { mode, accounts: extra } = body
     if (!automatic && (!['works', 'account'].includes(mode) || body.workIds !== undefined || body.account !== undefined)) return error('全平台同步请选择有效的采集方式，初始化账号请使用 accounts。')
     if (extra !== undefined && (mode !== 'account' || !Array.isArray(extra) || extra.some(a => !sweepPlatforms.has(a?.platform) || !validAccount(a.account)))) return error('账号清单须包含支持盘点的平台和有效账号名。')
     const batch = { id: randomUUID(), automatic, mode: automatic ? 'all' : mode, status: 'running', startedAt: beijing(now()), entries: [] }
     const add = (mode, platform, account, targets, reason) => {
-      const t = newTask(mode, platform, account, targets, automatic, batch.id)
+      const canonical = plannedAccount(platform, account, items, resolve)
+      const source = account !== canonical ? account : targets.find(i => i.sourceAccount && i.sourceAccount !== canonical)?.sourceAccount || account
+      const t = newTask(mode, platform, canonical, targets, automatic, batch.id, resolve, source)
       if (reason) setStatus(t, 'skipped', reason)
       batch.entries.push(t)
     }
     if (extra?.length) {
-      const hints = extra.map(a => ({ platform: a.platform, account: text(a.account) }))
+      const hints = extra.map(a => ({ platform: a.platform, account: plannedAccount(a.platform, text(a.account), items, resolve) }))
       batch.accounts = [...new Map(hints.map(a => [composite(a.platform, a.account), a])).values()]
-      candidates(items, batch.accounts)
+      candidates(items, batch.accounts, resolve)
     }
     const groups = Map.groupBy(items, i => i.platform)
     const accountTargets = (platform, account) => (groups.get(platform) ?? []).filter(i => !i.conflict && i.candidate === account)
     const configured = works.flatMap(w => Object.entries(w.channels).flatMap(([platform, c]) => {
-      const account = text(c.account), setting = text(c.configuredAccount)
+      const source = text(c.account) || text(c.configuredAccount)
+      const binding = resolve(platform, source, verifiedIdentity(platform, c.accountIdentity))
+      const account = binding?.account ?? source
+      const setting = c.configuredAccount ? resolve(platform, text(c.configuredAccount))?.account ?? text(c.configuredAccount) : ''
       if ((account && setting && account !== setting) || !validAccount(account || setting)) return []
       return [{ platform, account: account || setting }]
     }))
-    const known = knownAccounts.all()
+    const known = knownAccounts.all().map(a => ({ ...a, account: plannedAccount(a.platform, a.account, items, resolve) }))
     const addMissingFollowers = () => {
       const planned = new Set(batch.entries.filter(e => e.status === 'queued').map(e => composite(e.platform, e.account)))
       const today = beijingDay(now())
-      for (const { platform, account } of [...configured, ...known, ...followerAccounts.all()]) {
+      for (const entry of [...configured, ...known, ...followerAccounts.all()]) {
+        const { platform } = entry, account = plannedAccount(platform, entry.account, items, resolve)
         const key = composite(platform, account)
         if (planned.has(key) || !followerPlatforms.has(platform)) continue
         if (automatic && (blockedAccount.get(platform, account) || followerAttempt.get(platform, account)?.day === today)) continue
@@ -605,7 +693,10 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
         }
       }
       if (lastMode !== 'works') addWorks()
-      for (const a of accountSchedule().filter(due)) add('account', a.platform, a.account, accountTargets(a.platform, a.account))
+      for (const a of accountSchedule().filter(due)) {
+        const canonical = plannedAccount(a.platform, a.account, items, resolve)
+        add('account', a.platform, a.account, accountTargets(a.platform, canonical))
+      }
       if (lastMode === 'works') addWorks()
       return addMissingFollowers()
     }
@@ -655,7 +746,7 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
     }
   }
   function resolveTargets(t, items) {
-    const platform = new Map(items.filter(i => i.platform === t.platform).map(i => [i.workId, i]))
+    const platform = new Map(taskItems(t, items).filter(i => i.platform === t.platform).map(i => [i.workId, i]))
     return t.targets.map(ref => {
       const i = platform.get(ref.workId)
       if (!i || i.revision !== ref.revision || i.conflict || (t.batchId && i.candidate !== t.account)) return null
@@ -668,6 +759,8 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
     const works = targets.map(i => ({ workId: i.workId, title: i.title, platformTitle: i.platformTitle,
       ...(i.body && t.platform === 'channels' ? { body: i.body } : {}), ...(i.id ? { id: i.id } : {}), ...(i.url ? { url: i.url } : {}) }))
     const job = { platform: t.platform, mode: t.mode, account: t.account, interactive: !t.automatic || Boolean(t.manualRetry), works,
+      ...(t.sourceAccount && { sourceAccount: t.sourceAccount }),
+      ...(t.accountBinding != null && { accountBinding: structuredClone(t.accountBinding) }),
       ...(t.login && { taskSpaceId: t.login.taskSpaceId, pageLabel: t.login.pageLabel }) }
     const day = beijingDay(now())
     if (followerPlatforms.has(t.platform)) {
@@ -682,7 +775,7 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
     t.startedAt ??= beijing(now())
     Object.assign(t, { updatedAt: beijing(now()), status: 'running', message: '正在读取创作者后台。', lease: now() + leaseMs, claim: randomUUID() })
     if (t.automatic && t.mode !== 'followers') s.lastAutomaticMode = t.mode
-    if (t.mode === 'account') attemptAccount.run(now(), t.platform, t.account)
+    if (t.mode === 'account') for (const name of new Set([t.account, ...(t.sourceAccounts ?? [])])) attemptAccount.run(now(), t.platform, name)
     else if (t.mode === 'works') for (const i of targets) if (i.publishedAt) saveAttempt.run(i.workId, t.platform, t.account, i.publishedAt, now())
     reconcile(s, t)
     save(s)
@@ -760,18 +853,19 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
         }
         if (reply?.status !== 'ok') {
           const reason = ['error', 'failed'].includes(reply?.status) && typeof reply.reason === 'string' ? readerReason(reply.reason) : 'unverified_result'
-          if (reply?.follower && reply.platform === t.platform && reply.account === t.account && !/account|owner|identity/.test(reason)) {
+          if (reply?.follower && reply.platform === t.platform && reply.account === t.account && !/account|owner|identity|profile|space/.test(reason)) {
             t.report = saveFollowers(t, reply)
           }
           failAttempt(t, reason, undefined, temporaryReaderReasons.has(reason))
           return
         }
         t.report = applyReply(t, reply, accountHints)
+        if (t.accountBinding && validAccount(reply.observedAccount)) t.observedAccount = reply.observedAccount
         if (t.mode !== 'followers') unblock.run(t.platform, t.account)
         setStatus(t, 'done', t.mode === 'followers' ? `已核验账号粉丝，写入 ${t.report.followerSnapshots} 份每日快照。` : `读取 ${t.report.observed} 条平台记录，匹配 ${t.report.matched} 件作品，新增 ${t.report.snapshots} 份快照。${reply.complete ? '' : '平台只返回了部分结果。'}`)
       })
     } catch (e) {
-      update(t => failAttempt(t, 'unverified_result', e instanceof ObservationError ? e.message : '平台读取结果无法保存。'))
+      update(t => failAttempt(t, e instanceof ObservationError ? e.reason : 'unverified_result', e instanceof ObservationError ? e.message : '平台读取结果无法保存。'))
     } finally {
       inFlight = false
       pump()
@@ -830,9 +924,10 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
       if (s.status === 'awaiting_login' && !automatic) return error('请先继续或取消原登录任务。', 409)
       if (body.scope !== undefined && body.scope !== 'all') return error('未知同步范围。')
       const works = catalog().data.works
-      const items = candidates(inventory(works))
+      const resolve = planningResolver()
+      const items = candidates(plannedItems(inventory(works), resolve), [], resolve)
       if (automatic || body.scope === 'all' || body.platform === undefined) {
-        const batch = plan(body, items, automatic, s.lastAutomaticMode, works)
+        const batch = plan(body, items, automatic, s.lastAutomaticMode, works, resolve)
         if (batch.error) return batch
         if (!batch.entries.length) return
         if (s.status === 'awaiting_login') s.waiting = { batch: s.batch ?? null, task: s.task, login: s.login, message: s.message, status: s.status }
@@ -840,11 +935,11 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
         Object.assign(s, { task: null, login: null, batch })
       } else {
         if (body.accounts !== undefined) return error('初始化账号清单仅用于全平台账号盘点。')
-        const selection = select(body, items)
+        const selection = select(body, items, resolve)
         if (selection.error) return selection
         if (s.batch?.automatic) s.lastAutomaticBatch = s.batch
         s.batch = null
-        s.task = newTask(selection.mode, selection.platform, selection.account, selection.targets, false)
+        s.task = newTask(selection.mode, selection.platform, selection.account, selection.targets, false, undefined, resolve, selection.sourceAccount)
         launch = claim(s, s.task, selection.targets)
         return
       }
@@ -862,7 +957,10 @@ export function createTrafficSync({ db, catalog, probe = readPlatform, now = Dat
     const existing = new Set(old.map(s => composite(s.workId, s.platform, instant(s.capturedAt))))
     const fresh = observations.all().map(payload).filter(s => {
       const item = current.get(composite(s.workId, s.platform))
-      return item && !item.conflict && item.account === s.account && !existing.has(composite(s.workId, s.platform, instant(s.capturedAt)))
+      const sameAccount = item && (item.account === s.account || item.account === s.sourceAccount ||
+        sameIdentity(item.accountIdentity, s.accountIdentity) ||
+        (item.accountIdentity && accountIdRow.get(s.platform, s.account)?.native_id === item.accountIdentity.nativeId))
+      return item && !item.conflict && sameAccount && !existing.has(composite(s.workId, s.platform, instant(s.capturedAt)))
     })
     return [...old, ...fresh].sort((a, b) => instant(b.capturedAt) - instant(a.capturedAt))
   }

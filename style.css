@@ -2229,3 +2229,144 @@ textarea { resize: vertical; }
 .bot-result-table th, .bot-result-table td { min-width: 90px; padding: 8px 10px; text-align: left; border: 1px solid var(--line2); }
 .bot-result-table th { background: var(--bg); font-weight: 600; }
 #handoff .handoff-text-result > button { margin-top: 12px; }
+
+/* Bot workbench: one roster and a shared view of the existing task flows. */
+.bot-workbench { min-width: 0; overflow-wrap: anywhere; }
+.bot-roster { margin-bottom: 30px; padding: 0 20px; border: 1px solid var(--line); border-radius: 16px; background: var(--card); }
+.bot-roster-row { display: grid; grid-template-columns: minmax(150px, .7fr) minmax(160px, 1.4fr) minmax(230px, 1fr); align-items: center; gap: 14px; padding-block: 18px; }
+.bot-roster-row + .bot-roster-row { border-top: 1px solid var(--line); }
+.bot-roster-row > div { min-width: 0; }
+.bot-roster-name, .bot-roster-purpose { display: grid; gap: 5px; }
+.bot-roster-name strong { font-size: 15px; }
+.bot-roster-purpose { font-size: 13px; }
+.bot-roster-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 12px; }
+.bot-roster-actions .btn[aria-pressed=true] { border-color: var(--accent); color: var(--accent); background: var(--info-bg); }
+.bot-task-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
+.bot-task-heading h2 { font-size: 18px; }
+.bot-workbench .agent-kpis { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 32px; padding-block: 16px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.bot-workbench .agent-kpis .kpi-card { display: flex; align-items: baseline; gap: 8px; min-width: 0; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
+.bot-workbench .agent-kpis .kpi-val { font-size: 22px; line-height: 1.2; }
+.bot-workbench .agent-kpis .kpi-label { font-size: 12px; }
+.bot-task-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 18px 0; }
+.bot-task-filters .filter-select-trigger { min-width: 150px; }
+.bot-handoff-task { min-width: 0; border-top: 1px solid var(--line); }
+.bot-handoff-task > summary { display: grid; grid-template-columns: minmax(150px, 1fr) max-content minmax(120px, 1.4fr) max-content 12px; gap: 12px; align-items: center; padding: 18px 0; cursor: pointer; list-style: none; }
+.bot-handoff-task > summary::-webkit-details-marker { display: none; }
+.bot-handoff-name { min-width: 0; display: grid; gap: 4px; }
+.bot-handoff-name strong { font-size: 14px; }
+.bot-handoff-instructions { min-width: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; color: var(--t2); font-size: 12.5px; }
+.bot-task-chevron { color: var(--t2); }
+.bot-publish-details { margin-top: 8px; color: var(--t2); font-size: 12.5px; }
+.bot-publish-details > summary { width: fit-content; color: var(--t2); font-size: 12px; cursor: pointer; }
+.bot-publish-details[open] > summary { margin-bottom: 8px; color: var(--t1); }
+.bot-publish-log { display: grid; gap: 10px; padding: 12px 14px; border-radius: 12px; background: var(--bg); }
+.bot-publish-message { margin: 0; max-width: 76ch; color: var(--t1); font-size: 12.5px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.bot-publish-facts { display: grid; gap: 6px; margin: 0; }
+.bot-publish-facts > div { display: grid; grid-template-columns: 6em minmax(0, 1fr); gap: 12px; align-items: baseline; }
+.bot-publish-facts dt { color: var(--t3); font-size: 12px; }
+.bot-publish-facts dd { margin: 0; color: var(--t2); font-size: 12px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+@media (max-width: 600px) {
+  .bot-publish-log { padding: 10px 12px; }
+  .bot-publish-facts > div { grid-template-columns: minmax(0, 1fr); gap: 1px; }
+}
+.bot-handoff-task[open] .bot-task-chevron { transform: rotate(180deg); }
+.bot-workbench .handoff-record { min-width: 0; margin: 0; padding: 4px 0 20px; border-top: 0; }
+.bot-workbench .handoff-record > .row-actions { margin-block: 14px; flex-wrap: wrap; }
+.bot-workbench .handoff-record > .fields, .bot-workbench .handoff-review-result { margin-block: 12px; }
+.bot-workbench .handoff-review-result p { white-space: pre-wrap; }
+.bot-workbench .handoff-profile-snapshot { margin-block: 10px; font-size: 12.5px; }
+.bot-workbench .handoff-profile-values { display: grid; gap: 8px; margin-block: 12px; }
+.bot-workbench .handoff-profile-values > div { display: grid; grid-template-columns: 5em minmax(0, 1fr); gap: 10px; }
+.bot-workbench .handoff-profile-values dt { color: var(--t2); font-weight: 550; }
+.bot-workbench .handoff-profile-values dd { margin: 0; white-space: pre-wrap; }
+.bot-workbench .handoff-profile-values ul { margin: 0; padding-left: 18px; }
+.bot-workbench .handoff-text-result { min-width: 0; margin-block: 18px; }
+.bot-workbench .handoff-text-result > h4 { font-size: 14px; margin-bottom: 14px; }
+.bot-workbench .handoff-text-result > button { margin-top: 12px; }
+@media (max-width: 1000px) {
+  .bot-roster-row { grid-template-columns: minmax(140px, .8fr) minmax(0, 1.2fr); }
+  .bot-roster-actions { grid-column: 2; justify-content: flex-start; }
+  .bot-handoff-task > summary { grid-template-columns: minmax(0, 1fr) max-content 12px; gap: 8px 12px; }
+  .bot-handoff-instructions { grid-row: 2; grid-column: 1 / 3; }
+  .bot-handoff-task > summary > time { grid-row: 3; grid-column: 1 / 3; }
+  .bot-task-chevron { grid-row: 1; grid-column: 3; }
+}
+@media (max-width: 600px) {
+  .bot-roster { padding-inline: 16px; }
+  .bot-roster-row { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .bot-roster-actions { grid-column: 1; }
+  .bot-roster-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; }
+  .bot-workbench .agent-kpis { column-gap: 22px; }
+  .bot-task-filters .filter-select-trigger { flex: 1; min-width: 0; }
+  .bot-task-filters > .work-sub { width: 100%; }
+  .bot-workbench .fields { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* Platform accounts, verified login environments and enqueue targets. */
+#accounts .fields, #agent-enqueue .fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#accounts .fields > *, #agent-enqueue .fields > * { min-width: 0; }
+#accounts .accounts-groups { max-height: none; overflow: visible; }
+#accounts .accounts-group { min-width: 0; overflow-wrap: anywhere; }
+#accounts .accounts-group h3, #accounts .accounts-group li { flex-wrap: wrap; }
+#accounts .accounts-group h3 small { flex: none; }
+#accounts .account-choice { min-width: 0; }
+#accounts .accounts-merge { min-width: 0; max-width: 100%; }
+#accounts .accounts-merge .filter-select-trigger { min-width: 0; }
+#accounts .account-load-error { display: grid; justify-items: start; gap: 6px; }
+.account-binding-data { display: grid; gap: 7px; margin: 12px 0; font-size: 12.5px; }
+.account-binding-data > div { display: grid; grid-template-columns: 5em minmax(0, 1fr); gap: 10px; }
+.account-binding-data dt { color: var(--t2); font-weight: 550; }
+.account-binding-data dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.account-binding-actions { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin-block: 12px 4px; }
+.account-binding-actions > label { display: grid; gap: 6px; flex: 1 1 220px; min-width: 0; }
+.account-binding-actions .btn { min-height: 40px; }
+.account-native-details { margin-block: 10px; font-size: 12.5px; }
+.account-native-details > summary { cursor: pointer; min-height: 36px; align-content: center; }
+.account-profile-menu, #accounts .filter-select-content { z-index: 52; }
+.account-profile-menu .filter-select-item { white-space: normal; }
+#accounts .filter-select-trigger, .enqueue-target .filter-select-trigger { min-height: 40px; }
+.enqueue-targets { display: grid; gap: 12px; }
+.enqueue-targets-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.enqueue-target { min-width: 0; padding-block: 12px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.enqueue-target > label { display: grid; gap: 7px; }
+.enqueue-target .filter-select-trigger { width: 100%; justify-content: space-between; }
+.enqueue-target .form-error { margin-block: 8px; }
+@media (max-width: 600px) {
+  #accounts .fields, #agent-enqueue .fields { grid-template-columns: minmax(0, 1fr); }
+  #accounts .dialog-footer, #agent-enqueue .dialog-footer { flex-wrap: wrap; }
+  #accounts .accounts-merge { flex: 1 1 180px; }
+  #accounts .accounts-merge .filter-select-trigger { flex: 1; }
+  #accounts .accounts-add-row { flex-wrap: wrap; }
+  #accounts .accounts-add-row input { flex-basis: 150px; }
+  .account-binding-actions > label { flex-basis: 100%; }
+  #accounts .account-binding-actions .btn, .enqueue-target > .text-button { min-height: 44px; }
+}
+
+/* Handoff repair: quality findings, repaired outputs and re-quality. */
+.handoff-repair { min-width: 0; margin-block: 14px; padding: 14px; border: 1px solid var(--line); border-radius: 14px; }
+.handoff-repair h4 { font-size: 14px; }
+.handoff-repair .handoff-repair-head,
+.handoff-repair .handoff-repair-counts,
+.handoff-repair .handoff-repair-item-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.handoff-repair .handoff-repair-head { justify-content: space-between; }
+.handoff-repair .handoff-repair-item-head { justify-content: flex-start; min-width: 0; }
+.handoff-repair .handoff-repair-item-head strong { min-width: 0; overflow-wrap: anywhere; }
+.handoff-repair .handoff-repair-status { display: inline-flex; padding: 3px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; background: var(--bg); color: var(--t2); }
+.handoff-repair .handoff-repair-status.fixed { background: var(--good-bg); color: var(--good); }
+.handoff-repair .handoff-repair-status.failed { background: var(--crit-bg); color: var(--crit); }
+.handoff-repair .handoff-repair-status.manual,
+.handoff-repair .handoff-repair-status.unverified { background: var(--warn-bg); color: var(--warn); }
+.handoff-repair .handoff-repair-summary { margin-block: 12px; color: var(--t1); white-space: pre-wrap; overflow-wrap: anywhere; }
+.handoff-repair .handoff-repair-items { display: grid; gap: 8px; margin: 8px 0 0; padding: 0; list-style: none; }
+.handoff-repair .handoff-repair-item { min-width: 0; padding: 10px; border-radius: 10px; background: var(--bg); font-size: 12.5px; }
+.handoff-repair .handoff-repair-item.fixed { border-left: 3px solid var(--good); }
+.handoff-repair .handoff-repair-item.manual { border-left: 3px solid var(--warn); }
+.handoff-repair .handoff-repair-item.failed { border-left: 3px solid var(--crit); }
+.handoff-repair .handoff-repair-item p { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.handoff-repair .handoff-repair-output { display: grid; justify-items: start; gap: 4px; margin-top: 8px; min-width: 0; }
+.handoff-repair .handoff-repair-output-name { font-weight: 600; overflow-wrap: anywhere; }
+.handoff-repair .handoff-repair-output-path,
+.handoff-repair .handoff-repair-output-path code { color: var(--t2); font-size: 12px; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .handoff-repair { padding: 10px; }
+}

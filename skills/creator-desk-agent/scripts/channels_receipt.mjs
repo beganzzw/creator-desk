@@ -16,15 +16,19 @@ const result = task.result || {}
 const log = Array.isArray(result.log) ? result.log : []
 const handoff = log[log.findLastIndex(entry => entry.status !== 'awaiting_user') + 1]
 const handoffMin = (result.handedOffAt || handoff?.at || task.updatedAt || '').slice(0, 16)
-const names = new Set([result.message, handoff?.text].flatMap(text => {
+const binding = result.accountBinding
+if ((result.accountProtocol != null && result.accountProtocol !== 1) || (result.accountProtocol === 1 && !binding) ||
+    (binding && (binding.version !== 1 || binding.platform !== 'channels' || binding.nativeType !== 'channels.finder' ||
+      typeof binding.profileId !== 'string' || !binding.profileId.trim() || typeof binding.nativeId !== 'string' || !binding.nativeId.trim()))) throw Error('账号环境记录不完整')
+const names = new Set((binding ? [] : [result.message, handoff?.text]).flatMap(text => {
   const name = text?.trim().match(/^微信视频号\s+([^\r\n]+?)\s+的发布页已填好(?=[。.!！\s]|$)/u)?.[1]
   return name ? [name] : []
 }))
-for (const value of [task.details.channel.account, task.details.channel.configuredAccount, result.expectedAccount]) {
+for (const value of binding ? [] : [task.details.channel.account, task.details.channel.configuredAccount, result.expectedAccount]) {
   if (value?.trim()) names.add(value.trim())
 }
-if (names.size !== 1) throw Error('当前作品无法确认唯一目标视频号账号')
-const [account] = names
+if (!binding && names.size !== 1) throw Error('当前作品无法确认唯一目标视频号账号')
+let account = [...names][0]
 
 function parseChannelsTime(block) {
   const m = block.match(/(\d{4})年(\d{2})月(\d{2})日\s+(\d{2}):(\d{2})/)
@@ -49,25 +53,37 @@ function collectBlocks(lines, predicate) {
 
 const homeUrl = 'https://channels.weixin.qq.com/platform'
 const listUrl = homeUrl + '/post/list'
-const space = await taskSpace(`视频号回执 ${id} ${Date.now()}`)
+if (binding && !(await profiles()).some(profile => profile.id === binding.profileId)) throw Error('原登录环境不可用')
+const space = binding ? await taskSpace(`视频号 receipt ${id} ${Date.now()}`, { profileId: binding.profileId }) : await taskSpace(`视频号 receipt ${id} ${Date.now()}`)
+async function verifySpace() {
+  if (!binding) return
+  const matches = (await listTaskSpaces()).filter(entry => entry.id === space.spaceId)
+  if (matches.length !== 1 || matches[0].profileId !== binding.profileId) throw Error('回执空间所属登录环境不符')
+}
 const page = space.page('p1')
 async function confirmProfile() {
   await page.goto(homeUrl)
   for (let i = 0; i < 16; i++) {
-    const profileId = await page.evaluate(({ account, homeUrl }) => {
+    const identity = await page.evaluate(({ homeUrl }) => {
       if (location.origin + location.pathname.replace(/\/$/, '') !== homeUrl) return null
       const headings = [...document.querySelectorAll('.finder-info-container h2.finder-nickname')]
         .filter(el => el.checkVisibility({ visibilityProperty: true }))
-      if (headings.length !== 1 || headings[0].innerText.trim() !== account) return null
+      if (headings.length !== 1) return null
       const card = headings[0].closest('.finder-info-container')
-      return card.querySelector('.finder-uniq-id-wrap')?.innerText.match(/^\s*视频号\s*ID\s*[:：]\s*(\S+)/u)?.[1] || null
+      const nativeId = card.querySelector('.finder-uniq-id-wrap')?.innerText.match(/^\s*视频号\s*ID\s*[:：]\s*(\S+)/u)?.[1]
+      return nativeId ? { nativeId, name: headings[0].innerText.trim() } : null
     }, { account, homeUrl })
-    if (profileId) return profileId
+    if (identity) {
+      if (!identity.name || (binding ? identity.nativeId !== binding.nativeId : identity.name !== account)) throw Error('视频号原生账号身份与任务不符')
+      account = identity.name
+      return identity.nativeId
+    }
     await new Promise(resolve => setTimeout(resolve, 700))
   }
   throw Error('视频号助手首页尚未显示目标账号的身份信息')
 }
 try {
+  await verifySpace()
   const profileId = await confirmProfile()
   await page.goto(listUrl)
   let records = []
@@ -95,7 +111,9 @@ try {
     const url = new URL(await page.url())
     if (url.origin + url.pathname !== listUrl || (await confirmProfile()) !== profileId) throw Error('作品列表所属的视频号账号尚未确认')
   }
-  console.log(JSON.stringify({ source: '微信视频号助手 → 内容管理 → 视频', account, matchMode, matchingRecords: records }))
+  await verifySpace()
+  console.log(JSON.stringify({ source: '微信视频号助手 → 内容管理 → 视频', account, matchMode, matchingRecords: records,
+    ...(binding && { accountIdentity: { nativeType: 'channels.finder', nativeId: profileId, profileId: binding.profileId } }) }))
 } finally {
   await space.finish({ keep: [] })
 }

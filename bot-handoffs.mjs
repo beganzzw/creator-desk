@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { botProfile, defaultBotProfile, piBotProfile, qualityBotProfile, qualityReport } from './bot-contracts.mjs'
+import { statSync } from 'node:fs'
+import { botProfile, defaultBotProfile, piBotProfile, qualityBotProfile, qualityReport, repairBotProfile, repairReport } from './bot-contracts.mjs'
 
 const digest = value => createHash('sha256').update(value).digest('hex')
 const secret = () => randomBytes(32).toString('base64url')
@@ -47,7 +48,9 @@ export function createBotHandoffs(db, transaction, now = Date.now) {
   `)
   db.prepare('INSERT OR IGNORE INTO handoff_bots VALUES (?, ?, ?, 1, ?)')
     .run('local-quality', '素材质检 Bot', digest(secret()), new Date(now()).toISOString())
-  db.prepare("UPDATE bot_handoffs SET status = 'queued', lease_hash = NULL, lease_until = NULL WHERE bot_id = 'local-quality' AND status = 'running'").run()
+  db.prepare('INSERT OR IGNORE INTO handoff_bots VALUES (?, ?, ?, 1, ?)')
+    .run('local-repair', '修复 Bot', digest(secret()), new Date(now()).toISOString())
+  db.prepare("UPDATE bot_handoffs SET status = 'queued', lease_hash = NULL, lease_until = NULL WHERE bot_id IN ('local-quality', 'local-repair') AND status = 'running'").run()
   const readProfile = db.prepare('SELECT payload, revision FROM bot_profiles WHERE bot_id = ?')
   const writeProfile = db.prepare('INSERT INTO bot_profiles VALUES (?, ?, ?) ON CONFLICT(bot_id) DO UPDATE SET payload=excluded.payload, revision=excluded.revision')
   const readReport = db.prepare('SELECT report_json, review_json FROM handoff_reports WHERE handoff_id = ?')
@@ -59,8 +62,14 @@ export function createBotHandoffs(db, transaction, now = Date.now) {
   const insertBot = db.prepare('INSERT INTO handoff_bots (id, name, token_hash, created_at) VALUES (?, ?, ?, ?)')
   const revokeBot = db.prepare('UPDATE handoff_bots SET enabled = 0 WHERE id = ? AND enabled = 1')
   const listForWork = db.prepare('SELECT * FROM bot_handoffs WHERE work_id = ? ORDER BY created_at DESC, rowid DESC')
+  const listAll = db.prepare('SELECT * FROM bot_handoffs ORDER BY updated_at DESC, created_at DESC, rowid DESC')
+  const readSummary = db.prepare(`SELECT
+    COUNT(CASE WHEN h.status IN ('manual', 'queued', 'running') THEN 1 END) AS activeCount,
+    COUNT(CASE WHEN h.status = 'done' AND r.review_json IS NULL AND json_extract(r.report_json, '$.type') = 'media-quality' THEN 1 END) AS awaitingReviewCount
+    FROM bot_handoffs h LEFT JOIN handoff_reports r ON r.handoff_id = h.id`)
   const get = db.prepare('SELECT * FROM bot_handoffs WHERE id = ?')
   const byRequest = db.prepare('SELECT * FROM bot_handoffs WHERE request_id = ?')
+  const repairOfQuality = db.prepare("SELECT id FROM bot_handoffs WHERE bot_id = 'local-repair' AND json_extract(packet, '$.sourceHandoffId') = ?")
   const insert = db.prepare(`INSERT INTO bot_handoffs (id, request_id, work_id, bot_id, bot_name, platform, instructions, packet, status, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
   const inbox = db.prepare(`SELECT id FROM bot_handoffs WHERE bot_id = ? AND
@@ -70,13 +79,19 @@ export function createBotHandoffs(db, transaction, now = Date.now) {
   const finishJob = db.prepare('UPDATE bot_handoffs SET status = ?, result = ?, lease_until = NULL, updated_at = ? WHERE id = ?')
 
   const timestamp = (time = now()) => new Date(time).toISOString()
+  function fingerprint(path) {
+    const stat = path && statSync(path, { throwIfNoEntry: false })
+    return stat?.isFile() ? { size: stat.size, mtimeMs: stat.mtimeMs } : null
+  }
+  const botProfileOf = id => id === 'local-repair' ? repairBotProfile : id === 'local-quality' ? qualityBotProfile : defaultBotProfile
+  const builtIn = id => id === 'local-quality' || id === 'local-repair'
   function profile(id) {
     const stored = readProfile.get(id)
-    return { profile: stored ? JSON.parse(stored.payload) : id === 'pi-local' ? piBotProfile : id === 'local-quality' ? qualityBotProfile : defaultBotProfile,
+    return { profile: stored ? JSON.parse(stored.payload) : id === 'pi-local' ? piBotProfile : botProfileOf(id),
       profileRevision: stored?.revision ?? 0 }
   }
   const bots = () => listBots.all().map(row => ({ ...row, enabled: Boolean(row.enabled), ...profile(row.id),
-    ...(row.id === 'local-quality' && { builtIn: true }) }))
+    ...(builtIn(row.id) && { builtIn: true }) }))
   function hydrate(row) {
     const packet = JSON.parse(row.packet)
     const saved = readReport.get(row.id)
@@ -94,17 +109,37 @@ export function createBotHandoffs(db, transaction, now = Date.now) {
       ].join('\n\n'),
     }
   }
+  function reportType(row) {
+    const resultType = JSON.parse(row.packet).botProfile?.resultType
+    return resultType === 'media-repair' ? 'media-repair' : resultType === 'media-quality' ? 'media-quality' : null
+  }
+  function checkedReport(row, report) {
+    const packet = JSON.parse(row.packet)
+    return reportType(row) === 'media-repair' ? repairReport(report, packet.assets) : qualityReport(report, packet.assets)
+  }
   function terminal(row, status, result, report) {
     const packet = JSON.parse(row.packet)
-    if (status === 'done' && packet.botProfile?.resultType === 'media-quality' && !report) return { errorStatus: 400, error: '此任务须交付结构化质检报告。' }
+    const kind = reportType(row)
+    if (status === 'done' && kind && !report) {
+      return { errorStatus: 400, error: kind === 'media-repair' ? '此任务须交付结构化修复报告。' : '此任务须交付结构化质检报告。' }
+    }
     if (report != null) {
-      if (status !== 'done') return { errorStatus: 400, error: '只能在质检完成时交回报告。' }
-      const checked = qualityReport(report, packet.assets)
+      if (status !== 'done') return { errorStatus: 400, error: kind === 'media-repair' ? '只能在修复完成时交回报告。' : '只能在质检完成时交回报告。' }
+      const checked = checkedReport(row, report)
       if (checked.error) return checked
       writeReport.run(row.id, JSON.stringify(checked.value))
     }
     finishJob.run(status, result, timestamp(), row.id)
     return { handoff: hydrate(get.get(row.id)) }
+  }
+  function replayOf(previous, { workId, botId, platform, sourceHandoffId, key }) {
+    if (previous.work_id !== workId || previous.bot_id !== botId || previous.platform !== platform) return false
+    const packet = JSON.parse(previous.packet)
+    return packet[key] === sourceHandoffId
+  }
+  function nextProfile(id) {
+    const current = profile(id)
+    return { ...current.profile, revision: current.profileRevision }
   }
 
   return {
@@ -119,6 +154,7 @@ export function createBotHandoffs(db, transaction, now = Date.now) {
         if (checked.error) return checked
         if (id === 'pi-local' && checked.value.resultType !== 'text') return { errorStatus: 400, error: 'Pi 发布 Bot 交付发布页面和交接记录。' }
         if (id === 'local-quality' && checked.value.resultType !== 'media-quality') return { errorStatus: 400, error: '素材质检 Bot 须交付质检报告。' }
+        if (id === 'local-repair' && checked.value.resultType !== 'media-repair') return { errorStatus: 400, error: '修复 Bot 须交付修复报告。' }
         writeProfile.run(id, JSON.stringify(checked.value), current.profileRevision + 1)
         return { bots: bots() }
       })
@@ -131,12 +167,14 @@ export function createBotHandoffs(db, transaction, now = Date.now) {
       return { bots: list, bot: list.find(item => item.id === id), token }
     },
     revoke(id) {
-      if (id === 'local-quality' || id === 'pi-local') return conflict('内置 Bot 不能撤销。')
+      if (builtIn(id) || id === 'pi-local') return conflict('内置 Bot 不能撤销。')
       if (!getBot.get(id)) return missing('找不到这个 Bot。')
       revokeBot.run(id)
       return { bots: bots() }
     },
     list(workId) { return listForWork.all(workId).map(hydrate) },
+    listAll() { return listAll.all().map(hydrate) },
+    summary() { return { ...readSummary.get() } },
     create({ workId, botId = null, botName = '临时 Bot', platform = '', instructions, packet, requestId = null }) {
       return transaction(() => {
         const previous = requestId && byRequest.get(requestId)
@@ -170,6 +208,7 @@ export function createBotHandoffs(db, transaction, now = Date.now) {
         const row = get.get(id)
         const stored = readReport.get(id)
         if (!row || row.status !== 'done' || !stored) return conflict('请先取得本次任务的质检报告。')
+        if (JSON.parse(stored.report_json).type === 'media-repair') return conflict('修复结果无需验收，请用修复结果重新质检。')
         if (stale) return conflict('素材已更新，请重新检查最新版本后再验收。')
         const previous = stored.review_json && JSON.parse(stored.review_json)
         if (previous) return previous.decision === decision && previous.note === note ? { handoff: hydrate(row) } : conflict('此报告已验收，请对新版本重新检查。')
@@ -201,6 +240,86 @@ export function createBotHandoffs(db, transaction, now = Date.now) {
         return terminal(row, error ? 'failed' : 'done', error || report.summary, report)
       })
     },
+    createRepair(qualityHandoffId, requestId = null) {
+      return transaction(() => {
+        const source = get.get(qualityHandoffId)
+        if (!source || source.bot_id !== 'local-quality') return missing('找不到这条素材质检任务。')
+        const stored = readReport.get(source.id)
+        const report = stored && JSON.parse(stored.report_json)
+        if (source.status !== 'done' || !report) return conflict('请先完成素材质检并交回报告。')
+        if (!report.issues?.length && !report.checks?.some(item => item.status === 'failed')) {
+          return conflict('本次质检没有需要修复的问题，请直接人工验收。')
+        }
+        const previous = requestId && byRequest.get(requestId)
+        if (previous) {
+          return replayOf(previous, { workId: source.work_id, botId: 'local-repair', platform: source.platform,
+            sourceHandoffId: source.id, key: 'sourceHandoffId' })
+            ? { handoff: hydrate(previous) } : conflict('本次修复请求已用于其他任务。')
+        }
+        if (repairOfQuality.get(source.id)) return conflict('这条质检已有修复任务，请刷新记录。')
+        const id = `handoff-${randomUUID()}`
+        const at = timestamp()
+        const packet = {
+          ...JSON.parse(source.packet), sourceHandoffId: source.id, sourceReport: report,
+          botProfile: nextProfile('local-repair'),
+        }
+        insert.run(id, requestId, source.work_id, 'local-repair', getBot.get('local-repair').name, source.platform,
+          '根据质检报告修复封面比例和过低音量，输出新素材并保留原素材；其余问题标记为需人工处理。',
+          JSON.stringify(packet), 'queued', at, at)
+        return { handoff: hydrate(get.get(id)) }
+      })
+    },
+    startRepair(id) {
+      return transaction(() => {
+        const row = get.get(id)
+        if (!row || row.bot_id !== 'local-repair') return missing('找不到本机素材修复任务。')
+        if (row.status !== 'queued') return conflict('这条修复已开始或结束，请刷新记录。')
+        const runToken = secret()
+        claimJob.run(digest(runToken), now() + 10 * 60_000, timestamp(), id)
+        return { handoff: hydrate(get.get(id)), runToken }
+      })
+    },
+    finishRepair(id, runToken, report, error) {
+      return transaction(() => {
+        const row = get.get(id)
+        if (!row || row.status !== 'running' || row.bot_id !== 'local-repair' || row.lease_hash !== digest(runToken)) return conflict('本次修复已取消或结束。')
+        return terminal(row, error ? 'failed' : 'done', error || report?.summary, report)
+      })
+    },
+    createQualityFromRepair(repairHandoffId, requestId = null) {
+      return transaction(() => {
+        const source = get.get(repairHandoffId)
+        if (!source || source.bot_id !== 'local-repair') return missing('找不到这条素材修复任务。')
+        const stored = readReport.get(source.id)
+        const repair = stored && JSON.parse(stored.report_json)
+        if (source.status !== 'done' || repair?.type !== 'media-repair') return conflict('请先完成修复任务并交回修复报告。')
+        const previous = requestId && byRequest.get(requestId)
+        if (previous) {
+          return replayOf(previous, { workId: source.work_id, botId: 'local-quality', platform: source.platform,
+            sourceHandoffId: source.id, key: 'sourceHandoffId' })
+            ? { handoff: hydrate(previous) } : conflict('本次质检请求已用于其他任务。')
+        }
+        const outputs = new Map()
+        for (const item of repair.items) if (item.status === 'fixed' && item.output) outputs.set(item.assetIndex, item.output)
+        if (!outputs.size) return conflict('本次修复没有产出新素材，请直接人工处理。')
+        const packet = JSON.parse(source.packet)
+        const assets = []
+        for (const [index, asset] of packet.assets.entries()) {
+          const output = outputs.get(index)
+          if (!output) { assets.push(asset); continue }
+          const current = fingerprint(output.path)
+          if (!current) return conflict('修复后的素材不可读取，请重新发起修复。')
+          assets.push({ ...asset, path: output.path, fingerprint: current })
+        }
+        const id = `handoff-${randomUUID()}`
+        const at = timestamp()
+        insert.run(id, requestId, source.work_id, 'local-quality', getBot.get('local-quality').name, source.platform,
+          '检查修复后的成片和封面，确认质检问题已解决，其余项目交回人工核对。',
+          JSON.stringify({ ...packet, assets, sourceHandoffId: source.id, sourceRepairReport: repair,
+            botProfile: nextProfile('local-quality') }), 'queued', at, at)
+        return { handoff: hydrate(get.get(id)) }
+      })
+    },
     worker(action, token, body) {
       return transaction(() => {
         const bot = typeof token === 'string' && /^[\w-]{43}$/.test(token) && authorize.get(digest(token))
@@ -217,7 +336,7 @@ export function createBotHandoffs(db, transaction, now = Date.now) {
         if (!row || row.bot_id !== bot.id || row.lease_hash !== digest(body.leaseToken)) return conflict('这次接单已失效。')
         if (action === 'finish' && row.status === body.status && row.result === body.result) {
           const saved = readReport.get(row.id)
-          if ((saved?.report_json ?? null) !== (body.report ? JSON.stringify(qualityReport(body.report, JSON.parse(row.packet).assets).value) : null)) return conflict('此任务已回填不同的质检结果。')
+          if ((saved?.report_json ?? null) !== (body.report ? JSON.stringify(checkedReport(row, body.report).value) : null)) return conflict('此任务已回填不同的质检结果。')
           return { handoff: hydrate(row) }
         }
         if (row.status !== 'running' || row.lease_until <= time) return conflict('这次接单已结束或过期。')

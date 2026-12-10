@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { createBotHandoffs } from '../bot-handoffs.mjs'
 import { botProfile, qualityReport, qualityBotProfile } from '../bot-contracts.mjs'
 
-function fixture(t) {
+function fixture(t, now = Date.now) {
   const db = new DatabaseSync(':memory:')
   t.after(() => db.close())
   const transaction = fn => {
@@ -12,7 +12,7 @@ function fixture(t) {
     try { const result = fn(); db.exec(result.error ? 'ROLLBACK' : 'COMMIT'); return result }
     catch (error) { db.exec('ROLLBACK'); throw error }
   }
-  const store = createBotHandoffs(db, transaction)
+  const store = createBotHandoffs(db, transaction, now)
   const packet = { version: 1, work: { id: 'work', title: '音轨检查', series: '测试' }, assets: [{role:'video', path:'input.mp4'}] }
   const create = (botId = 'local-quality', requestId) => store.create({ workId:'work', botId, botName:'检查 Bot', platform:'youtube',
     instructions:'检查音轨和字幕', packet, requestId })
@@ -91,4 +91,76 @@ test('worker report rejection is atomic and expired execution cannot replace rev
   assert.equal(store.worker('finish',bot.token,{...body,report}).error,undefined)
   assert.equal(store.worker('finish',bot.token,{...body,report:{...report,summary:'另一个结果'}}).errorStatus,409)
   assert.equal(db.prepare('SELECT count(*) AS n FROM handoff_reports').get().n,1)
+})
+
+test('global handoffs share work hydration, sort by update/create/rowid and never expose credentials', t => {
+  let time = Date.parse('2026-01-01T00:00:00Z')
+  const { db, store } = fixture(t, () => time)
+  const bot = store.register('跨作品执行器')
+  const create = (workId, botId = null) => store.create({ workId, botId, instructions: '整理作品',
+    packet: { work: { id: workId, title: workId }, assets: [] } }).handoff
+  const manual = create('first')
+  time += 1000
+  const queued = create('second', bot.bot.id)
+  const quality = create('first', 'local-quality')
+  const laterQuality = create('third', 'local-quality')
+  time += 1000
+  const later = create('third')
+  assert.deepEqual(store.listAll().map(row => row.id), [later.id, laterQuality.id, quality.id, queued.id, manual.id])
+  time += 1000
+  const lease = store.worker('claim', bot.token, {})
+  store.update(manual.id, 'cancelled', '')
+  assert.deepEqual(store.listAll().map(row => row.id), [queued.id, manual.id, later.id, laterQuality.id, quality.id])
+  assert.deepEqual(store.list('first').map(row => row.id), [quality.id, manual.id])
+  time += 16 * 60_000
+  const snapshot = () => ({ jobs: db.prepare('SELECT rowid, * FROM bot_handoffs ORDER BY rowid').all(),
+    bots: db.prepare('SELECT rowid, * FROM handoff_bots ORDER BY rowid').all() })
+  const before = snapshot()
+  const all = store.listAll()
+  assert.equal(all.find(row => row.id === queued.id).status, 'queued')
+  assert.equal(db.prepare('SELECT status FROM bot_handoffs WHERE id = ?').get(queued.id).status, 'running')
+  for (const workId of ['first', 'second', 'third']) {
+    for (const row of store.list(workId)) assert.deepEqual(all.find(item => item.id === row.id), row)
+  }
+  for (const row of all) assert.deepEqual(row, store.get(row.id))
+  assert.deepEqual(store.summary(), { activeCount: 4, awaitingReviewCount: 0 })
+  const serialized = JSON.stringify(all)
+  for (const secret of [bot.token, lease.leaseToken, ...before.bots.map(row => row.token_hash), ...before.jobs.map(row => row.lease_hash).filter(Boolean)]) {
+    assert.ok(!serialized.includes(secret))
+  }
+  assert.doesNotMatch(serialized, /"(?:token|token_hash|lease_hash|leaseToken|lease_until)":/)
+  assert.deepEqual(snapshot(), before)
+})
+
+test('persistent summary keeps active, pending review and reviewed results mutually exclusive', t => {
+  const { db, store, create } = fixture(t)
+  const summary = (activeCount, awaitingReviewCount) => assert.deepEqual(store.summary(), { activeCount, awaitingReviewCount })
+  summary(0, 0)
+  store.register('只有登记没有运行的 Bot')
+  summary(0, 0)
+  const manual = create(null).handoff
+  const pending = create().handoff
+  const accepted = create().handoff
+  const rejected = create().handoff
+  const failed = create().handoff
+  summary(5, 0)
+  store.update(manual.id, 'done', '文本交付完成')
+  summary(4, 0)
+  for (const job of [pending, accepted, rejected]) {
+    const run = store.startQuality(job.id)
+    store.finishQuality(job.id, run.runToken, report)
+  }
+  summary(1, 3)
+  store.review(accepted.id, 'accepted', '已核对画面和字幕')
+  summary(1, 2)
+  store.review(rejected.id, 'rejected', '请修改画面')
+  summary(1, 1)
+  const run = store.startQuality(failed.id)
+  store.finishQuality(failed.id, run.runToken, undefined, '素材无法读取')
+  summary(0, 1)
+  // Even an inconsistent legacy report cannot turn an active/failed/cancelled row into pending review.
+  for (const status of ['manual', 'queued', 'running', 'failed', 'cancelled', 'done']) {
+    db.prepare('UPDATE bot_handoffs SET status = ? WHERE id = ?').run(status, pending.id)
+    summary(['manual', 'queued', 'running'].includes(status) ? 1 : 0, status === 'done' ? 1 : 0)
+  }
 })

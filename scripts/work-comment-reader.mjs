@@ -7,6 +7,8 @@ import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { validAccountBinding } from '../account-bindings.mjs'
+import { accountEntries, inspectAccount, readProfiles, safeSessionReason } from './browser-account-session.mjs'
 
 const execute = promisify(execFile)
 const source = '抖音已登录公开作品页 · 全部评论'
@@ -14,23 +16,32 @@ const marker = 'WORK_COMMENT_RESULT='
 const pageSize = 20
 const nativeId = value => typeof value === 'string' && /^[1-9]\d{0,19}$/.test(value)
 
-function validate({ videoId, account, url, commentId, cursor } = {}) {
+export function validateCommentJob({ videoId, account, url, commentId, cursor, accountBinding, sourceAccount, cursorAccount, accountIdentity } = {}) {
   if (!nativeId(videoId)) throw Error('需要字符串形式的抖音作品 ID。')
   if (typeof account !== 'string' || !account.trim() || account.length > 128) throw Error('需要作品所属抖音账号的完整昵称。')
   account = account.trim()
+  if (accountBinding != null && (!validAccountBinding(accountBinding, 'douyin') || accountBinding.account !== account)) throw Error('invalid_job')
+  if ([sourceAccount, cursorAccount].some(name => name != null && (typeof name !== 'string' || !name.trim() || name.length > 128 || /[\u0000-\u001f\u007f]/u.test(name)))) throw Error('invalid_job')
   if (commentId != null && commentId !== '' && !nativeId(commentId)) throw Error('父评论 ID 无效。')
   let target
   try { target = new URL(url || `https://www.douyin.com/video/${videoId}`) } catch { throw Error('抖音作品链接无效。') }
   if (!['https://www.douyin.com','https://douyin.com'].includes(target.origin) || target.username || target.password ||
       ![`/video/${videoId}`, `/note/${videoId}`].includes(target.pathname.replace(/\/$/, ''))) throw Error('公开链接与抖音作品 ID 不匹配。')
-  const scope = createHash('sha256').update(JSON.stringify([videoId, account, commentId || ''])).digest('hex').slice(0,24)
+  const scopeFor = name => createHash('sha256').update(JSON.stringify([videoId, name, commentId || ''])).digest('hex').slice(0,24)
+  const scope = scopeFor(account)
+  // Old cache cursors keep their original namespace. These labels come from the
+  // service's verified cache/target relationship, not from a public author name.
+  const scopes = new Set([account, ...(accountBinding ? [sourceAccount, cursorAccount].filter(Boolean) : [])].map(scopeFor))
   let after = ''
   if (cursor != null && cursor !== '' && cursor !== '0') {
     const parts = typeof cursor === 'string' ? cursor.split('.') : []
-    if (parts.length !== 2 || parts[0] !== scope || !nativeId(parts[1])) throw Error('评论游标与当前作品、账号或楼层不匹配。')
+    if (parts.length !== 2 || !scopes.has(parts[0]) || !nativeId(parts[1])) throw Error('评论游标与当前作品、账号或楼层不匹配。')
     after = parts[1]
   }
-  return { videoId, account, url: `https://www.douyin.com${target.pathname.replace(/\/$/, '')}`, commentId: commentId || '', scope, after }
+  return { videoId, account, url: `https://www.douyin.com${target.pathname.replace(/\/$/, '')}`, commentId: commentId || '', scope, after,
+    ...(accountIdentity && { accountIdentity: structuredClone(accountIdentity) }),
+    ...(accountBinding != null && { accountBinding: structuredClone(accountBinding),
+      ...(sourceAccount && { sourceAccount }), ...(cursorAccount && { cursorAccount }) }) }
 }
 
 // Executed by Page.evaluate. Only rendered DOM is used, including the public profile
@@ -136,9 +147,40 @@ export function selectCommentPage(state, job, stopped = false) {
 }
 
 async function browse(job) {
-  const task = await taskSpace(`抖音作品评论 ${job.videoId} ${randomUUID().slice(0,8)}`)
+  const binding = job.accountBinding
+  if (binding != null && (!validAccountBinding(binding, 'douyin') || binding.account !== job.account)) throw Error('invalid_job')
+  if (binding) {
+    const available = await readProfiles()
+    if (available.error || !available.profiles.some(row => row.id === binding.profileId)) throw Error('profile_unavailable')
+  }
+  const name = `抖音作品评论 ${job.videoId} ${randomUUID().slice(0,8)}`
+  const task = binding ? await taskSpace(name, { profileId: binding.profileId }) : await taskSpace(name)
+  let cleanupAllowed = !binding, failed = false
+  const checkProfile = async () => {
+    cleanupAllowed = false
+    let entries
+    try { entries = await listTaskSpaces() } catch { throw Error('profile_unverified') }
+    const matches = Array.isArray(entries) ? entries.filter(entry => entry?.id === task.spaceId) : []
+    if (!Number.isSafeInteger(task.spaceId) || task.spaceId < 1 || matches.length !== 1) throw Error('space_unavailable')
+    const entry = matches[0]
+    if (typeof entry.profileId !== 'string' || !entry.profileId.trim()) throw Error('profile_unverified')
+    if (entry.profileId !== binding.profileId) throw Error('profile_mismatch')
+    // taskSpace can return a space with an existing name; only touch our own active one.
+    if (entry.name !== name || entry.ownership !== 'agent') throw Error('browser_control_required')
+    cleanupAllowed = true
+  }
+  const checkIdentity = async page => {
+    await page.goto(accountEntries.douyin, { timeout: 15000 })
+    const identity = await inspectAccount(page, 'douyin')
+    if (identity.error) throw Error(identity.error)
+    // Creator UID and public author sec_uid belong to different namespaces.
+    if (identity.nativeType !== binding.nativeType || identity.nativeId !== binding.nativeId) throw Error('account_mismatch')
+    return identity
+  }
   try {
+    if (binding) await checkProfile()
     const page = task.page('p1')
+    const observed = binding ? await checkIdentity(page) : null
     await page.goto(job.url)
     const list = '[data-e2e="video-detail"] [data-e2e="comment-list"]'
     try {
@@ -147,9 +189,35 @@ async function browse(job) {
         const list = document.querySelector('[data-e2e="comment-list"]')
         return list?.querySelector('[data-e2e="comment-item"]') || /暂无评论|还没有评论|没有更多评论/.test(list?.innerText || '')
       }, undefined, { timeout: 10000 })
-    } catch { throw Error('已登录公开作品页的评论区未就绪，请核对登录、作品权限和页面提示。') }
-    return await readLoadedPage(page, job)
-  } finally { await task.finish({ keep: [] }) }
+    } catch (e) {
+      if (binding && safeSessionReason(e) === 'browser_control_required') throw e
+      throw Error('已登录公开作品页的评论区未就绪，请核对登录、作品权限和页面提示。')
+    }
+    // Native UID authorizes the binding; the public author must still match that
+    // account's real current name, and its sec_uid must equal the signed-in composer.
+    const result = await readLoadedPage(page, observed ? { ...job, account: observed.name } : job)
+    if (binding) {
+      await checkProfile()
+      const identityPage = await task.newPage()
+      let identityError
+      try { await checkIdentity(identityPage) }
+      catch (e) { identityError = e; throw e }
+      finally {
+        if (safeSessionReason(identityError) !== 'browser_control_required') {
+          try { await identityPage.close() } catch (e) { if (!identityError) throw e }
+        }
+      }
+    }
+    return { ...result, ...(observed && { account: job.account, sourceAccount: job.sourceAccount ?? job.account, observedAccount: observed.name }) }
+  } catch (e) {
+    failed = true
+    if (binding && safeSessionReason(e) === 'browser_control_required') cleanupAllowed = false
+    throw e
+  } finally {
+    if (cleanupAllowed) {
+      try { await task.finish({ keep: [] }) } catch (e) { if (!binding || !failed) throw e }
+    }
+  }
 }
 
 export async function readLoadedPage(page, job) {
@@ -206,7 +274,7 @@ function browserBinary() {
 }
 
 export async function readComments(input) {
-  const job = validate(input)
+  const job = validateCommentJob(input)
   const dir = await mkdtemp(join(tmpdir(), 'creator-work-comments-'))
   try {
     const path = join(dir, 'input.json'), worker = new URL(import.meta.url)

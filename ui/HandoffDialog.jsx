@@ -4,6 +4,7 @@ import { editionForPlatform } from '../work-editions.mjs'
 import { Action, FilterSelect } from './ViewParts'
 import { useDesk } from './shared'
 import QualityReport, { isQualityReport } from './QualityReport'
+import RepairReport, { isRepairReport } from './RepairReport'
 import ResultContent from './ResultContent'
 
 const handoffsPath = '/api/agent/handoffs'
@@ -54,7 +55,7 @@ function useDialogList(request, path, key) {
   return { items, setItems, loading, error, reload }
 }
 
-function useWrite() {
+export function useWrite() {
   const pending = useRef(false)
   const [busy, setBusy] = useState(false)
   const [target, setTarget] = useState(null)
@@ -128,7 +129,7 @@ function ProfileSnapshot({ profile, snapshot = true }) {
   </details>
 }
 
-function HandoffRecord({ handoff, platformName, disabled, executing, error, onUpdate, onReview, onQuality, onRecheck }) {
+export function HandoffRecord({ handoff, platformName, disabled, executing, repairing = false, rechecking = false, error, onUpdate, onReview, onQuality, onRecheck, onRepair, onRecheckRepair, showHeading = true }) {
   const [result, setResult] = useState('')
   const [note, setNote] = useState('')
   const active = activeStatuses.has(handoff.status)
@@ -137,6 +138,10 @@ function HandoffRecord({ handoff, platformName, disabled, executing, error, onUp
   const awaitingReview = handoff.status === 'done' && handoff.report && !review
   const status = executing ? 'running' : awaitingReview ? 'awaiting_user' : handoff.status
   const statusLabel = executing ? '执行质检中…' : awaitingReview ? '待验收' : statusLabels[handoff.status] ?? handoff.status
+  const qualityIssues = isQualityReport(handoff.report) && handoff.status === 'done' && ((Array.isArray(handoff.report.issues) && handoff.report.issues.length > 0) ||
+    (Array.isArray(handoff.report.checks) && handoff.report.checks.some(check => check?.status === 'failed')))
+  const needsRepair = Boolean(qualityIssues) && handoff.botId === 'local-quality' && Boolean(onRepair)
+  const canRecheckRepair = handoff.botId === 'local-repair' && handoff.status === 'done' && Boolean(onRecheckRepair)
 
   function recordResult(event) {
     event.preventDefault()
@@ -154,19 +159,21 @@ function HandoffRecord({ handoff, platformName, disabled, executing, error, onUp
   }
 
   return <article className="channel-detail handoff-record" data-handoff-id={handoff.id} aria-busy={executing || undefined}>
-    <div className="channel-top">
+    {showHeading && <div className="channel-top">
       <h3>{handoff.botName || (handoff.botId ?? '临时 Bot')}</h3>
       <span className={`agent-status ${status}`}>{statusLabel}</span>
       {review && <span className={`agent-status ${review.decision === 'accepted' ? 'done' : 'failed'}`}>{review.decision === 'accepted' ? '已验收' : '已退回'}</span>}
       {platformName && <span className="work-sub">{platformName}</span>}
       <RecordTime value={handoff.updatedAt ?? handoff.createdAt} />
-    </div>
+    </div>}
     {handoff.packet?.botProfile && <ProfileSnapshot profile={handoff.packet.botProfile} />}
     {handoff.instructions && <details className="fields">
       <summary>交接指令</summary>
       <label className="wide">已提交的交接指令<textarea readOnly rows={2} value={handoff.instructions} /></label>
     </details>}
-    {handoff.report && (isQualityReport(handoff.report) ? <QualityReport handoff={handoff} /> : <FormError message="暂不支持此报告类型或版本。" />)}
+    {handoff.report && (isQualityReport(handoff.report) ? <QualityReport handoff={handoff} />
+      : isRepairReport(handoff.report) ? <RepairReport handoff={handoff} />
+      : <FormError message="暂不支持此报告类型或版本。" />)}
     {handoff.result && handoff.result !== handoff.report?.summary && <section className="handoff-text-result" aria-label="处理结果">
       <h4>处理结果</h4>
       <ResultContent text={handoff.result} />
@@ -183,6 +190,8 @@ function HandoffRecord({ handoff, platformName, disabled, executing, error, onUp
       </>}
       {handoff.botId === 'local-quality' && handoff.status === 'queued' && <Action disabled={disabled} onClick={() => onQuality(handoff.id)}>{executing ? '执行质检中…' : '执行质检'}</Action>}
       {reportTask && terminalStatuses.has(handoff.status) && <Action disabled={disabled} onClick={() => onRecheck(handoff.id)}>重新检查</Action>}
+      {needsRepair && <Action data-repair-handoff={handoff.id} disabled={disabled || repairing} onClick={() => onRepair(handoff.id)}>{repairing ? '正在交给修复 Bot…' : '交给修复 Bot'}</Action>}
+      {canRecheckRepair && <Action data-recheck-repair={handoff.id} disabled={disabled || rechecking} onClick={() => onRecheckRepair(handoff.id)}>{rechecking ? '正在重新质检…' : '用修复结果重新质检'}</Action>}
       {active && <Action disabled={disabled} onClick={() => onUpdate(handoff.id, 'cancelled')}>取消交接</Action>}
     </div>
     {awaitingReview && isQualityReport(handoff.report) && <form className="fields handoff-review" onSubmit={recordReview}>
@@ -223,6 +232,8 @@ export function HandoffDialog({ work, dialog, request, setDialog }) {
   const autofill = useRef(dialog?.instructionsAutofill ?? null)
   const attempt = useRef(null)
   const recheckAttempts = useRef(new Map())
+  const repairAttempts = useRef(new Map())
+  const recheckRepairAttempts = useRef(new Map())
   const [piBot, setPiBot] = usePiBot(catalog)
   const enabledBots = bots.items.filter(bot => bot.enabled && bot.id !== 'pi-local')
   const pi = piBot?.status !== 'unavailable' ? piBot : null
@@ -307,6 +318,22 @@ export function HandoffDialog({ work, dialog, request, setDialog }) {
     })
   }
 
+  function repair(id) {
+    if (!repairAttempts.current.has(id)) repairAttempts.current.set(id, crypto.randomUUID())
+    void write.run(`repair:${id}`, async () => {
+      const { handoff } = await request(`${handoffsPath}/repair`, { id, requestId: repairAttempts.current.get(id) })
+      history.setItems(items => [handoff, ...items.filter(item => item.id !== handoff.id)])
+    }).finally(() => repairAttempts.current.delete(id))
+  }
+
+  function recheckRepair(id) {
+    if (!recheckRepairAttempts.current.has(id)) recheckRepairAttempts.current.set(id, crypto.randomUUID())
+    void write.run(`recheck-repair:${id}`, async () => {
+      const { handoff } = await request(`${handoffsPath}/quality-from-repair`, { id, requestId: recheckRepairAttempts.current.get(id) })
+      history.setItems(items => [handoff, ...items.filter(item => item.id !== handoff.id)])
+    }).finally(() => recheckRepairAttempts.current.delete(id))
+  }
+
   if (managing) return <BotRegistry bots={bots} piBot={piBot} setPiBot={setPiBot} request={request} close={() => setManaging(false)} back />
 
   return <Modal id="handoff" titleId="handoff-title" className="dialog-md" setDialog={() => { if (!write.busy) setDialog(null) }}>
@@ -338,8 +365,11 @@ export function HandoffDialog({ work, dialog, request, setDialog }) {
         {history.loading && <p className="work-sub" role="status">正在读取交接记录…</p>}
         {!history.loading && !history.error && history.items.length === 0 && <p className="edition-empty">暂无交接记录。</p>}
         {history.items.map(handoff => <HandoffRecord key={handoff.id} handoff={handoff} disabled={write.busy || history.loading}
-          executing={write.target === `quality:${handoff.id}`} platformName={platform(handoff.platform)?.name ?? handoff.platform}
-          error={write.errorFor(handoff.id) || write.errorFor(`quality:${handoff.id}`)} onUpdate={update} onReview={review} onQuality={executeQuality} onRecheck={recheck} />)}
+          executing={write.target === `quality:${handoff.id}`} repairing={write.target === `repair:${handoff.id}`}
+          rechecking={write.target === `recheck-repair:${handoff.id}`}
+          platformName={platform(handoff.platform)?.name ?? handoff.platform}
+          error={write.errorFor(handoff.id) || write.errorFor(`quality:${handoff.id}`) || write.errorFor(`repair:${handoff.id}`) || write.errorFor(`recheck-repair:${handoff.id}`)}
+          onUpdate={update} onReview={review} onQuality={executeQuality} onRecheck={recheck} onRepair={repair} onRecheckRepair={recheckRepair} />)}
       </section>
     </div>
     <footer className="dialog-footer">

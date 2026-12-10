@@ -1,4 +1,5 @@
 import { readComments } from './scripts/work-comment-reader.mjs'
+import { validAccountIdentity } from './account-bindings.mjs'
 
 // GET reads the local cache. Only an explicit POST calls the reader. Both return
 // {items,status,message,source,updatedAt,url,hasMore}. Cursors stay in SQLite.
@@ -7,6 +8,11 @@ import { readComments } from './scripts/work-comment-reader.mjs'
 const nativeId = value => typeof value === 'string' && /^[1-9]\d{0,19}$/.test(value)
 const label = value => typeof value === 'string' && value.trim() && !/[\u0000-\u001f\u007f]/u.test(value)
 const commentId = value => label(value) && value.length <= 256
+const sameIdentity = (a, b) => Boolean(a && b && a.nativeType === b.nativeType && a.nativeId === b.nativeId)
+function verifiedIdentity(value) {
+  return validAccountIdentity('douyin', value) && label(value.profileId)
+    ? { nativeType: value.nativeType, nativeId: value.nativeId, profileId: value.profileId } : undefined
+}
 const empty = () => ({ items: [], source: '', updatedAt: null, url: '', hasMore: false })
 const result = (code, status, message, view = empty()) => ({ code, body: { ...view, status, message } })
 const unavailable = message => result(200, 'unavailable', message)
@@ -22,7 +28,7 @@ function permalink(value) {
   } catch { return null }
 }
 
-function targetFor({ works, snapshots }, workId) {
+function targetFor({ works, snapshots }, workId, resolve = () => null) {
   const work = works.find(w => w.id === workId)
   if (!work) return result(404, 'unavailable', '找不到这件作品。')
   const channel = work.channels?.douyin
@@ -31,20 +37,39 @@ function targetFor({ works, snapshots }, workId) {
   const observations = evidence.filter(s => s.workId === workId)
   const linked = permalink(channel.url)
   const ids = new Set([channel.platformWorkId, linked?.id, ...observations.map(s => s.platformWorkId)].filter(id => id != null && id !== ''))
-  const accounts = new Set([channel.account, channel.configuredAccount, ...observations.map(s => s.account)].filter(Boolean))
-  const [videoId] = ids, [account] = accounts
-  const exact = observations.some(s => ['id', 'url'].includes(s.match) && s.account === account)
+  const identities = [{ account: channel.account, identity: verifiedIdentity(channel.accountIdentity) },
+    { account: channel.configuredAccount }, ...observations.map(s => ({ account: s.account, identity: verifiedIdentity(s.accountIdentity) }))]
+    .filter(row => row.account)
+  const accounts = new Set(identities.map(row => row.account))
+  const [videoId] = ids, sourceAccount = channel.account || [...accounts][0]
+  const accountIdentity = verifiedIdentity(channel.accountIdentity)
+  if (accountIdentity && identities.some(row => row.identity && !sameIdentity(row.identity, accountIdentity))) {
+    return unavailable('抖音发布账号尚未核实，或与作品记录冲突。')
+  }
+  let account = sourceAccount
+  if (accounts.size > 1) {
+    const primary = resolve(sourceAccount, accountIdentity)
+    account = primary?.account ?? sourceAccount
+    for (const row of identities) {
+      const binding = row.account === sourceAccount && !row.identity ? primary : resolve(row.account, row.identity)
+      if ((primary && binding && !sameIdentity(primary, binding)) ||
+          (row.identity && primary && !sameIdentity(row.identity, primary)) || (binding?.account ?? row.account) !== account) {
+        return unavailable('抖音发布账号尚未核实，或与作品记录冲突。')
+      }
+    }
+  }
+  const exact = observations.some(s => ['id', 'url'].includes(s.match) && accounts.has(s.account))
   if (ids.size !== 1 || !nativeId(videoId) || (channel.url && !linked) || !(linked || channel.platformWorkId || exact)) {
     return unavailable('抖音作品 ID 或发布链接尚未核实，或与流量快照冲突。')
   }
-  if (accounts.size !== 1 || !label(account) || account.length > 128 || account.trim() !== account || !(channel.account || exact)) {
+  if (!accounts.size || [...accounts].some(name => !label(name) || name.length > 128 || name.trim() !== name) || !(channel.account || exact)) {
     return unavailable('抖音发布账号尚未核实，或与作品记录冲突。')
   }
   if (works.some(w => w.id !== workId && (w.channels?.douyin?.platformWorkId === videoId || permalink(w.channels?.douyin?.url)?.id === videoId)) ||
       evidence.some(s => s.workId !== workId && s.platformWorkId === videoId)) {
     return unavailable('此抖音作品 ID 已关联多件作品，请核对发布记录。')
   }
-  return { videoId, account, url: linked?.url ?? `https://www.douyin.com/video/${videoId}` }
+  return { videoId, account, sourceAccount, ...(accountIdentity && { accountIdentity }), url: linked?.url ?? `https://www.douyin.com/video/${videoId}` }
 }
 
 const firstPage = () => ({ cursor: null, seen: [] })
@@ -79,10 +104,17 @@ function mergeItems(existing, incoming, root) {
   return [...items.values()]
 }
 
-function boundCache(row, { videoId, account, url }) {
-  if (row?.video_id !== videoId || row.account !== account) return null
+function boundCache(row, target, resolve) {
+  const { videoId, account, sourceAccount, accountIdentity, url } = target
+  if (row?.video_id !== videoId) return null
   const cache = JSON.parse(row.payload)
-  return (cache.url ?? `https://www.douyin.com/video/${videoId}`) === url ? cache : null
+  if (cache.accountIdentity && accountIdentity && !sameIdentity(cache.accountIdentity, accountIdentity)) return null
+  let related = row.account === account || row.account === sourceAccount || cache.sourceAccount === sourceAccount || sameIdentity(cache.accountIdentity, accountIdentity)
+  if (!related) {
+    const current = resolve(sourceAccount, accountIdentity), previous = resolve(row.account, verifiedIdentity(cache.accountIdentity))
+    related = sameIdentity(current, previous)
+  }
+  return related && (cache.url ?? `https://www.douyin.com/video/${videoId}`) === url ? cache : null
 }
 
 function publicView(cache, url) {
@@ -91,7 +123,7 @@ function publicView(cache, url) {
   return { items, source: cache.source, updatedAt: cache.updatedAt, url, hasMore: cache.page.cursor !== null }
 }
 
-export function createWorkComments({ db, catalog, reader = readComments }) {
+export function createWorkComments({ db, catalog, accountBinding = () => null, reader = readComments }) {
   db.exec(`CREATE TABLE IF NOT EXISTS work_comments (
     work_id TEXT PRIMARY KEY, video_id TEXT NOT NULL, account TEXT NOT NULL, payload TEXT NOT NULL)`)
   const cached = db.prepare('SELECT video_id,account,payload FROM work_comments WHERE work_id=?')
@@ -108,11 +140,22 @@ export function createWorkComments({ db, catalog, reader = readComments }) {
         post && (!['refresh', 'more', 'replies'].includes(action) || action === 'replies' && !commentId(parentId))) {
       return result(400, 'error', '请选择有效的抖音作品和评论操作。')
     }
-    const target = targetFor(catalog(), workId)
+    // A local lookup may establish an existing alias/identity relationship for a cache;
+    // it never opens a browser, rewrites that cache, or registers page-observed names.
+    const resolved = new Map()
+    const resolve = (name, identity) => {
+      const key = JSON.stringify([name, identity])
+      if (!resolved.has(key)) {
+        const binding = accountBinding('douyin', name, identity)
+        resolved.set(key, binding == null ? null : structuredClone(binding))
+      }
+      return resolved.get(key)
+    }
+    const target = targetFor(catalog(), workId, resolve)
     if (target.body) return target
-    const { videoId, account, url } = target
+    const { videoId, account, sourceAccount, accountIdentity, url } = target
     const row = cached.get(workId)
-    const cache = boundCache(row, target)
+    const cache = boundCache(row, target, resolve)
     const view = publicView(cache, url)
     if (!post) {
       if (running === workId) return result(200, 'busy', '正在读取这件作品的评论。', view)
@@ -126,10 +169,18 @@ export function createWorkComments({ db, catalog, reader = readComments }) {
     const previous = action === 'more' ? cache.page : parent?.replyPage ?? firstPage()
     running = workId
     try {
-      let next, failure
+      let next, failure, readAccount = account
       try {
-        const page = await reader({ videoId, account, url, commentId: parentId ?? null, cursor: previous.cursor })
+        const binding = resolve(sourceAccount, accountIdentity)
+        readAccount = binding?.account ?? account
+        const cursorAccount = previous.scopeAccount ?? row?.account ?? sourceAccount
+        const job = { videoId, account: readAccount, url, commentId: parentId ?? null, cursor: previous.cursor,
+          ...(accountIdentity && { accountIdentity }),
+          ...(binding != null && { accountBinding: structuredClone(binding), sourceAccount,
+            ...(previous.cursor != null && { cursorAccount }) }) }
+        const page = await reader(job)
         const pagination = nextPage(page, previous)
+        if (binding && pagination.cursor != null) pagination.scopeAccount = readAccount
         let items
         if (parent) {
           const replies = mergeItems(parent.replies, page.items, false)
@@ -137,17 +188,24 @@ export function createWorkComments({ db, catalog, reader = readComments }) {
         } else {
           items = mergeItems(action === 'more' ? cache.items : [], page.items, true)
         }
-        next = { items, url, page: parent ? cache.page : pagination, source: page.source, updatedAt: new Date().toISOString() }
+        const preserveScope = pagination => pagination?.cursor != null && !pagination.scopeAccount
+          ? { ...pagination, scopeAccount: row?.account ?? sourceAccount } : pagination
+        if (binding) items = items.map(i => i.replyPage ? { ...i, replyPage: preserveScope(i.replyPage) } : i)
+        next = { items, url, page: parent ? (binding ? preserveScope(cache.page) : cache.page) : pagination,
+          source: page.source, updatedAt: new Date().toISOString(),
+          ...(binding && { sourceAccount, accountIdentity: verifiedIdentity(binding),
+            ...(label(page.observedAccount) && { observedAccount: page.observedAccount }) }) }
       } catch (e) {
         failure = e?.message || '未能读取抖音评论。'
       }
-      const current = targetFor(catalog(), workId)
+      const current = targetFor(catalog(), workId, resolve)
       if (current.body) return current
-      if (current.url !== url || current.account !== account) return unavailable('读取期间作品绑定已变更，请重新打开评论。')
+      if (current.url !== url || (current.sourceAccount !== sourceAccount && !sameIdentity(current.accountIdentity, accountIdentity)) ||
+          (current.accountIdentity && accountIdentity && !sameIdentity(current.accountIdentity, accountIdentity))) return unavailable('读取期间作品绑定已变更，请重新打开评论。')
       if (failure) return result(200, 'error', failure, view)
-      const written = save.run(workId, videoId, account, JSON.stringify(next), row?.payload ?? null, row?.video_id ?? null, row?.account ?? null)
+      const written = save.run(workId, videoId, readAccount, JSON.stringify(next), row?.payload ?? null, row?.video_id ?? null, row?.account ?? null)
       if (!written.changes) {
-        const data = boundCache(cached.get(workId), target)
+        const data = boundCache(cached.get(workId), target, resolve)
         return result(409, 'busy', '另一工作台已更新评论，请重新读取缓存。', publicView(data, url))
       }
       return result(200, next.items.length ? 'ok' : 'empty', next.items.length ? '评论已更新。' : '这件作品暂无评论。', publicView(next, url))

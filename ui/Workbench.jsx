@@ -283,6 +283,7 @@ export default function Workbench() {
     else if (data.agentPick || data.handoffWork) setDialog({ type: 'handoff', workId: data.handoffWork || data.agentPick, edition: data.edition })
     else if ('manageHandoffBots' in data) setDialog({ type: 'handoff-bots' })
     else if (data.agentModel) setDialog({ type: 'model', id: data.agentModel })
+    else if (data.agentRetry) setDialog({ type: 'retry', id: data.agentRetry })
     else if (data.agentBindBot) await act(data.agentBindBot, '/api/agent/bots/bind', {})
     else if (data.agentStart) await act(data.agentStart, '/api/agent/start', {})
     else if (data.agentResume) await act(data.agentResume, '/api/agent/resume', data.refreshMaterials ? { refreshMaterials: true } : {})

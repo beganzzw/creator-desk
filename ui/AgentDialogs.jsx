@@ -68,6 +68,49 @@ export function ModelDialog({ task, ...props }) {
   </Modal>
 }
 
+export function RetryTaskDialog({ task, ...props }) {
+  const { workById, platform } = useDesk()
+  const { error, busy, save } = useDialogSave(props)
+  const [reply, setReply] = useState(task.result?.userReply ?? '')
+  const binding = task.result?.accountBinding
+  const title = workById(task.workId)?.title ?? task.workId
+  const place = platform(task.platform)?.name ?? task.platform
+  const materials = task.details?.materials
+  const depth = Number.isInteger(task.result?.retryDepth) ? task.result.retryDepth : 0
+  const ready = reply.trim().length >= 4
+  function send(dispatch) {
+    if (!ready || busy) return
+    void save(async () => {
+      const { catalog } = await props.request('/api/agent/retry', { id: task.id, reply: reply.trim(), ...(dispatch ? {} : { dispatch: false }) })
+      return { catalog }
+    })
+  }
+  return <Modal id="agent-retry" titleId="agent-retry-title" className="dialog-md" setDialog={props.setDialog}>
+    <form id="agent-retry-form" onSubmit={event => { event.preventDefault(); send(true) }}>
+      <DialogHeader id="agent-retry" titleId="agent-retry-title" title="回复失败任务" subtitleId="agent-retry-task">{title} · {place}</DialogHeader>
+      <div className="dialog-body fields">
+        <dl className="bot-publish-facts wide">
+          <div><dt>原任务</dt><dd>{task.id} · {task.statusLabel}</dd></div>
+          <div><dt>失败原因</dt><dd>{typeof task.result?.message === 'string' ? task.result.message.split(/\r?\n/)[0].slice(0, 200) : '未记录'}</dd></div>
+          <div><dt>目标账号</dt><dd>{binding ? `${binding.account} · ${binding.profileName}` : task.result?.expectedAccount || '沿用原方式'}</dd></div>
+          <div><dt>当前素材</dt><dd>{materials?.title || '未读取到标题'}</dd></div>
+          <div><dt>已重新派发</dt><dd>{depth ? `${depth} 次` : '未重新派发'}</dd></div>
+        </dl>
+        <label className="wide">回复
+          <textarea rows={3} maxLength={500} value={reply} disabled={busy}
+            onChange={event => setReply(event.target.value)} />
+        </label>
+        <p className="wide dialog-lead">回复会告诉 Bot 这次发生了什么、要改什么；只有「按回复重新准备」才会新建任务。若已在平台发布，请改用任务行的「核对已发」。</p>
+        <FormError id="agent-retry-error" message={error} />
+      </div>
+      <footer className="dialog-footer"><Cancel id="agent-retry" />
+        <button type="button" className="btn btn-pill" disabled={busy || !ready} onClick={() => send(false)}>仅记录回复</button>
+        <button type="submit" className="btn btn-primary" disabled={busy || !ready}>{busy ? '处理中…' : '按回复重新准备'}</button>
+      </footer>
+    </form>
+  </Modal>
+}
+
 export function EnqueueDialog({ work, ...props }) {
   const desk = useDesk()
   const { error, setError, busy, save } = useDialogSave(props)

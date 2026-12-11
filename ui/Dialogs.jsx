@@ -4,7 +4,7 @@ import { editionForPlatform, editionLabels } from '../work-editions.mjs'
 import { metricText } from './TrafficSync'
 import { Cancel, DialogHeader, FormError, Modal, publishPlatforms, useDialogSave } from './DialogParts'
 import { Action, FilterSelect, StickerChanges, stickerSyncSummary } from './ViewParts'
-import { EnqueueDialog, ModelDialog } from './AgentDialogs'
+import { EnqueueDialog, ModelDialog, RetryTaskDialog } from './AgentDialogs'
 import { HandoffBotDialog, HandoffDialog } from './HandoffDialog'
 import { PlanDialog, WorkDialog } from './RecordDialogs'
 import { registerPublishWatch } from '../chrome-extension/desk-api'
@@ -509,7 +509,7 @@ export default function Dialogs({ dialog, setDialog, refresh, reportError, actio
   const { catalog, workById } = useDesk()
   const props = { dialog, setDialog, refresh, reportError, request }
   const work = catalog && dialog?.workId ? workById(dialog.workId) : null
-  const task = dialog?.type === 'model' && catalog?.agentTasks?.find(item => item.id === dialog.id)
+  const task = dialog?.type === 'model' || dialog?.type === 'retry' ? catalog?.agentTasks?.find(item => item.id === dialog.id) : null
   let content = null
   switch (dialog?.type) {
     case 'detail': content = work && <DetailDialog work={work} dialog={dialog} setDialog={setDialog} actionError={actionError} request={request} />; break
@@ -523,6 +523,9 @@ export default function Dialogs({ dialog, setDialog, refresh, reportError, actio
       if (task && (task.status === 'awaiting_login' || task.canResume === true || (task.status === 'queued' && task.autoStart !== true))) {
         content = <ModelDialog task={task} {...props} />
       }
+      break
+    case 'retry':
+      content = task && <RetryTaskDialog task={task} {...props} />
       break
     case 'publish': content = work && <PublishTarget work={work} setDialog={setDialog} actionError={actionError} />; break
     case 'help': content = <PublishHelp {...props} />; break

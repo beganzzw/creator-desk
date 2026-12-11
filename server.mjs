@@ -779,6 +779,51 @@ function requestImmediateReceipt(row, manualPublished = false) {
   return { taskId: row.id, status: 'awaiting_user', watching: true, message }
 }
 
+function retryTask(row, body = {}) {
+  const reply = textField(body?.reply, 500)
+  if (reply.length < 4) return { errorStatus: 400, error: '请填写回复，说明已改动的素材、平台状态或下一步。' }
+  if (!row || !['failed', 'cancelled'].includes(row.status)) return { errorStatus: 409, error: '只有已失败或已取消的任务可以回复或重新派发。' }
+  const previous = JSON.parse(row.result_json)
+  if (body?.dispatch === false) {
+    const now = nowBeijing()
+    const log = Array.isArray(previous.log) ? previous.log.slice(-19) : []
+    log.push({ at: now, status: row.status, text: `人工回复：${reply}` })
+    updateTaskRow.run(row.status, row.note, JSON.stringify({ ...previous, userReply: reply, userReplyAt: now, log }), now, row.id)
+    return { recorded: true, task: hydrateTask(getTaskRow.get(row.id)) }
+  }
+  const details = publishDetails(row.work_id, row.platform)
+  if (!details) return { errorStatus: 404, error: '找不到任务对应的作品或平台。' }
+  if (details.blocked) return { errorStatus: 409, error: details.blocked }
+  const binding = previous.accountBinding
+  if (binding && ((previous.accountProtocol != null && previous.accountProtocol !== 1) || !validAccountBinding(binding, row.platform))) {
+    return { errorStatus: 409, error: '原任务的账号环境记录不完整，请先核对账号后再派发。' }
+  }
+  if (findActiveTask.get(row.work_id, row.platform)) return { errorStatus: 409, error: '该作品和平台已有活动任务，请等待其结束后再派发。' }
+  // A repeated click or the same reply must not reproduce the same failure silently.
+  if (previous.userReply === reply) return { errorStatus: 409, error: '与上次回复相同，未改变任何条件；请补充新情况或改用核对已发。' }
+  const depth = (Number.isInteger(previous.retryDepth) ? previous.retryDepth : 0) + 1
+  if (depth > 3) return { errorStatus: 409, error: '该任务已按回复重新派发 3 次。请直接到平台处理，或核对已发后结束任务。' }
+  const id = `task-${randomUUID().slice(0, 8)}`
+  const now = nowBeijing()
+  const message = '已按你的回复重新派发，等待 Agent 重新准备发布页。'
+  const result = {
+    ...(previous.botId ? { botId: previous.botId } : {}),
+    ...(previous.botProfile ? { botProfile: previous.botProfile } : {}),
+    ...(previous.botBinding ? { botBinding: previous.botBinding } : {}),
+    ...(binding && { accountProtocol: 1, accountBinding: binding, expectedAccount: binding.account }),
+    ...(previous.expectedAccount && !binding && { expectedAccount: previous.expectedAccount }),
+    model: previous.model ?? null, autoStart: true, retryOf: row.id, retryDepth: depth, userReply: reply, message,
+    log: [{ at: now, status: 'queued', text: `由任务 ${row.id} 重新派发，回复：${reply}` }],
+  }
+  insertTaskRow.run(id, row.work_id, row.platform, 'prepare', 'queued', row.note, JSON.stringify(result), now, now)
+  // Keep the reply on the source record so the history shows what was told to the Bot
+  // and an identical reply cannot reproduce the same failure.
+  const log = Array.isArray(previous.log) ? previous.log.slice(-19) : []
+  log.push({ at: now, status: row.status, text: `人工回复：${reply}；已按回复重新派发 ${id}` })
+  updateTaskRow.run(row.status, row.note, JSON.stringify({ ...previous, userReply: reply, userReplyAt: now, retryDepth: depth, log }), now, row.id)
+  return { id, task: hydrateTask(getTaskRow.get(id)), catalog: catalogPayload() }
+}
+
 function watchPublication(workId, platform, model, { immediate = false, manualPublished = false, accountSelection } = {}) {
   const snap = catalog()
   const work = snap.data.works.find(item => item.id === workId)
@@ -1553,6 +1598,18 @@ const server = createServer(async (req, res) => {
       if (!result.watching || !result.taskId) return response(res, 409, { error: result.message || '当前状态无法发起核对。' })
       runner.schedule()
       return response(res, 200, { task: hydrateTask(getTaskRow.get(result.taskId)), catalog: catalogPayload() })
+    }
+    if (req.method === 'POST' && pathname === '/api/agent/retry') {
+      const body = await dispatchBody(req, res)
+      if (!body) return
+      const id = textField(body?.id, 80)
+      const row = getTaskRow.get(id)
+      if (!row) return response(res, 404, { error: '找不到这个 Agent 任务。' })
+      const result = transaction(() => retryTask(row, body))
+      if (result.error) return response(res, result.errorStatus, { error: result.error })
+      if (result.recorded) return response(res, 200, { task: result.task, catalog: catalogPayload() })
+      runner.schedule()
+      return response(res, 201, { created: result.id, task: result.task, catalog: result.catalog })
     }
     if (req.method === 'POST' && pathname === '/api/agent/start') {
       const body = await dispatchBody(req, res)

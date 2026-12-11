@@ -2232,15 +2232,66 @@ textarea { resize: vertical; }
 
 /* Bot workbench: one roster and a shared view of the existing task flows. */
 .bot-workbench { min-width: 0; overflow-wrap: anywhere; }
-.bot-roster { margin-bottom: 30px; padding: 0 20px; border: 1px solid var(--line); border-radius: 16px; background: var(--card); }
-.bot-roster-row { display: grid; grid-template-columns: minmax(150px, .7fr) minmax(160px, 1.4fr) minmax(230px, 1fr); align-items: center; gap: 14px; padding-block: 18px; }
+.bot-roster {
+  min-width: 0;
+  margin-bottom: 22px;
+  padding: 0 16px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--card);
+}
+.bot-roster-row { display: grid; min-width: 0; padding-block: 0; }
 .bot-roster-row + .bot-roster-row { border-top: 1px solid var(--line); }
-.bot-roster-row > div { min-width: 0; }
-.bot-roster-name, .bot-roster-purpose { display: grid; gap: 5px; }
-.bot-roster-name strong { font-size: 15px; }
-.bot-roster-purpose { font-size: 13px; }
-.bot-roster-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 12px; }
+.bot-roster-head { display: grid; grid-template-columns: minmax(190px, max-content) minmax(0, 1fr) max-content max-content; align-items: center; gap: 10px 22px; padding-block: 12px; }
+.bot-roster-head > * { min-width: 0; }
+.bot-roster-name { display: grid; gap: 3px; }
+.bot-roster-name strong { font-size: 14px; font-weight: 600; }
+.bot-kind { font-size: 11px; color: var(--t3); letter-spacing: .02em; }
+.bot-roster-state { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--t2); }
+.bot-roster-state i { width: 6px; height: 6px; border-radius: 50%; background: var(--t3); }
+.bot-roster-state.running { color: #4338ca; font-weight: 600; }
+.bot-roster-state.running i { background: #4338ca; animation: bot-pulse 1.6s ease-in-out infinite; }
+.bot-roster-state.attention { color: var(--warn); }
+.bot-roster-state.attention i { background: var(--warn); }
+.bot-roster-activity { display: grid; gap: 2px; }
+.bot-activity-line { font-size: 13px; color: var(--t1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bot-roster-purpose-text { font-size: 13px; color: var(--t2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bot-metrics { display: flex; gap: 18px; margin: 0; }
+.bot-metrics > div { display: grid; gap: 1px; }
+.bot-metrics dt { font-size: 11px; color: var(--t3); }
+.bot-metrics dd { margin: 0; font-size: 13px; font-weight: 600; color: var(--t1); font-variant-numeric: tabular-nums; }
+.bot-roster-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 10px; }
 .bot-roster-actions .btn[aria-pressed=true] { border-color: var(--accent); color: var(--accent); background: var(--info-bg); }
+.bot-roster-detail { display: grid; min-width: 0; gap: 10px; margin-bottom: 14px; padding: 12px 14px; border-radius: 12px; background: var(--bg); }
+.bot-failure { display: flex; align-items: baseline; gap: 8px; margin: 0; font-size: 12.5px; color: var(--t1); overflow-wrap: anywhere; }
+.bot-failure > span:first-child { flex: none; white-space: nowrap; }
+.bot-failure-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.bot-attention { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.bot-attention-item { border: 1px solid var(--line2); border-radius: 999px; background: var(--card); padding: 3px 10px; font: inherit; font-size: 12px; color: var(--t1); cursor: pointer; }
+.bot-attention-item:hover { border-color: var(--warn); }
+.bot-runs { width: 100%; min-width: 0; table-layout: fixed; border-collapse: collapse; font-size: 12.5px; }
+.bot-runs th, .bot-runs td { overflow-wrap: anywhere; }
+.bot-runs th { text-align: left; font-weight: 500; color: var(--t3); font-size: 11px; padding-bottom: 4px; }
+.bot-runs td { padding-block: 5px; border-top: 1px solid var(--line); vertical-align: baseline; }
+.bot-runs td:first-child { white-space: nowrap; width: 1%; padding-inline-end: 14px; font-variant-numeric: tabular-nums; }
+.bot-runs td:last-child { width: 1%; text-align: right; }
+.bot-run-duration { margin-inline-start: 5px; color: var(--t3); }
+.bot-run-result { display: inline-block; padding: 1px 7px; border-radius: 6px; font-size: 11.5px; background: var(--bg); color: var(--t2); }
+.bot-run-result.done { background: var(--good-bg); color: var(--good); }
+.bot-run-result.failed { background: var(--crit-bg); color: var(--crit); }
+.bot-run-result.running { background: #e8e7ff; color: #4338ca; }
+.bot-run-result.attention { background: var(--warn-bg); color: var(--warn); }
+.agent-kpi-button { border: 0; background: none; padding: 0; font: inherit; text-align: left; cursor: pointer; border-radius: 10px; }
+.agent-kpi-button[aria-pressed=true] .kpi-val { color: var(--accent); }
+.agent-kpi-button:hover .kpi-val { color: var(--accent); }
+@keyframes bot-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
+@media (prefers-reduced-motion: reduce) { .bot-roster-state.running i { animation: none; } }
+.agent-task-row { position: relative; }
+.agent-task-row::before { content: ''; position: absolute; inset-block: 8px; inset-inline-start: -12px; width: 2px; border-radius: 2px; background: transparent; }
+.agent-task-row.running::before { background: #4338ca; }
+.agent-task-row.attention::before { background: var(--warn); }
+.agent-task-row.queued::before { background: var(--t3); }
+.agent-status { font-weight: 600; }
 .bot-task-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
 .bot-task-heading h2 { font-size: 18px; }
 .bot-workbench .agent-kpis { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 32px; padding-block: 16px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
@@ -2284,16 +2335,19 @@ textarea { resize: vertical; }
 .bot-workbench .handoff-text-result > h4 { font-size: 14px; margin-bottom: 14px; }
 .bot-workbench .handoff-text-result > button { margin-top: 12px; }
 @media (max-width: 1000px) {
-  .bot-roster-row { grid-template-columns: minmax(140px, .8fr) minmax(0, 1.2fr); }
-  .bot-roster-actions { grid-column: 2; justify-content: flex-start; }
+  .bot-roster-head { grid-template-columns: minmax(160px, max-content) minmax(0, 1fr); }
+  .bot-metrics { grid-column: 1 / 3; }
+  .bot-roster-actions { grid-column: 1 / 3; justify-content: flex-start; }
   .bot-handoff-task > summary { grid-template-columns: minmax(0, 1fr) max-content 12px; gap: 8px 12px; }
   .bot-handoff-instructions { grid-row: 2; grid-column: 1 / 3; }
   .bot-handoff-task > summary > time { grid-row: 3; grid-column: 1 / 3; }
   .bot-task-chevron { grid-row: 1; grid-column: 3; }
 }
 @media (max-width: 600px) {
-  .bot-roster { padding-inline: 16px; }
-  .bot-roster-row { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .bot-roster { padding-inline: 14px; }
+  .bot-roster-row { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .bot-roster-actions { grid-column: 1; }
+  .agent-task-row::before { inset-inline-start: -8px; }
   .bot-roster-actions { grid-column: 1; }
   .bot-roster-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; }
   .bot-workbench .agent-kpis { column-gap: 22px; }

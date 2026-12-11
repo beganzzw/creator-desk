@@ -34,7 +34,10 @@ class BotWorkbenchBrowser(unittest.TestCase):
                         dict(id='task-login', workId='two', platform='xhs', status='awaiting_login', autoStart=True,
                              statusLabel='待登录', updatedAt='2026-12-10 09:01:00', result=dict(message='请在原页登录。')),
                         dict(id='task-done', workId='one', platform='xhs', status='done', autoStart=True,
-                             statusLabel='已完成', updatedAt='2026-12-10 08:00:00', result={})]
+                             statusLabel='已完成', updatedAt='2026-12-10 08:00:00', result={}),
+                        dict(id='task-failed', workId='two', platform='xhs', status='failed', autoStart=True,
+                             statusLabel='失败', updatedAt='2026-12-10 08:30:00',
+                             result=dict(message='素材版本不一致，无法确认上传。', model=dict(provider='test', id='selected')))]
         self.bots = [dict(id='local-quality', name='素材质检 Bot', enabled=True, builtIn=True,
                           profile=dict(purpose='检查成片和封面。', resultType='media-quality')),
                      dict(id='bot-demo', name='文案整理 Bot', enabled=True,
@@ -70,6 +73,17 @@ class BotWorkbenchBrowser(unittest.TestCase):
         if route.request.method == 'POST':
             body = route.request.post_data_json
             self.posts.append((path, copy.deepcopy(body)))
+            if path == 'agent/retry':
+                source = next(item for item in self.publish if item['id'] == body['id'])
+                if body.get('dispatch') is False:
+                    source['result']['userReply'] = body['reply']
+                    self.version += 1
+                    return route.fulfill(json=dict(task=source, catalog=self.catalog()))
+                created = dict(source, id='task-retried', status='queued', statusLabel='等待自动启动',
+                               result=dict(source.get('result', {}), retryOf=source['id'], retryDepth=1, userReply=body['reply'], autoStart=True))
+                self.publish.append(created)
+                self.version += 1
+                return route.fulfill(status=201, json=dict(created='task-retried', task=created, catalog=self.catalog()))
             if path in ['agent/check-receipt', 'agent/resume']:
                 task = next(item for item in self.publish if item['id'] == body['id'])
                 task.update(status='queued' if path == 'agent/resume' else 'awaiting_user', canResume=False, canCheckPublished=False)
@@ -115,7 +129,7 @@ class BotWorkbenchBrowser(unittest.TestCase):
     def test_unifies_bots_and_tasks_with_distinct_review_and_original_publish_controls(self):
         self.visit()
         expect(self.page.locator('#agent-badge')).to_have_text('5')
-        for label, count in [('待接单', '0'), ('执行中', '1'), ('需人工处理', '3'), ('待验收', '1'), ('已结束', '2')]:
+        for label, count in [('待接单', '0'), ('执行中', '1'), ('需人工处理', '3'), ('待验收', '1'), ('已结束', '3')]:
             expect(self.metric(label)).to_have_text(count)
         expect(self.page.locator('[data-bot-id="bot-demo"]')).to_contain_text('任务执行中')
         expect(self.page.locator('[data-bot-id="bot-demo"]')).not_to_contain_text('在线')
@@ -210,7 +224,7 @@ class BotWorkbenchBrowser(unittest.TestCase):
         expect(row.get_by_text('正在核对', exact=True)).to_be_visible()
         expect(row.get_by_text('发布回执', exact=True)).to_be_visible()
         self.assertEqual(self.posts, [('agent/check-receipt', dict(id='task-ready', manualPublished=True))])
-        self.assertEqual(len(self.publish), 3)
+        self.assertEqual(len(self.publish), 4)
         self.assertEqual(self.errors, [])
 
     def test_interrupted_task_explicitly_confirms_latest_materials_when_resuming_the_original_page(self):
@@ -218,7 +232,7 @@ class BotWorkbenchBrowser(unittest.TestCase):
         self.visit()
         self.page.locator('[data-publish-task="task-ready"]').get_by_role('button', name='用最新素材继续原页', exact=True).click()
         self.assertEqual(self.posts, [('agent/resume', dict(id='task-ready', refreshMaterials=True))])
-        self.assertEqual(len(self.publish), 3)
+        self.assertEqual(len(self.publish), 4)
         self.assertEqual(self.errors, [])
 
     def test_interrupted_task_model_dialog_resumes_the_original_page_instead_of_starting_again(self):
@@ -227,6 +241,35 @@ class BotWorkbenchBrowser(unittest.TestCase):
         self.page.locator('[data-publish-task="task-ready"]').get_by_role('button', name='改模型', exact=True).click()
         self.page.locator('#agent-model-dialog').get_by_role('button', name='继续原页', exact=True).click()
         self.assertEqual(self.posts, [('agent/resume', dict(id='task-ready'))])
+        self.assertEqual(self.errors, [])
+
+    def test_failed_task_requires_a_reply_before_dispatch_and_can_record_it_without_retrying(self):
+        self.visit()
+        row = self.page.locator('[data-publish-task="task-failed"]')
+        row.get_by_role('button', name='回复', exact=True).click()
+        dialog = self.page.locator('#agent-retry')
+        expect(dialog).to_contain_text('回复会告诉 Bot')
+        dispatch = dialog.get_by_role('button', name='按回复重新准备', exact=True)
+        record = dialog.get_by_role('button', name='仅记录回复', exact=True)
+        expect(dispatch).to_be_disabled()
+        expect(record).to_be_disabled()
+        dialog.get_by_role('textbox', name='回复', exact=True).fill('已把成片换成海外版，请按新素材重新准备。')
+        expect(dispatch).to_be_enabled()
+        record.click()
+        self.assertEqual(self.posts[-1], ('agent/retry', dict(id='task-failed', reply='已把成片换成海外版，请按新素材重新准备。', dispatch=False)))
+        expect(dialog).to_have_count(0)
+        self.assertEqual(self.errors, [])
+
+    def test_failed_task_dispatch_sends_the_reply_and_keeps_the_original_record(self):
+        self.visit()
+        row = self.page.locator('[data-publish-task="task-failed"]')
+        row.get_by_role('button', name='回复', exact=True).click()
+        dialog = self.page.locator('#agent-retry')
+        dialog.get_by_role('textbox', name='回复', exact=True).fill('已确认平台无草稿，可以重新上传。')
+        dialog.get_by_role('button', name='按回复重新准备', exact=True).click()
+        self.assertEqual(self.posts, [('agent/retry', dict(id='task-failed', reply='已确认平台无草稿，可以重新上传。'))])
+        expect(dialog).to_have_count(0)
+        expect(self.page.locator('[data-publish-task="task-failed"]')).to_be_visible()
         self.assertEqual(self.errors, [])
 
     def test_failed_global_read_keeps_original_publish_tasks_and_does_not_claim_zero_total(self):

@@ -1,5 +1,7 @@
 import React from 'react'
-import { todayBeijing, useDesk } from './shared'
+import { Modal, DialogHeader } from './DialogParts'
+import { OverviewCapture } from './TrafficSync'
+import { Logo, todayBeijing, useDesk } from './shared'
 import { aliasMap } from '../accounts.mjs'
 import { accountOverview, followerReport } from './audience-metrics.mjs'
 
@@ -9,7 +11,19 @@ const clock = new Intl.DateTimeFormat('sv-SE', {
 })
 const fmt = (n, approx = false) => n == null ? '—' : `${approx ? '约 ' : ''}${numbers.format(n)}`
 const net = (n, approx) => n == null ? '—' : `${approx ? '约 ' : ''}${n > 0 ? '+' : ''}${fmt(n)}`
-const coverage = (n, all) => `${n < all ? '部分覆盖 ' : ''}${n}/${all} 个账号`
+const periods = ['今日', '近 7 天', '近 30 天']
+function coverage(gain, accounts, name) {
+  const count = gain.rows.length
+  if (!count) return '无可比账号'
+  if (count === 1 && accounts.length > 1) {
+    const { platform, account } = gain.rows[0]
+    return `仅统计${accounts.filter(a => a.platform === platform).length === 1 ? name(platform) : account}`
+  }
+  return `${count}/${accounts.length} 个账号可比`
+}
+function changeText(row) {
+  return row ? `${row.start.date.slice(0,4) === row.end.date.slice(0,4) ? row.start.date.slice(5) : row.start.date} 至 ${row.end.date.slice(5)} · ${net(row.value, row.approximate)}` : '无可比快照'
+}
 const swatch = p => ({ backgroundColor: `var(--p-${p}, #737795)` })
 
 function formatClock(value, parseTime) {
@@ -26,26 +40,71 @@ function Source({ source }) {
     ? <a className="strip-link" href={href} target="_blank" rel="noreferrer">{label} ↗</a> : label || '来源未登记'
 }
 
-function Trend({ report }) {
+function Trend({ report, name }) {
+  const { parseTime } = useDesk()
   const { trend, latest, accounts } = report
-  const max = Math.max(1, ...trend.map(d => d.total ?? 0))
-  if (!trend.some(d => d.rows.length)) return <figure className="fan-trend">
-    <figcaption>近 30 天粉丝走势</figcaption>
-    <p className="fan-data">{trend[0].date.slice(5)} 至 {trend.at(-1).date.slice(5)} · 无快照</p>
-  </figure>
+  const [picked, pick] = React.useState(null)
+  const [hover, preview] = React.useState(null)
+  const [open, setOpen] = React.useState(false)
+  const trigger = React.useRef(null)
+  const index = trend.findIndex(d => d.date === (hover ?? picked))
+  const active = index < 0 ? trend.length - 1 : index
+  const day = trend[active]
+  const missing = trend.filter(d => !d.rows.length && !d.carried.rows.length).length
+  const hasCarry = trend.some(d => d.carried.rows.length)
+  const max = Math.max(1, ...trend.map(d => (d.total ?? 0) + (d.carried.total ?? 0)))
+  const text = day.rows.length ? `实采 ${fmt(day.total, day.approximate)} 人` : day.carried.rows.length ? `沿用 ${fmt(day.carried.total, day.carried.approximate)} 人` : '无快照'
+  const carry = day.carried
+  const scope = `${day.rows.length}/${accounts.length} 个账号有快照${carry.rows.length ? ` · 沿用 ${carry.rows.length} 个` : ''}`
+  const groups = [...day.platforms].sort((a,b) => b.value - a.value)
+  const detail = groups.map(p => `${name(p.platform)} ${fmt(p.value, p.approximate)}`).join('，')
+  const retained = carry.rows.map(row => `${row.account} ${fmt(row.value, row.approximate)}（${row.end.date.slice(5)}）`).join('，')
+  function dateAt(event) {
+    const rect = event.currentTarget.getBoundingClientRect()
+    return trend[Math.max(0, Math.min(trend.length - 1, Math.floor((event.clientX - rect.left) * trend.length / rect.width)))].date
+  }
   return <figure className="fan-trend">
-    <figcaption>近 30 天粉丝走势</figcaption>
-    <div className="fan-bars" role="img" aria-label="近 30 天各平台已采粉丝总量走势">
-      {trend.map(d => <span key={d.date}
-        className={!d.rows.length ? 'missing' : d.rows.length < accounts.length ? 'partial' : ''}>
-        {latest.platforms.map(p => {
-          const value = d.platforms.find(group => group.platform === p.platform)?.value
-          return value > 0 ? <i key={p.platform} style={{ ...swatch(p.platform), height: `${100 * value / max}%` }} /> : null
-        })}
-        {d.total === 0 && <i className="fan-zero" />}
-      </span>)}
-    </div>
-    <div className="fan-axis"><span>{trend[0].date.slice(5)}</span><span>{trend.at(-1).date.slice(5)}</span></div>
+    <figcaption>近 30 天粉丝快照
+      {missing > 0 && missing < trend.length && <small className="fan-missing">无快照 {missing} 天</small>}
+      {hasCarry && <small className="fan-carried-key"><i className="fan-carried" />沿用上次</small>}
+      {accounts.length > 0 && <button type="button" className="text-button" ref={trigger} aria-haspopup="dialog" onClick={() => setOpen(true)}>快照明细 ›</button>}
+    </figcaption>
+    {missing === trend.length ? <p className="fan-data">{trend[0].date.slice(5)} 至 {trend.at(-1).date.slice(5)} · 无快照</p> : <>
+      <div className="fan-bars" role="slider" tabIndex={0} aria-label="每日粉丝快照" aria-valuemin={1} aria-valuemax={trend.length} aria-valuenow={active + 1}
+        aria-valuetext={[day.date, text, scope, detail, retained && `沿用 ${retained}`].filter(Boolean).join('，')}
+        onPointerMove={e => { if (e.pointerType === 'mouse') preview(dateAt(e)) }} onPointerLeave={() => preview(null)}
+        onClick={e => { pick(dateAt(e)); preview(null) }} onKeyDown={e => {
+          const next = { ArrowRight: active + 1, ArrowUp: active + 1, ArrowLeft: active - 1, ArrowDown: active - 1, Home: 0, End: trend.length - 1 }[e.key]
+          if (next == null) return
+          e.preventDefault(); preview(null); pick(trend[Math.min(trend.length - 1, Math.max(0, next))].date)
+        }}>
+        {trend.map((d,i) => <span key={d.date} aria-hidden="true" data-active={active === i} className={!d.rows.length && !d.carried.rows.length ? 'missing' : ''}>
+          {latest.platforms.map(p => {
+            const value = d.platforms.find(group => group.platform === p.platform)?.value
+            return value > 0 ? <i key={p.platform} style={{ ...swatch(p.platform), height: `${100 * value / max}%` }} /> : null
+          })}
+          {d.carried.platforms.map(p => p.value > 0 && <i key={`carry-${p.platform}`} className="fan-carried"
+            style={{ ...swatch(p.platform), height: `${100 * p.value / max}%` }} />)}
+          {d.total === 0 && <i className="fan-zero" />}
+          {d.total == null && d.carried.total === 0 && <i className="fan-zero fan-carried" />}
+        </span>)}
+      </div>
+      <div className="fan-axis">{[0, 7, 14, 21, 29].map(i => <span key={i}>{trend[i].date.slice(5)}</span>)}</div>
+      <div className="fan-readout"><time dateTime={day.date}>{day.date.slice(5)}</time><strong>{text}</strong><span>{scope}</span></div>
+      <div className="fan-breakdown">{groups.map(p => <span key={p.platform}><i style={swatch(p.platform)} />{name(p.platform)} <b>{fmt(p.value,p.approximate)}</b></span>)}</div>
+      {retained && <div className="fan-retained">沿用 {retained}</div>}
+    </>}
+    {open && <Modal id="fan-history" titleId="fan-history-title" className="dialog-md" setDialog={() => setOpen(false)} onCloseAutoFocus={e => { e.preventDefault(); trigger.current?.focus() }}>
+      <DialogHeader id="fan-history" titleId="fan-history-title" title="粉丝快照明细">全部历史 · {accounts.length} 个账号 · 北京时间</DialogHeader>
+      <div className="dialog-body">{accounts.map(({ platform, account, days, latest: last, comparisons, recorded }) => <details key={JSON.stringify([platform, account])}>
+        <summary><Logo id={platform} small /><span>{name(platform)} · {account}<small>最近 {last.date} · 共 {days.size} 天快照</small>
+          {comparisons.some(row => !row) && <small>{recorded ? `记录期 ${changeText(recorded)}` : '仅有一天记录'}</small>}</span><b>{fmt(last.total,last.approximate)} 人</b></summary>
+        <dl className="fan-comparisons">{comparisons.map((row,i) => <div key={i}><dt>{periods[i]}净增</dt><dd>{changeText(row)}</dd></div>)}</dl>
+        <ul>{[...days.values()].sort((a,b) => b.date.localeCompare(a.date)).map(s => <li key={s.date}>
+          <time>{s.date}</time><b>{fmt(s.total,s.approximate)} 人</b><span>采集 {formatClock(s.capturedAt, parseTime)} · <Source source={s.source} /></span>
+        </li>)}</ul>
+      </details>)}</div>
+    </Modal>}
   </figure>
 }
 
@@ -56,43 +115,57 @@ function Followers({ report, name }) {
   return <section className="panel audience-card" aria-label="粉丝">
     <div className="ph"><h3>粉丝</h3><span className="note">{latest.platforms.length} 个平台 · {accounts.length} 个账号</span></div>
     <div className="fan-total">{fmt(latest.total, latest.approximate)}</div>
-    <p className="fan-data">{dates.length ? `最近快照 ${dates[0]}${dates[0] === dates.at(-1) ? '' : ` 至 ${dates.at(-1)}`}` : '无快照'}</p>
+    <p className="fan-data">{dates.length ? `各账号最新合计 · ${dates[0]}${dates[0] === dates.at(-1) ? '' : ` 至 ${dates.at(-1)}`}` : '无快照'}</p>
     <dl className="fan-gains">{gains.map((g, i) => <div key={i}>
-      <dt>{['今日', '近 7 天', '近 30 天'][i]}净增</dt><dd className={g.total < 0 ? 'decline' : g.total > 0 ? 'increase' : ''}>{net(g.total, g.approximate)}</dd>
-      <small>{g.rows.length ? coverage(g.rows.length, accounts.length) : '无可比账号'}</small>
+      <dt>{periods[i]}净增</dt><dd className={g.total < 0 ? 'decline' : g.total > 0 ? 'increase' : ''}>{net(g.total, g.approximate)}</dd>
+      <small>{coverage(g, accounts, name)}</small>
     </div>)}</dl>
     {accounts.length > 0 && <>
       <div className="fan-composition" aria-hidden="true">{composition.filter(p => p.value > 0).map(p => <i key={p.platform} style={{ ...swatch(p.platform), flexGrow: p.value }} />)}</div>
       <div className="fan-legend">{composition.map(p => <span key={p.platform}><i style={swatch(p.platform)} />{name(p.platform)} <b>{fmt(p.value, p.approximate)}</b>
         {latest.total > 0 && <small>（{fmt(100 * p.value / latest.total, latest.approximate)}%）</small>}</span>)}</div>
     </>}
-    <Trend report={report} />
-    {accounts.length > 0 && <details className="audience-sources"><summary>粉丝快照来源</summary>
-      {accounts.map(({ platform, days, latest: last }) => <details key={JSON.stringify([platform, last.account])}>
-        <summary>{name(platform)} · {last.account} · {days.size} 天</summary>
-        <ul>{[...days.values()].sort((a, b) => b.date.localeCompare(a.date)).map(s => <li key={s.date}>
-          {s.date} · {fmt(s.total, s.approximate)} 粉丝<br />采集 {s.capturedAt} · <Source source={s.source} />
-        </li>)}</ul>
-      </details>)}
-    </details>}
+    <Trend report={report} name={name} />
   </section>
-}
-
-function Finding({ label, children }) {
-  return <div className="audience-finding"><h4>{label}</h4><div>{children}</div></div>
 }
 
 function Growth({ report, name }) {
   const week = report.gains[1]
-  if (!week.rows.length) return '无可比账号'
+  if (!week.rows.length) return <small>无可比账号</small>
   const max = Math.max(...week.platforms.map(p => p.value))
   const leaders = week.platforms.filter(p => p.value === max)
-  const label = leaders.map(p => name(p.platform)).join('、')
-  const showShare = leaders.length === 1 && week.platforms.length > 1 && max > 0 && week.platforms.every(p => p.value >= 0)
-  return <>{label} {leaders.length > 1 ? '并列最高' : '最高'} <b>{net(max, leaders.some(p => p.approximate))}</b>{showShare && <> · 占净增 {fmt(100 * max / week.total, week.approximate)}%</>}</>
+  const showShare = leaders.length === 1 && week.platforms.length > 1 && !week.approximate && max > 0 && week.platforms.every(p => p.value >= 0)
+  return <div className="insight-value">
+    {leaders.map(p => <span className="insight-brand" key={p.platform}><Logo id={p.platform} small />{name(p.platform)}</span>)}
+    {week.platforms.length > 1 && (leaders.length > 1 ? '并列最高' : '最高')}
+    <b className={max > 0 ? 'gain' : max < 0 ? 'loss' : ''}>{net(max, leaders.some(p => p.approximate))}</b>
+    {showShare && <small>占净增 {fmt(100 * max / week.total, week.approximate)}%</small>}
+  </div>
 }
 
-function AccountSummary({ report, overview, name, parseTime }) {
+function SnapshotCoverage({ summary, name, capturedText }) {
+  const { coveredChannels, liveChannels, missingByPlatform } = summary
+  if (!liveChannels) return <div className="snapshot-coverage">暂无已发渠道</div>
+  const percent = 100 * coveredChannels / liveChannels
+  return <div className="snapshot-coverage">
+    <div className="snapshot-ring" role="img" aria-label={`已发渠道快照覆盖率 ${fmt(percent)}%`}>
+      <svg viewBox="0 0 80 80" aria-hidden="true">
+        <circle cx="40" cy="40" r="35" stroke="var(--info-bg)" />
+        {percent > 0 && <circle cx="40" cy="40" r="35" pathLength="100" stroke="var(--accent)" strokeDasharray={`${percent} 100`} strokeLinecap="round" />}
+      </svg>
+      <span>{percent > 99 && percent < 100 ? '>99' : percent > 0 && percent < 1 ? '<1' : Math.round(percent)}<small>%</small></span>
+    </div>
+    <div className="snapshot-head"><strong>数据采集覆盖</strong>
+      <span>{coveredChannels} / {liveChannels} 个已发渠道有快照</span>
+      {capturedText && <small>最近采集 {capturedText}</small>}
+    </div>
+    {missingByPlatform.length > 0 && <div className="snapshot-missing">待采集
+      {missingByPlatform.map(({ platform, count }) => <span className="insight-brand" key={platform}><Logo id={platform} small /><span>{name(platform)}</span> <b>{count}</b></span>)}
+    </div>}
+  </div>
+}
+
+function AccountSummary({ report, overview, name, parseTime, sync, onCollection }) {
   const { summary } = overview
   const { pendingCounts } = summary
   const pendingParts = [
@@ -101,35 +174,38 @@ function AccountSummary({ report, overview, name, parseTime }) {
     pendingCounts.planned && `排期 ${pendingCounts.planned}`,
     pendingCounts.prepared && `待发 ${pendingCounts.prepared}`,
   ].filter(Boolean)
-  const missingText = summary.missingByPlatform
-    .map(item => `${name(item.platform)}（${item.count}）`).join(' · ')
   const capturedText = formatClock(summary.latestCapturedAt, parseTime)
-  const releaseTime = formatClock(summary.latestRelease?.publishedAt, parseTime)
-
+  const latest = summary.latestRelease
+  const releaseTime = formatClock(latest?.publishedAt, parseTime)
   return <section className="panel audience-card insights" aria-label="账号概况">
-    <div className="ph"><h3>账号概况</h3><a className="link-more" href="#review">数据复盘 ›</a></div>
-    <Finding label="近 7 天粉丝净增"><Growth report={report} name={name} /></Finding>
-    <Finding label="账号规模">
-      {summary.accountCount > 0 ? <><b>{summary.accountCount}</b> 个账号 · {summary.platformCount} 个平台
-        <small>粉丝快照 {summary.followerAccounts} 个 · 已发作品 {summary.publishingAccounts} 个</small></> : '暂无已登记账号'}
-    </Finding>
-    <Finding label="近 7 天发布">
-      {summary.liveChannels > 0 ? <><b>{summary.recentPublishedCount}</b> 次
-        {summary.latestRelease && <small>最近 {releaseTime} · {name(summary.latestRelease.platform)}{summary.latestRelease.account ? ` ${summary.latestRelease.account}` : ''}</small>}</>
-        : '暂无已发记录'}
-    </Finding>
-    <Finding label="数据采集覆盖">
-      {summary.liveChannels > 0 ? <><b>{summary.coveredChannels} / {summary.liveChannels}</b> 个已发渠道有快照
-        <small>{summary.missingChannels > 0 ? `待采集：${missingText}` : '全部已发渠道已采'}{capturedText ? ` · 最近 ${capturedText}` : ''}</small></>
-        : '暂无已发渠道'}
-    </Finding>
-    <Finding label="待处理渠道">
-      {pendingParts.length ? pendingParts.join(' · ') : summary.liveChannels > 0 ? '全部已发' : '暂无计划'}
-    </Finding>
+    <div className="ph"><h3>账号概况</h3><div className="capture-actions">
+      {sync && <OverviewCapture sync={sync} onCollection={onCollection} />}
+      <a className="link-more" href="#archive?view=analytics">数据复盘 ›</a>
+    </div></div>
+    <div className="insight-content">
+      <div className="insight-stats">
+        <dl>
+          <div><dt>账号</dt><dd>{fmt(summary.accountCount)}</dd></div>
+          <div><dt>平台</dt><dd>{fmt(summary.platformCount)}</dd></div>
+          <div><dt>近 7 天发布</dt><dd>{summary.liveChannels ? fmt(summary.recentPublishedCount) : '—'}</dd></div>
+        </dl>
+        <small>{summary.accountCount ? `${summary.followerAccounts} 个账号有粉丝快照 · ${summary.publishingAccounts} 个账号已发布` : '暂无已登记账号'}</small>
+      </div>
+      <SnapshotCoverage summary={summary} name={name} capturedText={capturedText} />
+      <div className="insight-rows">
+        <div><span>近 7 天粉丝净增</span><Growth report={report} name={name} /></div>
+        <div><span>最近发布</span>{latest ? <div className="insight-value">
+          <span className="insight-brand"><Logo id={latest.platform} small />{name(latest.platform)}</span>{latest.account}
+          <small>{releaseTime}</small></div> : <small>暂无已发记录</small>}</div>
+        <a href="#distribution"><span>待处理渠道</span><span className="insight-value">
+          {pendingParts.length ? pendingParts.map(part => <b className="insight-pending" key={part}>{part}</b>) : summary.liveChannels ? '全部已发' : '暂无计划'}
+          <span aria-hidden="true">›</span></span></a>
+      </div>
+    </div>
   </section>
 }
 
-export default function AudienceCards({ catalog, report: passedReport, overview: passedOverview }) {
+export default function AudienceCards({ catalog, sync, onCollection, report: passedReport, overview: passedOverview }) {
   const { platformShortNames, platform, parseTime } = useDesk()
   const [today, setToday] = React.useState(() => todayBeijing().iso)
   React.useEffect(() => {
@@ -143,5 +219,5 @@ export default function AudienceCards({ catalog, report: passedReport, overview:
   const report = React.useMemo(() => passedReport ?? followerReport(catalog.followerSnapshots, today, aliases), [passedReport, catalog.followerSnapshots, today, aliases])
   const overview = React.useMemo(() => passedOverview ?? accountOverview(catalog, today, report, { aliases }), [passedOverview, catalog, today, report, aliases])
   const name = id => platformShortNames[id] ?? platform(id)?.name ?? id
-  return <><Followers report={report} name={name} /><AccountSummary report={report} overview={overview} name={name} parseTime={parseTime} /></>
+  return <><Followers report={report} name={name} /><AccountSummary sync={sync} onCollection={onCollection} report={report} overview={overview} name={name} parseTime={parseTime} /></>
 }

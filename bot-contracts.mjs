@@ -27,6 +27,14 @@ export const repairBotProfile = {
   taskTemplate: '根据质检报告修复本次交接的封面比例和过低音量，输出新文件并保留原素材；其他问题不要改动，标记为需人工处理。',
   resultType: 'media-repair',
 }
+export const reviewBotProfile = {
+  purpose: '分析所选作品的平台数据与评论，或对比指定系列的作品表现。',
+  tasks: ['汇总本作品各平台的发布与采集记录', '分析播放和互动表现及历史变化', '结合评论归纳反馈', '给出下一次可验证的改进建议'],
+  inputs: ['指定作品', '该作品的平台数据快照', '已核实归属的评论', '复盘重点'],
+  outputs: ['针对本作品的复盘报告', '使用的数据和来源', '可执行的改进建议与待补数据'],
+  completionCriteria: ['区分缺失与零值', '保留数据来源和观察时间', '结论指向本作品且有指标依据', '不将相关性写成已证实的因果关系'],
+  taskTemplate: '', resultType: 'text',
+}
 export const piBotProfile = {
   purpose: '在指定平台准备作品发布页面，并交还用户确认。',
   tasks: ['核对平台账号', '上传并填写发布页', '保留原草稿供继续填写'],

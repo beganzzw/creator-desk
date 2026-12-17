@@ -88,7 +88,27 @@ export function copyForPlatform(text, platform, requireSection = false) {
   return text.replace(/<!--[^]*?(?:-->|$)/g, '').replace(/^\*\*(主推标题|主用标题|短标题|标题|摘要|正文|简介|话题|标签)[:：]?\*\*[ \t　：:]*/gm, '$1：').trim()
 }
 
+// Image drafts must come from the dedicated section. Do not infer either
+// public field from the work title, a receipt or the video caption.
+export function wechatImageCopy(markdown) {
+  const sections = markdown.replace(/<!--[^]*?(?:-->|$)/g, '').replace(/\r\n?/g, '\n')
+    .split(/^##[ \t]+/m).slice(1).filter(section => /^微信公众号[ \t]*\n/.test(section))
+  const end = /^[ \t]*(?:#{1,6}\s|---\s*$|(?:[-*]\s+)?(?:\*\*)?(?:素材(?:路径|清单|目录|说明)?|文件路径|原图(?:路径|目录)?|图片(?:路径|目录)?|制作(?:备注|说明|信息)?|备注|内部(?:说明|备注)|发布(?:说明|提示|备注)|声明(?:说明)?|平台标注建议|平台声明|(?:平台独立\s*)?AI\s*(?:声明|标注|生成说明|生成声明)|话题|标签|备选标题|摘要)(?:\*\*)?[ \t]*(?:[:：]|$))/im
+  const text = sections.length === 1 ? sections[0].slice(sections[0].indexOf('\n') + 1)
+    .replace(/^[ \t]*(?:#{3,6}[ \t]+)?\*\*(标题|正文|主用标题)[:：]?\*\*[ \t　：:]*/gm, '$1：')
+    .replace(/^#{3,6}[ \t]+(标题|正文|主用标题)[ \t]*$/gm, '$1：')
+    .split(end)[0].trim() : ''
+  const match = text.match(/^(?:主用标题|标题)[ \t]*(?:[：:]|\n)\s*([^\n]+)(?:\n([\s\S]*))?$/)
+  const safe = value => /<\/?[a-z!][^>]*>|(?:file:\/\/|[a-z]:[\\/]|\.\.[\\/]|公众号纯图片[\\/]|独立原图[\\/]|六张图[\\/])|\.(?:png|jpe?g|webp|mp4|zip|html?)\b|^(?:标题|主用标题|正文)[：:]/im.test(value) ? '' : value
+  const title = safe(match?.[1]?.trim() ?? '')
+  const body = safe((match?.[2] ?? '').trim().replace(/^正文[ \t]*(?:[：:]|\n|$)\s*/, ''))
+  return { title, body, copyText: title && body ? `标题：${title}\n\n${body}` : '' }
+}
+
 export function publishMaterial(work, channel) {
+  if (channel?.contentType === 'image_set') {
+    return { title: channel.title ?? '', body: channel.body ?? '', topics: '', sourceText: channel.copyText ?? '' }
+  }
   const explicitBody = channel?.body ?? ''
   const copyText = channel?.copyText ?? ''
   const sourceText = copyText.trim() ? copyText : explicitBody

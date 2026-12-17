@@ -1,7 +1,9 @@
+import { contentKind } from './content-key.mjs'
 import { readComments } from './scripts/work-comment-reader.mjs'
-import { validAccountIdentity } from './account-bindings.mjs'
+import { validAccountBinding, validAccountIdentity } from './account-bindings.mjs'
+import { beijingDay } from './follower-store.mjs'
 
-// GET reads the local cache. Only an explicit POST calls the reader. Both return
+// GET reads the local cache. Explicit POST and internal refreshDue share one reader.
 // {items,status,message,source,updatedAt,url,hasMore}. Cursors stay in SQLite.
 // idle = unread, cached = saved items, ok = refreshed items, empty = verified empty,
 // unavailable = no verified target, busy = another read, error = unsuccessful operation.
@@ -28,14 +30,24 @@ function permalink(value) {
   } catch { return null }
 }
 
-function targetFor({ works, snapshots }, workId, resolve = () => null) {
+export const commentTables = new Map([['douyin', 'work_comments'], ['douyin__image_set', 'work_image_comments']])
+
+// The server supplies raw video evidence. Include even the image observations hidden by account filters.
+export function imageCommentEvidence(db) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='traffic_snapshots'").get()) return []
+  return db.prepare("SELECT payload FROM traffic_snapshots WHERE platform='douyin__image_set'").all().map(row => JSON.parse(row.payload))
+}
+
+function targetFor({ works, snapshots = [] }, workId, platform, resolve) {
   const work = works.find(w => w.id === workId)
   if (!work) return result(404, 'unavailable', '找不到这件作品。')
-  const channel = work.channels?.douyin
-  if (channel?.status !== 'published') return unavailable('这件作品还没有抖音发布记录。')
-  const evidence = snapshots.filter(s => s.platform === 'douyin' && s.platformWorkId)
+  const channel = work.channels?.[platform]
+  if (channel?.status !== 'published' || (channel.contentType && channel.contentType !== contentKind(platform))) return unavailable('这件作品还没有抖音发布记录。')
+  const evidence = snapshots.filter(s => s.platform === platform && s.platformWorkId && (!s.contentType || s.contentType === contentKind(platform)))
   const observations = evidence.filter(s => s.workId === workId)
   const linked = permalink(channel.url)
+  const image = platform === 'douyin__image_set'
+  if (linked && (image || channel.contentType || work.channels.douyin__image_set) && linked.url.includes('/note/') !== image) return unavailable('抖音链接与作品类型不符。')
   const ids = new Set([channel.platformWorkId, linked?.id, ...observations.map(s => s.platformWorkId)].filter(id => id != null && id !== ''))
   const identities = [{ account: channel.account, identity: verifiedIdentity(channel.accountIdentity) },
     { account: channel.configuredAccount }, ...observations.map(s => ({ account: s.account, identity: verifiedIdentity(s.accountIdentity) }))]
@@ -65,11 +77,11 @@ function targetFor({ works, snapshots }, workId, resolve = () => null) {
   if (!accounts.size || [...accounts].some(name => !label(name) || name.length > 128 || name.trim() !== name) || !(channel.account || exact)) {
     return unavailable('抖音发布账号尚未核实，或与作品记录冲突。')
   }
-  if (works.some(w => w.id !== workId && (w.channels?.douyin?.platformWorkId === videoId || permalink(w.channels?.douyin?.url)?.id === videoId)) ||
+  if (works.some(w => w.id !== workId && (w.channels?.[platform]?.platformWorkId === videoId || permalink(w.channels?.[platform]?.url)?.id === videoId)) ||
       evidence.some(s => s.workId !== workId && s.platformWorkId === videoId)) {
     return unavailable('此抖音作品 ID 已关联多件作品，请核对发布记录。')
   }
-  return { videoId, account, sourceAccount, ...(accountIdentity && { accountIdentity }), url: linked?.url ?? `https://www.douyin.com/video/${videoId}` }
+  return { platform, videoId, account, sourceAccount, ...(accountIdentity && { accountIdentity }), url: linked?.url ?? `https://www.douyin.com/${image ? 'note' : 'video'}/${videoId}` }
 }
 
 const firstPage = () => ({ cursor: null, seen: [] })
@@ -108,6 +120,7 @@ function boundCache(row, target, resolve) {
   const { videoId, account, sourceAccount, accountIdentity, url } = target
   if (row?.video_id !== videoId) return null
   const cache = JSON.parse(row.payload)
+  if (cache.platform && cache.platform !== target.platform) return null
   if (cache.accountIdentity && accountIdentity && !sameIdentity(cache.accountIdentity, accountIdentity)) return null
   let related = row.account === account || row.account === sourceAccount || cache.sourceAccount === sourceAccount || sameIdentity(cache.accountIdentity, accountIdentity)
   if (!related) {
@@ -123,20 +136,102 @@ function publicView(cache, url) {
   return { items, source: cache.source, updatedAt: cache.updatedAt, url, hasMore: cache.page.cursor !== null }
 }
 
+// Traffic snapshots use Beijing wall time, sometimes with an explicit ISO offset.
+function snapshotTime(value) {
+  const match = typeof value === 'string' && /^(\d{4}-\d\d-\d\d)(?:[ T](\d\d:\d\d)(?::(\d\d)(\.\d{1,3})?)?)?(Z|[+-]\d\d:\d\d)?$/.exec(value)
+  if (!match) return NaN
+  const wall = `${match[1]}T${match[2] || '00:00'}:${match[3] || '00'}`
+  const utc = Date.parse(wall + 'Z')
+  if (!Number.isFinite(utc) || new Date(utc).toISOString().slice(0, 19) !== wall) return NaN
+  return Date.parse(wall + (match[4] || '') + (match[5] || '+08:00'))
+}
+
+function mergeFirstPage(cache, page) {
+  const old = cache?.items ?? []
+  const incoming = mergeItems([], page.items, true)
+  const previous = new Map(old.map(item => [item.id, item]))
+  const items = incoming.map(item => {
+    const prior = previous.get(item.id)
+    if (!prior) return item
+    previous.delete(item.id)
+    const [merged] = mergeItems([prior], [item], true)
+    merged.replyCount = Math.max(merged.replyCount, merged.replies.length, prior.replyCount)
+    if (prior.hasMoreReplies) merged.hasMoreReplies = merged.canLoadReplies = true
+    if (item.canLoadReplies && item.replyCount > prior.replyCount && prior.replyPage?.cursor === null) {
+      merged.replyPage = null
+      merged.hasMoreReplies = true
+    }
+    return merged
+  })
+  return items.concat([...previous.values()])
+}
+
+const skipped = reason => ({ status: 'skipped', reason })
+const manual = reason => ({ status: 'manual', reason })
+
 export function createWorkComments({ db, catalog, accountBinding = () => null, reader = readComments }) {
-  db.exec(`CREATE TABLE IF NOT EXISTS work_comments (
-    work_id TEXT PRIMARY KEY, video_id TEXT NOT NULL, account TEXT NOT NULL, payload TEXT NOT NULL)`)
-  const cached = db.prepare('SELECT video_id,account,payload FROM work_comments WHERE work_id=?')
-  const save = db.prepare(`INSERT INTO work_comments(work_id,video_id,account,payload) VALUES(?,?,?,?)
-    ON CONFLICT(work_id) DO UPDATE SET video_id=excluded.video_id, account=excluded.account, payload=excluded.payload
-    WHERE work_comments.payload IS ? AND work_comments.video_id IS ? AND work_comments.account IS ?`)
+  const stores = new Map()
+  for (const [platform, table] of commentTables) {
+    db.exec(`CREATE TABLE IF NOT EXISTS ${table} (
+      work_id TEXT PRIMARY KEY, video_id TEXT NOT NULL, account TEXT NOT NULL, payload TEXT NOT NULL)`)
+    const cached = db.prepare(`SELECT video_id,account,payload FROM ${table} WHERE work_id=?`)
+    const save = db.prepare(`INSERT INTO ${table}(work_id,video_id,account,payload) VALUES(?,?,?,?)
+      ON CONFLICT(work_id) DO UPDATE SET video_id=excluded.video_id, account=excluded.account, payload=excluded.payload
+      WHERE ${table}.payload IS ? AND ${table}.video_id IS ? AND ${table}.account IS ?`)
+    stores.set(platform, { cached, save })
+  }
+  db.exec(`CREATE TABLE IF NOT EXISTS work_comment_refresh (
+    target TEXT PRIMARY KEY, captured INTEGER NOT NULL, baseline INTEGER NOT NULL, attempted_day TEXT);
+    CREATE TABLE IF NOT EXISTS work_comment_pauses (uid TEXT PRIMARY KEY)`)
+  const history = db.prepare('SELECT * FROM work_comment_refresh WHERE target=?')
+  const record = db.prepare(`INSERT INTO work_comment_refresh(target,captured,baseline,attempted_day) VALUES(?,?,?,?)
+    ON CONFLICT(target) DO UPDATE SET captured=excluded.captured, baseline=excluded.baseline, attempted_day=excluded.attempted_day
+    WHERE work_comment_refresh.captured IS ?`)
+  const paused = db.prepare('SELECT 1 FROM work_comment_pauses WHERE uid=?')
+  const pause = db.prepare('INSERT OR IGNORE INTO work_comment_pauses VALUES(?)')
+  const resume = db.prepare('DELETE FROM work_comment_pauses WHERE uid=?')
   let running = null
 
-  async function request(method, input) {
+  // Claim before awaiting the reader. Compare the observed timestamp so another
+  // instance cannot consume the same day or roll back a newer observation.
+  function claim(id, auto) {
+    const last = history.get(id)
+    if (last && last.captured >= auto.captured) return skipped('stale')
+    let reason
+    if (!auto.count) reason = 'zero'
+    else if (!last && !auto.recent) reason = 'baseline'
+    else if (last?.baseline === auto.count) reason = 'unchanged'
+    else if (last?.attempted_day === auto.day) reason = 'daily_limit'
+    // Keep a same-day change pending for the next day's first observation.
+    const baseline = reason === 'daily_limit' ? last.baseline : auto.count
+    const day = reason ? last?.attempted_day ?? null : auto.day
+    if (!record.run(id, auto.captured, baseline, day, last?.captured ?? null).changes) return skipped('busy')
+    return reason && skipped(reason)
+  }
+
+  // Keep the scheduling input out of the public request schema.
+  async function refreshDue(input) {
+    const { workId, platform, account, publishedAt, count, capturedAt } = input ?? {}
+    if (!stores.has(platform)) return skipped('unsupported')
+    const captured = snapshotTime(capturedAt), published = snapshotTime(publishedAt)
+    if (!label(workId) || !label(account) || !Number.isSafeInteger(count) || count < 0 ||
+        !Number.isFinite(captured - published) || captured < published) return skipped('invalid')
+    if (running !== null) return skipped('busy')
+    try {
+      const response = await run('POST', { workId, platform, action: 'refresh' }, {
+        account, count, captured, day: beijingDay(captured), recent: captured - published <= 7 * 86400000,
+      })
+      if (!response.body) return response
+      if (response.body.status === 'ok') return { status: 'ok', updatedAt: response.body.updatedAt }
+      return manual(response.body.status)
+    } catch { return manual('error') }
+  }
+
+  async function run(method, input, auto) {
     const post = method === 'POST'
     const { workId, platform, action, commentId: parentId } = input ?? {}
     const fields = post ? ['workId', 'platform', 'action', ...(action === 'replies' ? ['commentId'] : [])] : ['workId', 'platform']
-    if (!label(workId) || platform !== 'douyin' || Object.keys(input).some(k => !fields.includes(k)) ||
+    if (!label(workId) || !stores.has(platform) || Object.keys(input).some(k => !fields.includes(k)) ||
         post && (!['refresh', 'more', 'replies'].includes(action) || action === 'replies' && !commentId(parentId))) {
       return result(400, 'error', '请选择有效的抖音作品和评论操作。')
     }
@@ -151,27 +246,52 @@ export function createWorkComments({ db, catalog, accountBinding = () => null, r
       }
       return resolved.get(key)
     }
-    const target = targetFor(catalog(), workId, resolve)
+    const { cached, save } = stores.get(platform)
+    const lookup = () => {
+      const data = catalog()
+      const snapshots = platform === 'douyin' ? data.snapshots : [...(data.snapshots ?? []), ...imageCommentEvidence(db)]
+      const target = targetFor({ works: data.works, snapshots }, workId, platform, resolve)
+      if (!auto || target.body) return target
+      const binding = resolve(target.sourceAccount, target.accountIdentity)
+      const supplied = resolve(auto.account)
+      const channel = data.works.find(w => w.id === workId).channels[platform]
+      const inconsistent = identity => identity != null && (!verifiedIdentity(identity) || !sameIdentity(identity, binding))
+      if (!validAccountBinding(binding, 'douyin') || inconsistent(channel.accountIdentity) ||
+          (supplied ? !sameIdentity(binding, supplied) : ![binding.account, target.sourceAccount].includes(auto.account)) ||
+          snapshots?.some(s => s.workId === workId && s.platform === platform && inconsistent(s.accountIdentity))) {
+        return unavailable('快照与当前账号身份不一致。')
+      }
+      return { ...target, binding }
+    }
+    const key = JSON.stringify([workId, platform])
+    const target = lookup()
     if (target.body) return target
     const { videoId, account, sourceAccount, accountIdentity, url } = target
     const row = cached.get(workId)
     const cache = boundCache(row, target, resolve)
     const view = publicView(cache, url)
     if (!post) {
-      if (running === workId) return result(200, 'busy', '正在读取这件作品的评论。', view)
+      if (running === key) return result(200, 'busy', '正在读取这件作品的评论。', view)
       if (!cache) return result(200, 'idle', '尚未读取评论。', view)
       return cache.items.length ? result(200, 'cached', '已读取缓存。', view) : result(200, 'empty', '这件作品暂无评论。', view)
     }
     if (running !== null) return result(409, 'busy', '正在读取评论，请稍后重试。', view)
+    if (auto) {
+      const { binding } = target
+      if (row && !sameIdentity(cache?.accountIdentity, binding)) return manual('identity')
+      if (paused.get(binding.nativeId)) return manual('login_required')
+      const skip = claim(JSON.stringify([workId, platform, videoId, binding.nativeId]), auto)
+      if (skip) return skip
+    }
     const parent = action === 'replies' && cache?.items.find(i => i.id === parentId)
     if (action === 'replies' && !parent?.hasMoreReplies) return result(409, 'error', '这条评论没有可读取的回复页。', view)
     if (action === 'more' && !view.hasMore) return result(409, 'error', '没有下一页评论。', view)
     const previous = action === 'more' ? cache.page : parent?.replyPage ?? firstPage()
-    running = workId
+    running = key
     try {
-      let next, failure, readAccount = account
+      let next, failure, binding, readAccount = account
       try {
-        const binding = resolve(sourceAccount, accountIdentity)
+        binding = resolve(sourceAccount, accountIdentity)
         readAccount = binding?.account ?? account
         const cursorAccount = previous.scopeAccount ?? row?.account ?? sourceAccount
         const job = { videoId, account: readAccount, url, commentId: parentId ?? null, cursor: previous.cursor,
@@ -180,36 +300,51 @@ export function createWorkComments({ db, catalog, accountBinding = () => null, r
             ...(previous.cursor != null && { cursorAccount }) }) }
         const page = await reader(job)
         const pagination = nextPage(page, previous)
+        if (auto && (!page.items.length || (page.account && page.account !== readAccount))) return manual('unverified_page')
         if (binding && pagination.cursor != null) pagination.scopeAccount = readAccount
         let items
         if (parent) {
           const replies = mergeItems(parent.replies, page.items, false)
           items = cache.items.map(item => item.id === parent.id ? { ...item, replies, replyPage: pagination, hasMoreReplies: page.hasMore } : item)
+        } else if (auto) {
+          items = mergeFirstPage(cache, page)
         } else {
           items = mergeItems(action === 'more' ? cache.items : [], page.items, true)
         }
         const preserveScope = pagination => pagination?.cursor != null && !pagination.scopeAccount
           ? { ...pagination, scopeAccount: row?.account ?? sourceAccount } : pagination
         if (binding) items = items.map(i => i.replyPage ? { ...i, replyPage: preserveScope(i.replyPage) } : i)
-        next = { items, url, page: parent ? (binding ? preserveScope(cache.page) : cache.page) : pagination,
+        const keepPage = parent || (auto && cache?.page.cursor != null)
+        next = { platform, items, url, page: keepPage ? (binding ? preserveScope(cache.page) : cache.page) : pagination,
           source: page.source, updatedAt: new Date().toISOString(),
           ...(binding && { sourceAccount, accountIdentity: verifiedIdentity(binding),
             ...(label(page.observedAccount) && { observedAccount: page.observedAccount }) }) }
       } catch (e) {
         failure = e?.message || '未能读取抖音评论。'
+        if (auto && /登录|login|not.logged.in|account_(unverified|mismatch|changed)|profile_|browser_control_required/i.test(`${e?.code} ${e?.reason} ${failure}`)) {
+          pause.run(binding.nativeId)
+          return manual('login_required')
+        }
       }
-      const current = targetFor(catalog(), workId, resolve)
+      if (auto) resolved.clear()
+      const current = lookup()
       if (current.body) return current
       if (current.url !== url || (current.sourceAccount !== sourceAccount && !sameIdentity(current.accountIdentity, accountIdentity)) ||
           (current.accountIdentity && accountIdentity && !sameIdentity(current.accountIdentity, accountIdentity))) return unavailable('读取期间作品绑定已变更，请重新打开评论。')
+      if (auto) {
+        const latest = current.binding
+        if (!sameIdentity(binding, latest) || binding.profileId !== latest.profileId || binding.revision !== latest.revision ||
+            binding.id !== latest.id || binding.account !== latest.account) return manual('identity')
+      }
       if (failure) return result(200, 'error', failure, view)
       const written = save.run(workId, videoId, readAccount, JSON.stringify(next), row?.payload ?? null, row?.video_id ?? null, row?.account ?? null)
       if (!written.changes) {
         const data = boundCache(cached.get(workId), target, resolve)
         return result(409, 'busy', '另一工作台已更新评论，请重新读取缓存。', publicView(data, url))
       }
+      if (!auto && verifiedIdentity(binding)) resume.run(binding.nativeId)
       return result(200, next.items.length ? 'ok' : 'empty', next.items.length ? '评论已更新。' : '这件作品暂无评论。', publicView(next, url))
     } finally { running = null }
   }
-  return { request, active: () => running !== null }
+  return { request: (method, input) => run(method, input), refreshDue, active: () => running !== null }
 }

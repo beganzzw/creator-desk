@@ -1,12 +1,13 @@
 import React from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import * as Tabs from '@radix-ui/react-tabs'
-import { analysisMetrics, platformMetrics } from '../traffic-metrics.mjs'
-import { editionForPlatform, editionLabels } from '../work-editions.mjs'
+import { basePlatform, contentKind } from '../content-key.mjs'
+import { analysisMetrics, platformMetrics, writtenComparison } from '../traffic-metrics.mjs'
+import { editionForPlatform as editionForBase, editionLabels } from '../work-editions.mjs'
 import { buildReviewAdvice } from './review-advice.mjs'
 import { Logo, latestSnapshots, useDesk } from './shared'
-import { Action, FilterSelect, Kpi, MiniCover, PageHead, WorkCardHeading, groupByWork } from './ViewParts'
-import TrafficSync, { metricChange, metricText } from './TrafficSync'
+import { Action, FilterSelect, Kpi, MiniCover, WorkCardHeading, groupByWork } from './ViewParts'
+import { metricChange, metricText } from './TrafficSync'
 
 const interactionNames = new Set([
   '点赞数', '评论数', '收藏数', '分享数', '推荐数', '点赞人数', '推荐人数', '分享人数', '留言条数', '划线人数',
@@ -19,6 +20,7 @@ const headlineMetrics = ['播放次数', '播放量', '播放总量', '观看次
 const releaseClock = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 })
+const editionForPlatform = id => editionForBase(basePlatform(id))
 const pairKey = ({ platform, workId }) => `${platform}/${workId}`
 
 const editions = Object.entries(editionLabels)
@@ -40,7 +42,7 @@ function snapshotContent(snap) {
 function workSnapshots(catalog) {
   const seen = new Set()
   return catalog.snapshots.filter(snap => {
-    if (!snap.workId || !snap.platform) return false
+    if (!snap.workId || !snap.platform || (snap.contentType && snap.contentType !== contentKind(snap.platform))) return false
     const key = snapshotContent(snap)
     if (seen.has(key)) return false
     seen.add(key)
@@ -292,7 +294,7 @@ function AnalysisDialog({ row, initialView, opener, adviceFor, onClose }) {
     target?.focus({ preventScroll: true })
   }
   const { snap, analysis } = row
-  const names = new Set([...(platformMetrics[row.platform] ?? []), ...Object.keys(snap?.metrics ?? {})])
+  const names = new Set([...(platformMetrics[basePlatform(row.platform)] ?? []), ...Object.keys(snap?.metrics ?? {})])
   return <Dialog.Root open onOpenChange={open => { if (!open) onClose() }}>
     <Dialog.Portal>
       <Dialog.Overlay className="review-drawer-overlay" />
@@ -308,7 +310,7 @@ function AnalysisDialog({ row, initialView, opener, adviceFor, onClose }) {
           <Tabs.List ref={tabList} className="review-drawer-switch" aria-label="分析视图">
             <Tabs.Trigger className="filter-pill" value="advice">调整方案</Tabs.Trigger>
             <Tabs.Trigger className="filter-pill" value="metrics">指标</Tabs.Trigger>
-            {row.platform === 'douyin' && <Tabs.Trigger className="filter-pill" value="comments">评论</Tabs.Trigger>}
+            {basePlatform(row.platform) === 'douyin' && <Tabs.Trigger className="filter-pill" value="comments">评论</Tabs.Trigger>}
           </Tabs.List>
           <Tabs.Content value="advice">{view === 'advice' && <AdvicePlan advice={adviceFor(row)} />}</Tabs.Content>
           <Tabs.Content value="metrics" className="dialog-body">
@@ -319,7 +321,7 @@ function AnalysisDialog({ row, initialView, opener, adviceFor, onClose }) {
             {analysis ? <MetricGroups snap={analysis} /> : snap && analysisMetrics[row.platform] && <p className="review-meta">暂无详情快照</p>}
             <Sources snap={snap} analysis={analysis} />
           </Tabs.Content>
-          {row.platform === 'douyin' && <Tabs.Content value="comments" className="dialog-body" forceMount={visitedComments} hidden={view !== 'comments'}>
+          {basePlatform(row.platform) === 'douyin' && <Tabs.Content value="comments" className="dialog-body" forceMount={visitedComments} hidden={view !== 'comments'}>
             <WorkComments row={row} />
           </Tabs.Content>}
         </Tabs.Root>
@@ -332,19 +334,33 @@ function PlatformRow({ row, onAnalyze }) {
   const { platform } = useDesk()
   const { snap } = row
   const names = Object.keys(snap?.metrics ?? {})
-  const primary = headlineMetrics.find(name => names.includes(name)) ?? platformMetrics[row.platform]?.[0] ?? names[0]
+  const primary = headlineMetrics.find(name => names.includes(name)) ?? platformMetrics[basePlatform(row.platform)]?.[0] ?? names[0]
   const interactions = names.filter(name => name !== primary && interactionNames.has(name))
   return <li className="review-site-row">
     <div><div className="plat-cell"><Logo id={row.platform} small />{platform(row.platform)?.name ?? row.platform}</div>
       <div className="review-meta">{releaseText(row)}</div></div>
     <div className="review-measure">{snap && primary ? <><strong>{metricText(snap, primary)}</strong> {primary}</> : snap ? '—' : '待采集'}</div>
-    <div className="review-interactions">{interactions.map(name => row.platform === 'douyin' && name === '评论数'
+    <div className="review-interactions">{interactions.map(name => basePlatform(row.platform) === 'douyin' && name === '评论数'
       ? <CommentCount key={name} row={row} onAnalyze={onAnalyze} compact />
       : <span key={name}>{name} {metricText(snap, name)}</span>)}
-      {row.platform === 'douyin' && !interactions.includes('评论数') && <CommentCount row={row} onAnalyze={onAnalyze} compact />}
+      {basePlatform(row.platform) === 'douyin' && !interactions.includes('评论数') && <CommentCount row={row} onAnalyze={onAnalyze} compact />}
     </div>
     <AnalysisButton row={row} onAnalyze={onAnalyze} />
   </li>
+}
+
+function writtenAdvice(row, catalog, parseTime) {
+  const { metric, value, median, count } = writtenComparison(row, catalog, parseTime)
+  const measured = Number.isFinite(value)
+  const reference = median == null ? '同渠道、同账号、同系列且发布时长相近的历史样本不足。' : `同渠道、同账号、同系列的 ${count} 件历史作品在相近发布时长的中位数为 ${number.format(median)}。`
+  return {
+    kind: median == null ? 'observe' : value < median ? 'experiment' : 'preserve',
+    headline: median == null ? '待补齐对照数据' : `${metric}${value < median ? '低于' : value === median ? '等于' : '高于'}历史中位数`,
+    evidence: measured ? `${metric} ${metricText(row.snap, metric)}。${reference}` : `尚未采集到${metric}。`,
+    basis: row.snap?.capturedAt,
+    action: median == null ? `补采同类型作品的${metric}。` : value < median ? '下一期只调整标题开头，写清读者能得到的具体结果。' : '下一期保留本期标题结构，替换主题词。',
+    verify: `在相同发布时长复查${metric}，与同渠道作品比较。`,
+  }
 }
 
 function priorityAdvice(rows, adviceFor) {
@@ -397,14 +413,14 @@ function WorkOverview({ groups, adviceFor, onAnalyze }) {
 
 function ReviewMatrix({ platformId, rows, adviceFor, onAnalyze }) {
   const { shortDate, platform } = useDesk()
-  const names = [...new Set([...(platformMetrics[platformId] ?? []), ...rows.flatMap(row => Object.keys(row.snap?.metrics ?? {}))])]
+  const names = [...new Set([...(platformMetrics[basePlatform(platformId)] ?? []), ...rows.flatMap(row => Object.keys(row.snap?.metrics ?? {}))])]
   return <section className="panel table-panel review-sheet">
     <ReviewPanelHead title={`${platform(platformId)?.name ?? platformId}作品指标`} note={`${editionLabels[editionForPlatform(platformId)]} · 最近一次采集`} rows={rows} adviceFor={adviceFor} onAnalyze={onAnalyze} />
     <div className="table-wrap" role="region" aria-labelledby="review-sheet-title" tabIndex={0}><table aria-labelledby="review-sheet-title">
       <thead><tr><th scope="col">期数与标题</th>{names.map(name => <th scope="col" key={name} className="num-col">{name}</th>)}<th scope="col">分析</th></tr></thead>
       <tbody>{rows.map(row => <tr key={row.workId}>
         <td><WorkCell row={row}><div className="work-sub">{releaseText(row)} · {row.snap ? `采集于 ${shortDate(row.snap.capturedAt)}` : '待采集'}</div></WorkCell></td>
-        {names.map(name => <td key={name} className="num-col">{platformId === 'douyin' && name === '评论数'
+        {names.map(name => <td key={name} className="num-col">{basePlatform(platformId) === 'douyin' && name === '评论数'
           ? <CommentCount row={row} onAnalyze={onAnalyze} /> : row.snap ? metricText(row.snap, name) : '—'}</td>)}
         <td><AnalysisButton row={row} onAnalyze={onAnalyze} /></td>
       </tr>)}</tbody>
@@ -433,7 +449,7 @@ function Snapshot({ snap, previous, work }) {
 
 function WorkHistory({ workId, snapshots }) {
   const { workById, platform } = useDesk()
-  const platforms = [...new Set(snapshots.map(s => s.platform))]
+  const platforms = [...new Set(snapshots.map(s => basePlatform(s.platform)))]
   const work = workById(workId)
   return <article className="review-work-card">
     <WorkCardHeading workId={workId}>{platforms.length} 个平台 · {snapshots.length} 次采集</WorkCardHeading>
@@ -450,9 +466,14 @@ function WorkHistory({ workId, snapshots }) {
 }
 
 function ScopedTotals({ rows }) {
+  const { platform } = useDesk()
+  const written = [...new Set(rows.map(row => row.platform))].filter(id => id !== basePlatform(id)).map(id => {
+    const metric = platformMetrics[basePlatform(id)]?.[0]
+    return [id, metric, `${platform(id)?.name ?? id} ${metric}`]
+  })
   const totals = []
   for (const [id, metric, label] of [['xhs', '观看数', '小红书观看'], ['channels', '播放次数', '视频号播放'],
-    ['youtube', '观看次数', 'YouTube 观看'], ['stickers', '累计发送', '表情包发送'], ['stickers', '累计下载', '表情包下载']]) {
+    ['youtube', '观看次数', 'YouTube 观看'], ['stickers', '累计发送', '表情包发送'], ['stickers', '累计下载', '表情包下载'], ...written]) {
     const items = rows.filter(row => row.platform === id)
     if (!items.length) continue
     const known = items.filter(row => Number.isFinite(row.snap?.metrics[metric]))
@@ -463,17 +484,9 @@ function ScopedTotals({ rows }) {
   return totals.length ? <p className="work-sub">当前范围已知数值合计 · {totals.join(' · ')}</p> : null
 }
 
-function CollectionTools({ request, refresh }) {
-  const [open, setOpen] = React.useState(false)
-  return <section className="panel review-tools" data-expanded={open}>
-    <Action className="text-button" aria-expanded={open} aria-controls="review-collection" onClick={() => setOpen(!open)}>
-      {open ? '收起采集工具' : '展开采集工具'}
-    </Action>
-    <div id="review-collection"><TrafficSync request={request} refresh={refresh} /></div>
-  </section>
-}
 
-export function Review({ filter = {}, setFilter, request, refresh }) {
+
+export function Review({ filter = {}, setFilter }) {
   const { catalog, platform, parseTime, live } = useDesk()
   const edition = filter.edition ?? ''
   const active = filter.platform ?? ''
@@ -490,15 +503,15 @@ export function Review({ filter = {}, setFilter, request, refresh }) {
   const adviceFor = React.useMemo(() => {
     const cache = new WeakMap()
     return row => {
-      if (!cache.has(row)) cache.set(row, buildReviewAdvice(row, catalog))
+      if (!cache.has(row)) cache.set(row, contentKind(row.platform) === 'video' ? buildReviewAdvice(row, catalog) : writtenAdvice(row, catalog, parseTime))
       return cache.get(row)
     }
-  }, [catalog])
+  }, [catalog, parseTime])
   const [, tick] = React.useReducer(value => value + 1, 0)
   const snapshots = React.useMemo(() => workSnapshots(catalog), [catalog])
   const rows = React.useMemo(() => reviewRows(catalog, snapshots, live, parseTime), [catalog, snapshots, live, parseTime])
   const matchesEdition = id => !edition || editionForPlatform(id) === edition
-  const platformIds = [...new Set([...catalog.platforms.map(p => p.id), ...rows.map(row => row.platform)])].filter(matchesEdition)
+  const platformIds = [...new Set([...catalog.platforms.filter(p => !p.basePlatform).map(p => p.id), ...rows.map(row => row.platform)])].filter(matchesEdition)
   const now = Date.now()
   // Recheck the window when an open page crosses a publication or seven-day boundary.
   React.useEffect(() => {
@@ -523,8 +536,6 @@ export function Review({ filter = {}, setFilter, request, refresh }) {
   const histories = historyOpen && groupByWork(history.sort((a, b) => parseTime(b.capturedAt) - parseTime(a.capturedAt)))
   const recentLabel = active === 'stickers' ? '上架未满 7 天' : '发布未满 7 天'
   return <>
-    <PageHead title="数据复盘" />
-    <CollectionTools request={request} refresh={refresh} />
     <div className="filters">
       <FilterSelect name="edition" label="按版本筛选" choices={editionChoices} filter={filter} setFilter={next => {
         const incompatible = active && next.edition && editionForPlatform(active) !== next.edition

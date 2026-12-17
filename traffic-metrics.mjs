@@ -1,3 +1,36 @@
+// Keep the logical key on every observation. Only metric definitions are shared across formats.
+import { basePlatform, contentKind } from './content-key.mjs'
+
+export function writtenComparison(row, catalog, parseTime) {
+  const { platform, work, snap } = row
+  const metric = platformMetrics[basePlatform(platform)]?.[0]
+  const channel = work?.channels?.[platform]
+  const value = snap?.metrics?.[metric]
+  const age = parseTime(snap?.capturedAt) - parseTime(channel?.publishedAt)
+  const valid = (item, target) => item?.platform === platform && target && item.account && item.account === snap?.account &&
+    (!item.contentType || item.contentType === contentKind(platform)) && (!target.contentType || target.contentType === contentKind(platform)) &&
+    (!target.account || [item.account, item.sourceAccount].includes(target.account)) &&
+    (!target.platformWorkId || !item.platformWorkId || target.platformWorkId === item.platformWorkId) &&
+    Number.isFinite(item.metrics?.[metric]) && !item.approximateMetrics?.includes(metric)
+  const peers = new Map()
+  if (work?.series && age > 0 && valid(snap, channel)) {
+    const works = new Map(catalog.works.map(w => [w.id, w]))
+    for (const item of catalog.snapshots) {
+      const peer = works.get(item.workId), target = peer?.channels?.[platform]
+      if (peer?.series !== work.series || peer.id === work.id || !valid(item, target) || item.window !== snap.window ||
+          item.units?.[metric] !== snap.units?.[metric] || parseTime(target.publishedAt) >= parseTime(channel.publishedAt)) continue
+      const id = item.platformWorkId || target.platformWorkId
+      if (!id || id === (snap.platformWorkId || channel.platformWorkId)) continue
+      const distance = Math.abs(parseTime(item.capturedAt) - parseTime(target.publishedAt) - age)
+      if (distance <= age * 0.2 && distance < (peers.get(id)?.distance ?? Infinity)) peers.set(id, { distance, value: item.metrics[metric] })
+    }
+  }
+  const values = [...peers.values()].map(peer => peer.value).sort((a, b) => a - b)
+  const mid = Math.floor(values.length / 2)
+  const median = values.length < 3 ? null : (values[mid] + values[Math.floor((values.length - 1) / 2)]) / 2
+  return { metric, value, median, count: values.length }
+}
+
 // Work-level counters available from each creator platform. Labels retain the platform's unit of observation.
 export const platformMetrics = {
   douyin: ['播放次数', '点赞数', '评论数', '收藏数', '分享数'],

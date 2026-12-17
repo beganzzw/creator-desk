@@ -1,23 +1,25 @@
 import React from 'react'
+import { editionForPlatform } from '../work-editions.mjs'
 import { Logo, useDesk } from './shared'
 import { Action, PageHead } from './ViewParts'
 
 function CalendarEvent({ event }) {
   const { catalog, portraitCover, platformShortNames, platform } = useDesk()
-  const { work, platforms, status, time } = event
+  const { work, platforms, status, time, stateLabel, edition } = event
   const thumb = portraitCover(work)
-  const label = platforms.map(id => platformShortNames[id] ?? platform(id).name).join(' / ')
-  return <Action className="cal-e" data-work={work.id}>
+  const label = platforms.map(id => platformShortNames[id] ?? platform(id)?.name ?? id).join(' / ')
+  return <Action className="cal-e" data-work={work.id} data-edition={edition}>
     {thumb ? <img src={thumb.href} alt="" decoding="async" /> : <Logo id={platforms[0]} />}
     <div className="cal-e-body">
       <b>{work.title}</b>
-      <div className="cal-e-meta"><i className={`cal-dot ${status}`} />{[time, label, catalog.states[status] ?? status].filter(Boolean).join(' · ')}</div>
+      <div className="cal-e-meta"><i className={`cal-dot ${status}`} />{[time, label].filter(Boolean).join(' · ')}</div>
+      <div className={`cal-state schedule-${status}`}>{stateLabel ?? catalog.states[status] ?? status}</div>
     </div>
   </Action>
 }
 
 export function Calendar({ calendarMonth, setCalendarMonth }) {
-  const { catalog, channelEntries, live, todayBeijing } = useDesk()
+  const { catalog, distributionEntries, live, todayBeijing } = useDesk()
   const today = todayBeijing()
   const { year, month } = calendarMonth ?? today
   const offset = (new Date(Date.UTC(year, month - 1, 1)).getUTCDay() + 6) % 7
@@ -28,24 +30,27 @@ export function Calendar({ calendarMonth, setCalendarMonth }) {
   let monthEvents = 0
   let unscheduledReady = 0
   for (const work of catalog.works) {
-    for (const { id, channel } of channelEntries(work)) {
-      const raw = channel.scheduledAt && !live.has(channel.status)
-        ? channel.scheduledAt : channel.publishedAt || channel.submittedAt || channel.scheduledAt || ''
-      const match = raw.match(/^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}))?/)
-      if (!match) {
-        if (['prepared', 'pending'].includes(channel.status)) unscheduledReady++
-        continue
-      }
-      const [, date, time = ''] = match
-      if (date.startsWith(prefix)) monthEvents++
-      if (!byDay.has(date)) byDay.set(date, new Map())
-      const day = byDay.get(date)
-      const existing = day.get(work.id)
-      if (existing) {
-        existing.platforms.push(id)
-        if (time && (!existing.time || time < existing.time)) existing.time = time
-      } else {
-        day.set(work.id, { work, platforms: [id], status: channel.status, time })
+    for (const { id, channel, schedule } of distributionEntries(work)) {
+      const released = live.has(channel.status) || channel.publishedAt
+      const local = !released && channel.scheduledAt
+      const records = []
+      if (schedule) records.push([schedule.at, schedule.status, schedule.label])
+      if (local && local.replace(' ', 'T').slice(0, 16) !== schedule?.at) records.push([local, 'planned', '仅计划'])
+      if (!records.length) records.push([channel.publishedAt || channel.submittedAt || '', channel.status])
+      for (const [raw, status, stateLabel] of records) {
+        const match = raw.match(/^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}))?/)
+        if (!match) {
+          if (['prepared', 'pending'].includes(channel.status)) unscheduledReady++
+          continue
+        }
+        const [, date, time = ''] = match
+        if (date.startsWith(prefix)) monthEvents++
+        if (!byDay.has(date)) byDay.set(date, new Map())
+        const day = byDay.get(date)
+        const edition = editionForPlatform(id)
+        const key = `${work.id}/${edition}/${time}/${status}`
+        if (!day.has(key)) day.set(key, { key, work, edition, platforms: [], status, stateLabel, time })
+        day.get(key).platforms.push(id)
       }
     }
   }
@@ -82,7 +87,7 @@ export function Calendar({ calendarMonth, setCalendarMonth }) {
         const events = [...(byDay.get(iso)?.values() ?? [])].sort((a, b) => a.time.localeCompare(b.time))
         return <div key={iso} className={`cal-d${cellMonth !== month ? ' out' : ''}${isToday ? ' today' : ''}`}>
           <div className="cal-n"><span>{day === 1 ? `${cellMonth}/${day}` : day}</span>{isToday && <span className="cal-today-pill">今天</span>}</div>
-          {events.map(event => <CalendarEvent key={event.work.id} event={event} />)}
+          {events.map(event => <CalendarEvent key={event.key} event={event} />)}
         </div>
       })}</div>
     </section>

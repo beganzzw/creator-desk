@@ -28,8 +28,14 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   return true
 })
 
-async function startPublish({ workId, platform }, origin, windowId, workbenchTabId, panelOpened) {
-  const draft = await fetchDraft(origin, workId, platform)
+async function startPublish({ workId, platform, method, scheduledAt, materialKey }, origin, windowId, workbenchTabId, panelOpened) {
+  const manualReceipt = method === 'manual'
+  if ((scheduledAt || platform.includes('__')) && !manualReceipt) throw new Error('请刷新工作台并重新选择发布方式。')
+  const options = manualReceipt ? { method, scheduledAt: scheduledAt || '', materialKey } : {}
+  const draft = await fetchDraft(origin, workId, platform, options)
+  if (manualReceipt && (draft.channelId !== platform || !draft.materialKey ||
+      (platform.includes('__') && (!materialKey || draft.sourceMaterialKey !== materialKey)) ||
+      (draft.scheduledAt || '') !== options.scheduledAt)) throw new Error('平台、时间或素材已变化，请刷新后重试。')
   if (draft.blocked) throw new Error(draft.blocked)
   const key = slot(windowId)
   const stored = (await chrome.storage.session.get(key))[key]
@@ -41,10 +47,11 @@ async function startPublish({ workId, platform }, origin, windowId, workbenchTab
     }
   }
   const freshTab = !tab
+  const startedAt = (!freshTab && stored.startedAt) || Date.now()
   tab ??= await chrome.tabs.create({ url: draft.platform.upload, windowId, active: true })
-  const watch = await registerPublishWatch(origin, { workId, platform })
+  const watch = manualReceipt ? null : await registerPublishWatch(origin, { workId, platform }, draft.watchEnabled)
   const opened = await panelOpened
-  await chrome.storage.session.set({ [key]: { workId, platform, origin, materialKey: draft.materialKey, tabId: tab.id, workbenchTabId, freshTab: freshTab && opened, watch } })
+  await chrome.storage.session.set({ [key]: { ...options, startedAt, windowId, workId, platform, origin, materialKey: draft.materialKey, tabId: tab.id, workbenchTabId, freshTab: freshTab && opened && !manualReceipt, watch } })
   const message = opened ? `已打开${draft.platform.name}发布页和侧栏。` : `已打开${draft.platform.name}发布页。请点击工具栏的洞察发布助手。`
-  return { ok: true, watch, message: message + watch.message }
+  return { ok: true, watch, manualReceipt, message: message + (watch?.message || '') }
 }

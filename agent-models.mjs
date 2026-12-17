@@ -32,11 +32,21 @@ export function spawnAgentPi(workspace, args, options) {
   })
 }
 
+export function spawnBotPi(workspace, args, options) {
+  return spawn(piExecutable(), args, {
+    ...options, cwd: workspace, windowsHide: true,
+  })
+}
+
 function publicModel(model) {
   if (typeof model?.provider !== 'string' || !model.provider || typeof model.id !== 'string' || !model.id) {
     throw new Error('Pi 返回了无效的模型标识。')
   }
-  return { provider: model.provider, id: model.id, name: typeof model.name === 'string' ? model.name : model.id }
+  return {
+    provider: model.provider, id: model.id, name: typeof model.name === 'string' ? model.name : model.id,
+    ...(model.reasoning === true ? { reasoning: true } : {}),
+    ...(Array.isArray(model.input) && model.input.includes('image') ? { images: true } : {}),
+  }
 }
 
 function stopProbe(child) {

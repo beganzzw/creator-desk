@@ -1,0 +1,32 @@
+.archive-body h2 .work-title-btn { font: inherit; color: inherit; }
+.archive-body h2 .work-title-btn:hover { color: var(--accent); }
+.archive-compare { display: grid; gap: var(--gap); grid-template-columns: minmax(0, 1fr); min-width: 0; }
+.archive-picker, .archive-matrix { border-radius: var(--r); background: var(--card); box-shadow: var(--shadow); }
+.archive-picker {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
+  gap: 4px;
+  padding: 8px;
+  max-height: 236px;
+  overflow: auto;
+}
+.archive-picker > div { display: flex; align-items: center; gap: 10px; padding: 10px; border-radius: 12px; }
+.archive-picker > div:has(:checked) { background: var(--info-bg); }
+.archive-picker input { flex: none; width: 17px; height: 17px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.archive-compare .work-title-btn, .archive-compare .filter-pill { overflow-wrap: anywhere; }
+.archive-compare .work-sub { color: var(--t2); }
+.archive-matrix { max-height: 75vh; overflow: auto; }
+.archive-matrix table { border-collapse: separate; border-spacing: 0; min-width: 0; }
+.archive-matrix th, .archive-matrix td { min-width: 200px; max-width: 280px; white-space: normal; padding: 11px 14px; }
+.archive-matrix th { color: var(--t2); background: var(--card); }
+.archive-matrix thead th { position: sticky; top: 0; z-index: 2; vertical-align: bottom; }
+.archive-matrix tr > th:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  width: 144px;
+  min-width: min(144px, 30vw);
+  border-right: 1px solid var(--line);
+}
+.archive-matrix thead tr > th:first-child { z-index: 3; }
+.archive-matrix tbody tr:last-child th { border-bottom: 0; }

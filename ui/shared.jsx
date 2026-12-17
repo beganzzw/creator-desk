@@ -1,17 +1,25 @@
 import React from 'react'
-import { editionForPlatform, editionLabels } from '../work-editions.mjs'
+import { basePlatform } from '../content-key.mjs'
+import { materialKind, publishAction } from './PlatformMaterial'
+import { scheduleStore, scheduleCaption } from './publish-schedule.mjs'
+import { editionForPlatform as platformEdition } from '../work-editions.mjs'
+
+export const editionForPlatform = id => platformEdition(basePlatform(id))
 
 export const CatalogContext = React.createContext(null)
+
+export const isBasePlatform = ({ id }) => basePlatform(id) === id
+export const workPlatforms = (work, platforms) => platforms.filter(item => isBasePlatform(item) || work?.channels[item.id])
 
 const platformShortNames = {
   douyin: '抖音', xhs: '小红书', channels: '视频号', wechat: '公众号', stickers: '微信表情',
   bilibili: 'B站', kuaishou: '快手', youtube: 'YouTube', zhihu: '知乎',
 }
 const statusMarks = {
-  approved: '✓', published: '✓', listed: '✓', planned: '◷', prepared: '•', queued: '…', review: '…', pending: '○', skipped: '–',
+  approved: '✓', published: '✓', listed: '✓', planned: '◷', booked: '◷', prepared: '•', queued: '…', review: '…', pending: '○', skipped: '–',
 }
 const live = new Set(['published', 'listed'])
-const publishBlocked = new Set(['published', 'listed', 'approved', 'queued', 'review', 'uploaded', 'skipped'])
+const publishBlocked = new Set(['booked','published', 'listed', 'approved', 'queued', 'review', 'uploaded', 'skipped'])
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 const videoClock = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
@@ -37,15 +45,6 @@ function workActivity(work) {
   return Math.max(work.videoUpdatedAt || 0, platformTime || 0)
 }
 
-function workPriority(work) {
-  const channels = Object.values(work.channels)
-  if (channels.some(c => c.status === 'planned')) return 0
-  if (channels.some(c => c.status === 'prepared' || c.status === 'pending')) return 1
-  if (work.channels.stickers?.status === 'approved') return 1
-  if (channels.some(c => c.status === 'queued' || c.status === 'review')) return 2
-  return 3
-}
-
 function matchesWork(work, query, extra = '') {
   const normalize = text => text.normalize('NFKC').toLowerCase().replace(/\s+/g, '').replace(/(?<!\d)0+(\d+)期/g, '$1期')
   const labels = [work.series, episodeLabel(work.episode), work.title, work.topic || '', work.episode || '', extra]
@@ -53,7 +52,7 @@ function matchesWork(work, query, extra = '') {
 }
 
 function portraitCover(work) {
-  return work.covers?.find(item => item.title.includes('3:4')) ?? work.cover ?? work.covers?.[0] ?? null
+  return work.covers?.find(item => item.title?.includes('3:4')) ?? work.cover ?? work.covers?.[0] ?? null
 }
 
 function formatMetric(name, value) {
@@ -99,13 +98,35 @@ export function todayBeijing() {
   return { year: Number(byType.year), month: Number(byType.month), day: Number(byType.day), iso: `${byType.year}-${byType.month}-${byType.day}` }
 }
 
+const schedulesByCatalog = new WeakMap()
+
 export function useDesk() {
   const catalog = React.useContext(CatalogContext)
+  const publishTasks = catalog.agentTasks ?? catalog.tasks ?? []
+  if (!schedulesByCatalog.has(catalog)) {
+    const bookings = catalog.works.flatMap(work => channelEntries(work)
+      .filter(({ channel }) => channel.status === 'booked' && channel.scheduledAt)
+      .map(({ id, channel }) => ({ workId: work.id, id, label: channel.publicationSync?.status==='booked' ? '已预约' : (catalog.states.booked ?? '已预约'),
+        at: channel.scheduledAt.replace(' ', 'T').slice(0, 16), deadline: parseTime(channel.scheduledAt) })))
+    schedulesByCatalog.set(catalog, scheduleStore(publishTasks, bookings))
+  }
+  const store = schedulesByCatalog.get(catalog)
+  const schedules = React.useSyncExternalStore(store.subscribe, store.read, store.read)
   return React.useMemo(() => {
     const platform = id => catalog.platforms.find(item => item.id === id)
     const workById = id => catalog.works.find(work => work.id === id)
     const worksFor = series => catalog.works.filter(work => !series || work.series === series)
     const seriesNames = () => [...new Set(catalog.works.map(work => work.series))]
+    function distributionEntries(work) {
+      const entries = channelEntries(work)
+      const platforms = schedules.byWork.get(work.id)
+      for (const [id, schedule] of platforms ?? []) {
+        const entry = entries.find(item => item.id === id)
+        if (!entry) entries.push({ work, id, channel: {}, schedule })
+        else if (!live.has(entry.channel.status) && !entry.channel.publishedAt) entry.schedule = schedule
+      }
+      return entries.map(entry => ({ ...entry, status: entry.schedule?.status ?? entry.channel.status }))
+    }
     const latest = latestSnapshots(catalog.snapshots)
     const snapshotFor = (workId, platformId) => latest.find(item => item.workId === workId && item.platform === platformId)
 
@@ -116,18 +137,18 @@ export function useDesk() {
         const name = ['观看数', '播放次数', '观看次数', '播放量', '播放总量', '累计发送', '阅读人数'].find(key => Number.isFinite(m[key]))
         if (name) {
           const prefix = snap.approximateMetrics?.includes(name) ? '约 ' : ''
-          parts.push(`${platformShortNames[snap.platform]} ${name} ${prefix}${number.format(m[name])}`)
+          parts.push(`${platformShortNames[snap.platform] ?? platform(snap.platform)?.name ?? snap.platform} ${name} ${prefix}${number.format(m[name])}`)
         }
       }
       return parts.length ? parts.join(' · ') : '—'
     }
 
     return {
-      catalog, platform, workById, worksFor, seriesNames, channelEntries, liveCount, byRecent, byActivity,
-      videoTime, workPriority, workActivity, portraitCover, workHeadlineMetric, snapshotFor, live, publishBlocked,
+      catalog, publishTasks, schedulesByTask: schedules.byTask, distributionEntries, platform, workById, worksFor, seriesNames, channelEntries, liveCount, byRecent, byActivity,
+      videoTime, workActivity, portraitCover, workHeadlineMetric, snapshotFor, live, publishBlocked,
       episodeLabel, when, shortDate, formatMetric, parseTime, todayBeijing, platformShortNames, matchesWork, releasedAt,
     }
-  }, [catalog])
+  }, [catalog, schedules])
 }
 
 const brandSvgs = {
@@ -164,7 +185,8 @@ const brandSvgs = {
 
 export function Logo({ id, small = false }) {
   const { platform } = useDesk()
-  return <span className={`lg ${id}${small ? ' sm' : ''}`} aria-hidden="true">{brandSvgs[id] ?? platform(id)?.mark ?? id}</span>
+  const base = basePlatform(id)
+  return <span className={`lg ${base}${small ? ' sm' : ''}`} aria-hidden="true">{brandSvgs[base] ?? platform(base)?.mark ?? base}</span>
 }
 
 export function StatusChip({ status }) {
@@ -183,7 +205,7 @@ export function allChannelsAwaitReview(work) {
 }
 
 export function platformStateChoices(states, platformId) {
-  return Object.entries(states).filter(([status]) => status !== 'approved' || !platformId || platformId === 'stickers')
+  return Object.entries(states).filter(([status]) => (!platformId || platformId !== 'stickers' || status !== 'booked') && (status !== 'approved' || !platformId || platformId === 'stickers'))
 }
 
 const stickerCenter = 'https://sticker.weixin.qq.com/'
@@ -199,7 +221,12 @@ export function StickerListingLink({ work, className = 'text-button' }) {
 }
 
 export function WorkProgressTag({ work, edition }) {
-  const entries = channelEntries(work).filter(({ id }) => !edition || editionForPlatform(id) === edition)
+  const { distributionEntries } = useDesk()
+  const entries = distributionEntries(work).filter(({ id }) => !edition || editionForPlatform(id) === edition)
+  if (entries.length && entries.every(entry => entry.schedule)) {
+    const labels = new Set(entries.map(entry => entry.schedule.label))
+    return <span className="work-progress todo">{labels.size === 1 ? entries[0].schedule.label : '定时发布'}</span>
+  }
   if (entries.length === 1 && entries[0].id === 'stickers' && entries[0].channel.status === 'approved') return <span className="work-progress todo">待上架</span>
   if (entries.length && entries.every(({ channel }) => channel.status === 'queued' || channel.status === 'review')) return <span className="work-progress">已提交</span>
   if (edition && !entries.length) return <span className="work-progress">未关联平台</span>
@@ -209,40 +236,34 @@ export function WorkProgressTag({ work, edition }) {
   return <span className={`work-progress ${tone}`}>{done}/{entries.length} 已发</span>
 }
 
-export function PlanProgress({ work }) {
-  const ids = Object.keys(work.channels)
-  const overseas = work.editions?.overseas
-  if (ids.length <= 1 && !ids.some(id => editionForPlatform(id) === 'overseas') && !Object.values(overseas?.paths ?? {}).some(Boolean)) {
-    return <WorkProgressTag work={work} />
-  }
-  return <div className="edition-progress">{Object.entries(editionLabels).map(([edition, label]) =>
-    <button type="button" key={edition} data-work={work.id} data-edition={edition} aria-label={`${work.title} · ${label}详情`}>
-      {label}<WorkProgressTag work={work} edition={edition} />
-    </button>)}</div>
-}
-
-export function WorkChannelPills({ work }) {
-  const { catalog, platform } = useDesk()
-  const entries = channelEntries(work)
+export function WorkChannelPills({ work, entries: filtered }) {
+  const { catalog, platform, distributionEntries } = useDesk()
+  const entries = filtered ?? distributionEntries(work)
   if (!entries.length) return <span className="gpill">暂未关联平台</span>
-  return <div className="ch-pills">{entries.map(({ id, channel }) => {
+  return <div className="ch-pills">{entries.map(({ id, channel, schedule }) => {
     const p = platform(id)
-    const label = <><Logo id={id} small/><span>{platformShortNames[id] ?? p.name}</span></>
+    const kind = materialKind(work,id)
+    const base = platformShortNames[basePlatform(id)] ?? p?.name ?? id
+    const suffix = kind === 'image_set' ? `图文${channel.images?.length ? `·${channel.images.length}` : ''}` : kind === 'article' ? '文章' : ''
+    const label = <><Logo id={id} small/><span>{base}{suffix && ` · ${suffix}`}</span></>
+    if (schedule) return <button key={id} type="button" className={`ch-pill is-planned schedule-${schedule.status}`} data-work={work.id} data-edition={editionForPlatform(id)}>
+      {label}<small>{scheduleCaption(schedule)}</small>
+    </button>
     const { status } = channel
     if (status === 'planned') {
-      return <button key={id} type="button" className="ch-pill is-planned" data-launch={work.id} data-channel={id} aria-label={`${p.name}发布 · 计划 ${when(channel.scheduledAt)}`}>
-        {label}<small>{shortDate(channel.scheduledAt) || '已排期'}</small>
+      return <button key={id} type="button" className="ch-pill is-planned" {...publishAction(work, id)} aria-label={`${p.name}发布 · 计划 ${when(channel.scheduledAt)}`}>
+        {label}<small>仅计划 {shortDate(channel.scheduledAt)}</small>
       </button>
     }
     if (!publishBlocked.has(status)) {
-      return <button key={id} type="button" className="ch-pill is-ready" data-launch={work.id} data-channel={id}>
+      return <button key={id} type="button" className="ch-pill is-ready" {...publishAction(work, id)}>
         {label}<span className="ch-act">发布</span>
       </button>
     }
     const state = catalog.states[status]
     if (live.has(status)) {
       return <button key={id} type="button" className="ch-pill is-live" data-work={work.id} data-edition={editionForPlatform(id)} aria-label={`${p.name} · ${state} ${when(channel.publishedAt)} · 作品详情`}>
-        {label}<small>{state}{channel.publishedAt && ` · ${shortDate(channel.publishedAt)}`}</small>
+        {label}<small>{state}</small>
       </button>
     }
     if (status === 'queued' || status === 'review' || status === 'approved') {

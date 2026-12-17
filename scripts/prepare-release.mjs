@@ -37,7 +37,7 @@ export async function ensureFrontend(app) {
 
   const manifest = JSON.parse(await readFile(join(app, 'package.json'), 'utf8'))
   const require = createRequire(join(app, 'package.json'))
-  const inputs = manifest.files.filter(file => /^(pages\/|ui\/|style\.css$)/.test(file) || file === 'chrome-extension/desk-api.js' || file === 'traffic-metrics.mjs' || file === 'work-editions.mjs' || file === 'accounts.mjs')
+  const inputs = manifest.files.filter(file => /^(pages\/|ui\/|style\.css$)/.test(file) || file === 'chrome-extension/desk-api.js' || file === 'traffic-metrics.mjs' || file === 'work-editions.mjs' || file === 'accounts.mjs' || file === 'bot-mentions.mjs' || file === 'publish-material.mjs' || file === 'content-key.mjs')
   const files = await Promise.all(inputs.map(async file => [file, await readFile(join(app, file))]))
   // A package can expose its entry point while keeping package.json private via exports.
   const packages = Object.keys(manifest.dependencies).map(name => {

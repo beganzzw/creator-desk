@@ -24,11 +24,13 @@ export function parseDouyinTask(task, id = task?.id) {
   const materials = task.result?.preparedMaterials ?? task.result?.receiptMaterials ?? (task.mode === 'receipt' ? task.details?.materials : null)
   const title = normalizeTitle(materials?.title), paragraph = firstParagraph(materials?.body)
   if (!title && !paragraph) return unavailable('title_missing')
-  const expectedAccount = name(task.result?.expectedAccount || task.details?.channel?.account || task.details?.channel?.configuredAccount)
-  if (!binding && !expectedAccount) return unavailable('account_unverified')
+  const accounts = new Set([task.result?.expectedAccount, task.details?.channel?.account, task.details?.channel?.configuredAccount].map(name).filter(Boolean))
+  if (!binding && accounts.size > 1) return unavailable('target_account_conflict')
+  const expectedAccount = accounts.values().next().value || ''
+  if (!binding && !expectedAccount) return unavailable('target_account_missing')
   const manualPublished = task.result?.manualPublished === true, handoff = parseBeijingTime(task.result?.handedOffAt)
   if (!manualPublished && !handoff) return unavailable('handoff_unverified')
-  return { context: { id, title, paragraph, binding, expectedAccount, manualPublished, handedOffAt: handoff?.time || '' } }
+  return { context: { id, ...(task.details?.requiresVideoProof && {requiresVideoProof:true}), title, paragraph, binding, expectedAccount, manualPublished, handedOffAt: handoff?.time || '' } }
 }
 
 function checkIdentity(context, identity) {
@@ -51,6 +53,7 @@ export function decideDouyinReceipt(context, view, now = Date.now()) {
   if (!matches.length) return unavailable('recent_list_only')
   const [row] = matches, owner = nativeId(row.owner), id = nativeId(row.id)
   if (!owner) return unavailable('work_owner_unverified')
+  if (context.requiresVideoProof && (row.photo !== false || !row.video)) return unavailable('video_type_unverified')
   if (owner !== view.identity.nativeId) return { outcome: 'account_mismatch' }
   if (!id) return unavailable('native_id_unverified')
   const status = row.status
@@ -87,7 +90,7 @@ export function decideDouyinReceipt(context, view, now = Date.now()) {
     ? `已发布卡片发表时间 ${displayedTime.time.slice(0, displayedTime.precision === 60_000 ? 16 : 19).replace('T', ' ')}，原生 create_time ${seconds} 与卡片发表时间核对到${displayedTime.precision === 60_000 ? '分钟' : '秒'}（对应 ${time.time.replace('T', ' ')}，北京时间）`
     : `平台 publish_time ${seconds}，实际发布时间 ${time.time.replace('T', ' ')}（北京时间）`
   const evidence = `抖音创作者中心「已发布」：账号 ${account}（UID ${view.identity.nativeId}），当前已加载列表唯一标题或原文首段完全匹配，作品 ID ${id}，${timeEvidence}；${context.manualPublished ? '手动已发核对' : '按交还时间核对'}，未遍历历史分页。`
-  return { outcome: 'published', receipt: { status: 'published', account, submittedAt: time.time.slice(0, 16), url, nativeId: id, evidence,
+  return { outcome: 'published', receipt: { ...(context.requiresVideoProof && {contentType:'video'}), status: 'published', account, submittedAt: time.time.slice(0, 16), url, nativeId: id, evidence,
     ...(context.binding && { accountIdentity: receiptAccountIdentity(context.binding, view.identity) }) } }
 }
 
@@ -158,7 +161,7 @@ export async function inspectDouyinList({ selectPublished = '' } = {}) {
       publishedText: publishFields.length === 1 ? text(publishFields[0]).split(/\r?\n/u)[0] : '',
       publishTime: work.publish_time == null ? null : typeof work.publish_time === 'string' || typeof work.publish_time === 'number' ? work.publish_time : 'unverified',
       createTime: typeof work.create_time === 'string' || typeof work.create_time === 'number' ? work.create_time : null,
-      photo: Array.isArray(work.images) && work.images.length > 0 || work.aweme_type === 68 })
+      ...(work.video?.play_addr && {video:true}), photo: Array.isArray(work.images) && work.images.length > 0 || work.aweme_type === 68 })
   }
   const verifiedEmpty = !rows.length && /^(?:暂无作品|还没有发布作品|暂无内容|暂无数据)$/.test(text(list))
   return rows.length || verifiedEmpty || unreadable ? { identity, activeTab: '已发布', publishedFilterVerified, rows, ready: true, unreadable } : { identity, activeTab: '已发布' }

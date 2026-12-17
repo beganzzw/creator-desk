@@ -106,10 +106,12 @@ function creatorList({ platform, entry, advance }) {
   const items = []
   for (const card of cards) {
     if (xhs) {
-      let id
-      try { id = JSON.parse(card.getAttribute('data-impression')).noteTarget.value.noteId } catch { return { error: 'unreadable_row' } }
+      let note
+      try { note = JSON.parse(card.getAttribute('data-impression')).noteTarget.value } catch { return { error: 'unreadable_row' } }
+      const id = note?.noteId, type = note?.noteType ?? note?.type
+      const contentType = ({ video: 'video', normal: 'image_set', image: 'image_set', article: 'article' })[type]
       const status = [...card.querySelectorAll('[class*="note-card__tag"],.note-card__row--tags-placeholder,.note-card__row--time')].map(e => e.innerText).join(' ')
-      items.push({ id, title: card.querySelector('.note-card__title')?.innerText.trim(),
+      items.push({ id, contentType, title: card.querySelector('.note-card__title')?.innerText.trim(),
         excluded: /审核中|审核未通过|未通过审核|笔记未通过|定时发布|未发布|草稿|已删除/.test(status),
         time: card.querySelector('.note-card__time')?.innerText.trim(), values: [...card.querySelectorAll('.note-card__stat')].map(el => el.innerText.trim()) })
     } else {
@@ -192,7 +194,8 @@ function normalize(item, platform, identity) {
   }
   if (Object.values(metrics).every(n => n === null)) fail('unreadable_metrics')
   const url = { bilibili: 'https://www.bilibili.com/video/', xhs: 'https://www.xiaohongshu.com/explore/', douyin: `https://www.douyin.com/${item.photo ? 'note' : 'video'}/` }[platform] + item.id
-  const row = { id: item.id, title, url, metrics }
+  const contentType = platform === 'douyin' ? (item.photo ? 'image_set' : 'video') : platform === 'bilibili' ? 'video' : item.contentType
+  const row = { id: item.id, title, url, metrics, ...(contentType && { contentType }) }
   if (approximateMetrics.length) row.approximateMetrics = approximateMetrics
   const date = typeof item.time === 'number' && item.time > 0 ? new Date(item.time * 1000) :
     typeof item.time === 'string' && /^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(item.time) ? new Date(item.time.replace(' ', 'T') + ':00+08:00') : null
@@ -300,7 +303,7 @@ export async function readDomesticFollowers(page, { platform, account }) {
   return { account, accountId: identity.id, ...observation }
 }
 
-export async function readDomestic(page, { platform, mode, works = [], account } = {}) {
+export async function readDomestic(page, { platform, mode, works = [], account, contentType } = {}) {
   if (!Object.hasOwn(creators, platform)) fail('unsupported_platform')
   if (!['account', 'works'].includes(mode) || !Array.isArray(works) || (mode === 'works' && !works.length) ||
       (account != null && typeof account !== 'string')) fail('invalid_params')
@@ -316,8 +319,14 @@ export async function readDomestic(page, { platform, mode, works = [], account }
     const { byId, full } = await inventory(page, ctx, identity, wanted)
     const after = await checked(page, ctx, readApi, ctx)
     if (identity.id !== after.id || identity.name !== after.name) fail('account_changed')
-    const all = [...byId.values()]
-    if (mode === 'account') return { account: identity.name, accountId: identity.id, complete: true, rows: all }
+    const eligible = row => !contentType || row.contentType === contentType
+    const all = [...byId.values()].filter(eligible)
+    if (mode === 'account') {
+      const ids = new Set(works.map(work => target(work, platform)?.id).filter(Boolean))
+      const unknown = contentType ? [...byId.values()].filter(row => !row.contentType) : []
+      return { account: identity.name, accountId: identity.id, complete: !unknown.some(row => !ids.has(row.id)),
+        rows: [...all, ...unknown.filter(row => ids.has(row.id))] }
+    }
     // complete attests source coverage. A missing or ambiguous request does not change it.
     const rows = new Map(), skipped = [], byTitle = new Map()
     if (targets.some(t => t?.title) && full) {
@@ -329,7 +338,7 @@ export async function readDomestic(page, { platform, mode, works = [], account }
     }
     const detailUses = new Map()
     for (const [index, t] of targets.entries()) {
-      const matches = t?.id ? [byId.get(t.id)].filter(Boolean) : byTitle.get(t?.title) ?? []
+      const matches = t?.id ? [byId.get(t.id)].filter(row => row && (!row.contentType || eligible(row))) : byTitle.get(t?.title) ?? []
       // Retain all homonyms so the caller sees the same ambiguity when it checks titles.
       for (const row of matches) rows.set(row.id, row)
       if (matches.length === 1 && platform !== 'bilibili') {
@@ -342,7 +351,7 @@ export async function readDomestic(page, { platform, mode, works = [], account }
     const matched = [...detailUses].filter(([, uses]) => uses === 1).map(([row]) => row)
     matched.sort((a, b) => (Date.parse(b.publishedAt) || 0) - (Date.parse(a.publishedAt) || 0))
     if (platform === 'xhs') await readXhsDetails(page, matched, identity, readApi)
-    if (platform === 'douyin') await readDouyinDetails(page, matched, identity, (p, context) => p.evaluate(readApi, context))
+    if (platform === 'douyin' && (!contentType || contentType === 'video')) await readDouyinDetails(page, matched, identity, (p, context) => p.evaluate(readApi, context))
     return { account: identity.name, accountId: identity.id, complete: full, rows: [...rows.values()], skipped }
   } catch (e) {
     if (e instanceof ReadError) throw e

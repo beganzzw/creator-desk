@@ -140,9 +140,24 @@ async function identityView({ platform, entry, nativeType }) {
     const name = cleanName(data?.nick_name ?? data?.nickname)
     if (nodes.length !== 1 || !name || cleanName(nodes[0].innerText) !== name ||
         (data?.nick_name && data?.nickname && cleanName(data.nick_name) !== cleanName(data.nickname))) return { error: 'account_unverified' }
-    // Live Profile 1 account details currently exposes a custom 公众号ID, not a
-    // gh_ original ID. Neither that value nor the matching nickname attests identity.
-    return result(data?.user_name, name, /^gh_[A-Za-z0-9_-]{1,128}$/)
+    const pattern = /^gh_[A-Za-z0-9_-]{1,100}$/
+    if (stableId(data.user_name, pattern)) return result(data.user_name, name, pattern)
+    // The configurable public handle isn't a stable identity. Read the original
+    // identifier only from the same signed-in account's own settings response.
+    const uin = stableId(data.uin, /^[1-9]\d{0,19}$/)
+    if (!uin || String(window.wx.uin) !== uin) return { error: 'account_unverified' }
+    const links = [...document.querySelectorAll('a[href*="/cgi-bin/settingpage"]')].map(a => new URL(a.href))
+      .filter(u => u.origin === expected.origin && !u.username && !u.password && u.pathname === '/cgi-bin/settingpage' &&
+        u.searchParams.get('action') === 'index' && u.searchParams.get('t') === 'setting/index')
+    if (!links.length) return { error: 'account_unverified' }
+    const response = await fetch(links[0].href, { method: 'GET', credentials: 'same-origin', redirect: 'error', cache:'no-store', signal:AbortSignal.timeout(6000) })
+    if (!response.ok || response.redirected) return { error: 'account_unverified' }
+    const source = await response.text()
+    const ids = new Set([...source.matchAll(/\boriginal_username\s*:\s*['"](gh_[\w-]+)['"]/g)].map(m => m[1]))
+    const numbers = new Set([...source.matchAll(/\buin\s*:\s*['"](\d+)['"]/g)].map(m => m[1]))
+    if (ids.size !== 1 || numbers.size !== 1 || !numbers.has(uin) || String(window.wx.uin) !== uin ||
+        cleanName(nodes[0].innerText) !== name) return { error: 'account_unverified' }
+    return result([...ids][0], name, pattern)
   }
   if (platform === 'kuaishou') {
     if (path !== '/profile') return { error: 'creator_page_unverified' }
@@ -247,6 +262,10 @@ function matchingSpace(rows, id, profileId) {
   return row
 }
 
+export const isAccountAction = action => action === 'login' || action === 'check'
+export const validAccountRequest = input => typeof input.platform === 'string' &&
+  Object.keys(input).every(key => ['action', 'platform', 'profileId'].includes(key))
+
 export async function main(input, runtime = globalThis) {
   if (input?.action === 'profiles') return readProfiles(runtime)
   const profileId = text(input?.profileId) ? input.profileId : ''
@@ -262,7 +281,8 @@ export async function main(input, runtime = globalThis) {
       ...(pendingVideoId && { requestedVideoId: pendingVideoId }), reason: 'login_required' }
   }
   try {
-    if (!input || !['inspect', 'prepare', 'space'].includes(input.action) ||
+    const accountAction = isAccountAction(input?.action)
+    if (!input || (accountAction ? !validAccountRequest(input) : !['inspect', 'prepare', 'space'].includes(input.action)) ||
         (input.resume !== undefined && typeof input.resume !== 'boolean') ||
         (input.recoverKnownVideo !== undefined && typeof input.recoverKnownVideo !== 'boolean') ||
         (input.recoverKnownVideo === true && (!hasVideo || input.resume !== true)) ||
@@ -335,7 +355,7 @@ export async function main(input, runtime = globalThis) {
     space = await runtime.taskSpace(name, { profileId })
     if (!spaceId(space?.spaceId)) fail('task_space_unavailable')
     // Never use name reuse to replace, close or navigate an existing task's Page.
-    if (restoreMissing && entries.some(row => row.id === space.spaceId)) fail('task_space_required')
+    if ((accountAction || restoreMissing) && entries.some(row => row.id === space.spaceId)) fail('task_space_required')
     const createdMetadata = matchingSpace(await runtime.listTaskSpaces(), space.spaceId, profileId)
     verifiedProfile = true
     if (createdMetadata.ownership !== 'agent') fail('browser_control_required')
@@ -346,8 +366,13 @@ export async function main(input, runtime = globalThis) {
     if (isNewExecution) executionCoordinates = where
     if (restoreMissing) pendingVideoId = input.videoId
     await page.goto(accountEntries[input.platform], { timeout: 15000 })
+    if (input.action === 'login') {
+      result = await awaitingLogin(space, where)
+      keep = true
+      return result
+    }
     const identity = await inspectAccount(page, input.platform)
-    if (identity.error === 'login_required') {
+    if (identity.error === 'login_required' && input.action !== 'check') {
       const handoffOriginal = input.action === 'prepare' && original && !restoreMissing
       result = await awaitingLogin(handoffOriginal ? originalSpace : space, handoffOriginal ? originalCoordinates : where)
       keep = !handoffOriginal

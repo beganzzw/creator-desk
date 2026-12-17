@@ -1,5 +1,6 @@
 import React from 'react'
-import * as Select from '@radix-ui/react-select'
+import { Action } from './FormControls'
+export { Action, FilterSelect } from './FormControls'
 import { StickerListingLink, stickerCheckedTime, useDesk } from './shared'
 
 export function PageHead({ title, actions }) {
@@ -15,10 +16,6 @@ export function Kpi({ label, value, children }) {
     <strong className="kpi-val">{value}</strong>
     {children && <span className="kpi-sub">{children}</span>}
   </div>
-}
-
-export function Action({ className = 'text-button', ...props }) {
-  return <button type="button" className={className} {...props} />
 }
 
 export function StickerChanges({ changes }) {
@@ -67,27 +64,6 @@ export function StickerSyncControl({ stickerSync, preserveEditingFocus }) {
       {readOnly ? '查看同步状态' : login ? '登录后继续同步' : '同步平台状态'}
     </Action>
   </div>
-}
-
-export function FilterSelect({ name, label, choices, filter, setFilter, disabled, menuClassName = '' }) {
-  const value = filter[name] ?? ''
-  // Radix reserves the empty string. Prefix every value so series names cannot collide.
-  return <Select.Root value={`:${value}`} onValueChange={item => setFilter({ ...filter, [name]: item.slice(1) })} disabled={disabled}>
-    <Select.Trigger className="filter-select filter-select-trigger" aria-label={label} data-filter={name}>
-      <Select.Value>{choices.find(([key]) => key === value)?.[1] ?? value}</Select.Value>
-      <Select.Icon aria-hidden="true">▾</Select.Icon>
-    </Select.Trigger>
-    <Select.Portal>
-      <Select.Content className={`filter-select-content ${menuClassName}`} position="popper" sideOffset={4} collisionPadding={8} aria-label={label}>
-        <Select.Viewport>
-          {choices.map(([key, text]) => <Select.Item className="filter-select-item" key={key} value={`:${key}`}>
-            <Select.ItemText>{text}</Select.ItemText>
-            <Select.ItemIndicator aria-hidden="true">✓</Select.ItemIndicator>
-          </Select.Item>)}
-        </Select.Viewport>
-      </Select.Content>
-    </Select.Portal>
-  </Select.Root>
 }
 
 export function MiniCover({ work, fallback, hidePlaceholder = true }) {

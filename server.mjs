@@ -1,6 +1,29 @@
+import { createPublicationSync } from './publication-sync.mjs'
+import { createStorage } from './storage/service.mjs'
+import { storageRoute } from './storage/http.mjs'
+import { surveyJob, summarizeSurvey, verifiedBooking } from './agent/background-check.mjs'
+import { createMessageCenter } from './agent/message-center.mjs'
+import { publishNotices } from './agent/publish-notices.mjs'
+import { collectionNotices } from './agent/collection-notices.mjs'
+import { taskSchedule, scheduleLabels } from './ui/publish-schedule.mjs'
+import { basePlatform, contentKind, isWritten, migrateContentKeys } from './content-key.mjs'
+import { contentRoutes, contentReadbackProblem, contentReceiptProblem } from './agent/content-proof.mjs'
+import { changedImages, wechatChannel, imageDetails, freezeImages, imageFilesProblem, imageReadbackProblem } from './agent/image-set.mjs'
+import { imageReceiptProblem } from './scripts/wechat-image-receipt.mjs'
+import { createSessionHistory } from './agent/session-history.mjs'
+import { validateDelegation } from './agent/delegation.mjs'
+import { createGoalStore } from './agent/goals.mjs'
+import { createCollaboration } from './agent/collaboration.mjs'
+import { confirmations, collaborationTools } from './agent/tool-registry.mjs'
+import { surveyEligible, recoveryTarget, surveyInput, surveyDecision, stageRecovery } from './agent/recovery.mjs'
+import { uploadInspectionProblem } from './scripts/inspect-upload.mjs'
+import { validatedMentions } from './bot-mentions.mjs'
+import { planTaskTurn, parseTaskTool } from './task-tools.mjs'
+import { youtubeReplyId, youtubeCandidate } from './scripts/youtube-receipt.mjs'
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, createReadStream, fstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
 import { createServer } from 'node:http'
 import { dirname, extname, isAbsolute, join, relative } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -12,18 +35,22 @@ import { blockedPublish, liveStates, loadCatalog, publishingPages, root, states 
 import { copyForPlatform, publishMaterial } from './publish-material.mjs'
 import { editionForPlatform, editionLabels } from './work-editions.mjs'
 import { canonicalAccount } from './accounts.mjs'
-import { accountBindingPlatforms, browserSessionProblem, createAccountBindings, receiptIdentityProblem, validAccountBinding } from './account-bindings.mjs'
+import { accountBindingPlatforms, browserSessionProblem, createAccountBindings, receiptIdentityProblem, validAccountBinding, validAccountIdentity } from './account-bindings.mjs'
+import { createBrowserProfile } from './browser-profile.mjs'
 import { readBrowserProfiles, readBrowserSession } from './browser-session.mjs'
 import { inspectMaterial, materialLabels, registerMaterial } from './work-edition-assets.mjs'
 import { cleanupTaskSpaces, createAgentRunner, handOffTaskSpace, readYoutubeBotAccount } from './agent-runner.mjs'
 import { agentPiAvailable, listAgentModels } from './agent-models.mjs'
+import { prepareTaskInput } from './task-input.mjs'
 import { checkUpdate, getUpdateInfo } from './auto-update.mjs'
 import { createStickerSync } from './sticker-sync.mjs'
 import { createTrafficSync } from './traffic-sync.mjs'
 import { createWorkComments } from './work-comments.mjs'
+import { createBotRuntimes } from './bot-runtime.mjs'
+import { createWorkReviews, handleWorkReviewRequest, validateWorkReviewInput, reviewChatData, seriesChatData } from './work-review.mjs'
 import { createBotHandoffs } from './bot-handoffs.mjs'
 import { inspectQuality } from './media-quality.mjs'
-import { repairReport } from './bot-contracts.mjs'
+import { repairReport, reviewBotProfile } from './bot-contracts.mjs'
 
 checkStorage()
 const currentVersion = JSON.parse(readFileSync(join(app, 'package.json'), 'utf8')).version
@@ -31,6 +58,7 @@ let updateCheck
 async function updateStatus(check) {
   if (check && !updateCheck) updateCheck = checkUpdate().finally(() => { updateCheck = undefined })
   const info = await (check ? updateCheck : getUpdateInfo())
+  updateReady = info.version && info.version !== currentVersion ? info.version : null
   return { currentVersion, latestVersion: info.latestVersion ?? null, readyVersion: info.version && info.version !== currentVersion ? info.version : null,
     checkedAt: info.lastCheck ?? null, enabled: info.automaticEnabled, installed: info.installed,
     message: info.message ?? '' }
@@ -87,11 +115,32 @@ db.exec(`
     PRIMARY KEY (platform, account)
   )
 `)
+migrateContentKeys(db)
+const goals = createGoalStore(db)
 const handoffs = createBotHandoffs(db, transaction)
 const accountBindings = createAccountBindings(db, nowBeijing)
 const bindingReads = new Set()
+// Short-lived approval for automatic verification. Never store login credentials or page contents.
+const loginWindows = new Map()
+const localBotIds = ['pi-local', 'local-quality', 'local-repair', 'local-review']
+db.exec('CREATE TABLE IF NOT EXISTS bot_runtime_controls (bot_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1)')
+for (const id of localBotIds) db.prepare('INSERT OR IGNORE INTO bot_runtime_controls(bot_id,enabled) VALUES (?,1)').run(id)
+db.exec(`CREATE TABLE IF NOT EXISTS publish_settings (id INTEGER PRIMARY KEY CHECK(id=1), concurrency INTEGER NOT NULL CHECK(concurrency BETWEEN 1 AND 8));
+  INSERT OR IGNORE INTO publish_settings VALUES (1,3)`)
+const publishLimit = db.prepare('SELECT concurrency FROM publish_settings WHERE id=1')
+const updateLimit = db.prepare('UPDATE publish_settings SET concurrency=? WHERE id=1 AND concurrency=?')
+const readBotControl = db.prepare('SELECT enabled FROM bot_runtime_controls WHERE bot_id=?')
+const writeBotControl = db.prepare('UPDATE bot_runtime_controls SET enabled=? WHERE bot_id=?')
+let botRuntimes = null
+const botEnabled = id => readBotControl.get(id)?.enabled !== 0
+const botStoppedMessage = id => `${({ 'pi-local': '发布 Bot', 'local-quality': '素材质检 Bot', 'local-repair': '修复 Bot', 'local-review': '复盘 Bot' })[id]}已停止，请先启动。`
+function botGate(id, res) {
+  if (botEnabled(id)) return true
+  response(res, 409, { error: botStoppedMessage(id), code: 'BOT_STOPPED' })
+  return false
+}
 const piBotId = 'pi-local'
-db.prepare('INSERT OR IGNORE INTO agent_bots (id, name) VALUES (?, ?)').run(piBotId, 'Pi 发布 Bot')
+db.prepare('INSERT INTO agent_bots (id, name) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name WHERE agent_bots.name <> excluded.name').run(piBotId, '发布 Bot')
 const readPiBot = db.prepare('SELECT * FROM agent_bots WHERE id = ?')
 const saveBotBinding = db.prepare('UPDATE agent_bots SET binding_json = ? WHERE id = ?')
 let bindingBot = false
@@ -132,17 +181,35 @@ const taskOrder = { awaiting_login: 0, awaiting_user: 1, running: 2, queued: 3, 
 const listStickerPlans = db.prepare("SELECT payload FROM plans WHERE platform = 'stickers'")
 const stickerSync = createStickerSync({ db, catalog, hasTask: id => findActiveTask.get(id, 'stickers'),
   stickerPlans: () => listStickerPlans.all().map(row => JSON.parse(row.payload)) })
-const trafficSync = createTrafficSync({ db, catalog, accountBinding: bindingForAccount })
+const trafficSync = createTrafficSync({ db, catalog, registry: () => listAccountAliases.all(), refreshComments: item => workComments.refreshDue(item), accountBinding: bindingForAccount, allowStartup: process.env.CREATOR_DESK_STARTUP_SYNC !== '0' && !process.env.NODE_TEST_CONTEXT })
 // Include account conflicts here. The metrics view filters snapshots to the selected account.
 const commentSnapshots = db.prepare(`SELECT DISTINCT work AS workId,platform,account,
-  json_extract(payload,'$.platformWorkId') AS platformWorkId,json_extract(payload,'$.match') AS match
+  json_extract(payload,'$.platformWorkId') AS platformWorkId,json_extract(payload,'$.match') AS match,
+  json_extract(payload,'$.sourceAccount') AS sourceAccount,json_extract(payload,'$.accountIdentity') AS identityJson
   FROM traffic_snapshots WHERE platform='douyin' AND json_extract(payload,'$.platformWorkId') IS NOT NULL`)
+function rawCommentSnapshots() {
+  return commentSnapshots.all().map(({ identityJson, ...row }) => ({ ...row, accountIdentity: identityJson ? JSON.parse(identityJson) : null }))
+}
 const workComments = createWorkComments({ db, accountBinding: bindingForAccount, catalog() {
   const { data } = catalog()
-  return { works: data.works, snapshots: [...data.snapshots, ...commentSnapshots.all()] }
+  return { works: data.works, snapshots: [...data.snapshots, ...rawCommentSnapshots()] }
 } })
+const publicationSync = createPublicationSync({db,transaction,plans:listPlans,savePlan,binding:bindingForAccount,
+  active:id=>activeTasksForChannel.all(id,'xhs').length,
+  enabled:process.env.CREATOR_DESK_STARTUP_SYNC!=='0' && !process.env.NODE_TEST_CONTEXT,
+  drafts(){
+    const scan=catalog(),map=new Map()
+    for(const w of scan.data.works){
+      const c=w.channels.xhs
+      if(!c) continue
+      const draft=publishDetails(w.id,'xhs',scan)
+      map.set(w.id,{title:draft.materials.title,account:c.configuredAccount,materialKey:draft.materialKey,
+        protected:liveStates.includes(c.sourceStatus) || Boolean(c.assetErrors?.length || c.imageTaskId || c.contentType && c.contentType!=='video')})
+    }
+    return map
+  }})
 const baselineCatalog = () => loadCatalog([], listWorks.all(), stickerSync.applySources)
-let catalogAssets
+let catalogAssets, messageTitles
 function catalog() {
   const scan = loadCatalog(listPlans.all().map(row => JSON.parse(row.payload)), listWorks.all(), stickerSync.applySources)
   const byId = new Map(scan.data.works.map(work => [work.id, work]))
@@ -164,6 +231,7 @@ function catalog() {
       if (kind === 'copy') scan.copyTexts.set(link.href, checked.text)
     }
   }
+  messageTitles = new Map(scan.data.works.map(work=>[work.id,work.title]))
   catalogAssets = scan.assets
   return scan
 }
@@ -246,8 +314,12 @@ async function requestObject(req, res, limit) {
   return body
 }
 
-async function dispatchBody(req, res) {
+async function dispatchBody(req, res, validate) {
   const body = await requestObject(req, res)
+  if (body && validate) {
+    const error = validate(body)
+    if (error) { response(res, 400, { error }); return null }
+  }
   if (!body || body.model == null) return body
   const { provider, id } = body.model
   if (typeof provider !== 'string' || !provider || typeof id !== 'string' || !id) {
@@ -282,6 +354,21 @@ function validDate(value) {
   return Number.isFinite(time) && new Date(time).toISOString().slice(0, 16) === value
 }
 
+// All platform scheduling inputs are minute-precision Beijing wall times.
+function scheduleTime(at) {
+  return typeof at === 'string' && validDate(at) ? Date.parse(`${at}:00+08:00`) : NaN
+}
+
+function scheduleProblem(body, ids) {
+  if (!Object.hasOwn(body, 'schedules')) return ''
+  const times = body.schedules
+  if (!times || typeof times !== 'object' || Array.isArray(times) || Object.keys(times).length !== ids.length ||
+      !ids.every(id => Object.hasOwn(times, id))) return '请为每个选中的平台指定唯一的定时时间。'
+  if (ids.includes('stickers')) return '微信表情不支持定时发布。'
+  if (ids.some(id => !(scheduleTime(times[id]) > Date.now()))) return '定时发布时间必须是有效且晚于当前时间的北京时间。'
+  return ''
+}
+
 function assetPath(candidate) {
   if (!candidate) return null
   try {
@@ -303,13 +390,21 @@ function nowBeijing(date = new Date()) {
   return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')}:${get('second')}`
 }
 
+// updatedAt also identifies the active turn. Adjacent turns can start in one clock tick.
+let lastMessageMs = 0
+function messageTime() {
+  lastMessageMs = Math.max(Date.now(), lastMessageMs + 1)
+  const date = new Date(lastMessageMs)
+  return `${nowBeijing(date)}.${String(date.getMilliseconds()).padStart(3, '0')}`
+}
+
 function validSavedPage(result) {
   return Number.isSafeInteger(result.taskSpaceId) && result.taskSpaceId > 0 &&
     typeof result.pageLabel === 'string' && /^p\d+$/.test(result.pageLabel)
 }
 
 function systemInterruption(result) {
-  if (Object.hasOwn(result, 'interruption')) return ['timeout', 'exit', 'restart'].includes(result.interruption)
+  if (Object.hasOwn(result, 'interruption')) return ['timeout', 'exit', 'restart', 'pause'].includes(result.interruption)
   // Exact messages emitted by older runners; arbitrary mentions of a timeout are not evidence.
   return [
     '填表超过时限未完成，已终止后台任务并交还浏览器空间。请核对原页面后重试。',
@@ -318,7 +413,9 @@ function systemInterruption(result) {
   ].includes(result.message)
 }
 
-function preparationRecoveryProblem(row, result, details, publishedCheck = false) {
+function preparationRecoveryProblem(row, result, details, publishedCheck = false, uploadConfirmed = false) {
+  const manualUpload = uploadConfirmed && row.status === 'failed' && result.interruption === 'content_failure' &&
+    result.resumeAfterLogin === true && !result.checkpoint && !publishedCheck
   const interruptedLogin = row.status === 'awaiting_login' &&
     (result.resumeFromPage === true || result.resumeFromCheckpoint === true) && systemInterruption(result)
   if (row.mode !== 'prepare' || !['failed', 'awaiting_login'].includes(row.status) ||
@@ -326,21 +423,21 @@ function preparationRecoveryProblem(row, result, details, publishedCheck = false
     return '这条任务当前不能恢复，请刷新队列。'
   }
   if ((row.status === 'failed' || publishedCheck || interruptedLogin) &&
-      (!systemInterruption(result) || latestTaskForChannel.get(row.work_id, row.platform)?.id !== row.id)) {
+      ((!manualUpload && !systemInterruption(result)) || latestTaskForChannel.get(row.work_id, row.platform)?.id !== row.id)) {
     return '只能恢复同作品同平台最新的系统中断任务。'
   }
   if ((row.status === 'failed' || publishedCheck) && result.autoStart !== true) return '这条任务没有自动准备的系统中断记录。'
   if (row.status === 'failed' && !publishedCheck && (typeof result.preparationKey !== 'string' || !result.preparationKey.trim())) return '原任务缺少准备素材指纹，请先核对平台状态。'
   if (result.receipt || result.receiptRecovery || result.manualPublished) return '任务已进入发布核对，不能继续填表。'
-  if (activeTasksForChannel.all(row.work_id, row.platform).some(other => other.id !== row.id) || runner.activeTaskId() === row.id) {
+  if (activeTasksForChannel.all(row.work_id, row.platform).some(other => other.id !== row.id) || (runningIds().includes(row.id) && !runner.isConversation?.(row.id))) {
     return '该作品和平台已有其他执行任务，请等待其结束后核对。'
   }
   if (!details || details.blocked) return details?.blocked || '找不到任务对应的作品或平台。'
   return ''
 }
 
-function resumeProblem(row, result, details) {
-  const problem = preparationRecoveryProblem(row, result, details)
+function resumeProblem(row, result, details, uploadConfirmed = false) {
+  const problem = preparationRecoveryProblem(row, result, details, false, uploadConfirmed)
   if (problem) return problem
   if (!validSavedPage(result)) return '没有有效的原浏览器空间和页签，不能继续原页。'
   if (savedPageConflict.get(row.id, result.taskSpaceId, result.pageLabel)) return '原页面已被其他任务使用，不能接管。'
@@ -368,21 +465,25 @@ function receiptRecoveryProblem(row, result, details) {
 function hydrateTask(row, snapshotCatalog) {
   let result = {}
   try { result = JSON.parse(row.result_json || '{}') } catch { result = {} }
-  const details = publishDetails(row.work_id, row.platform, snapshotCatalog)
+  const details = publishDetails(row.work_id, row.platform, snapshotCatalog, result)
   const materialChanged = Boolean(row.mode === 'prepare' && result.preparationKey && details?.materialKey && result.preparationKey !== details.materialKey)
   const canResume = !resumeProblem(row, result, details)
+  // Older workers reported an interrupted upload as failed. Keep its original history.
+  const awaitingUpload = (row.status === 'awaiting_login' && result.waitReason === 'upload') ||
+    (row.status === 'failed' && !canResume && !resumeProblem(row, result, details, true))
   const canCheckPublished = !receiptRecoveryProblem(row, result, details)
   if (details && ['awaiting_user', 'done'].includes(row.status)) {
     const materials = result.preparedMaterials ?? (row.mode === 'prepare' && result.receiptRecovery === true && result.manualPublished === true ? result.receiptMaterials : null)
     if (materials) details.materials = materials
   }
-  return {
+  const task = {
     id: row.id,
     workId: row.work_id,
     platform: row.platform,
     mode: row.mode,
     status: row.status,
-    statusLabel: agentTaskStates[row.status] ?? row.status,
+    statusLabel: row.status === 'awaiting_login' && result.waitReason === 'images' ? '待核对图片组' : row.status === 'awaiting_login' && result.waitReason === 'schedule' ? '待调整定时' : awaitingUpload ? '待确认上传' : agentTaskStates[row.status] ?? row.status,
+    awaitingUpload,
     autoStart: result.autoStart === true,
     ...(result.botId && { botId: result.botId }),
     ...(row.status === 'awaiting_user' && runner.checkingReceipt(row.id) && { receiptChecking: true }),
@@ -393,6 +494,49 @@ function hydrateTask(row, snapshotCatalog) {
     updatedAt: row.updated_at,
     details,
   }
+  if (result.schedule) {
+    const display = taskSchedule(task)
+    if (display) task.statusLabel = display.label
+    else if (result.receipt?.status === 'published') task.statusLabel = '已发布'
+  }
+  if (awaitingUpload || row.status === 'awaiting_login') task.uploadInspectionProblem = uploadInspectionProblem(task)
+  const restart = restartKind(task)
+  task.canRequestRestart = Boolean(restart)
+  task.canRequestRefresh = restart === 'refresh'
+  task.canInspectAccount = Boolean(validAccountBinding(result.accountBinding, basePlatform(row.platform)))
+  task.canConversationCheck = Boolean((canCheckPublished || (row.status === 'failed' && awaitingUpload)) &&
+    !materialChanged && !details?.blocked && recoveryReceiptMaterials(result, details))
+  task.mission = goals.get(row.id)
+  if (task.mission && ['published','listed'].includes(details?.channel?.status) && !result.receipt) {
+    task.mission.registration = { status:details.channel.status, account:details.channel.account, at:details.channel.submittedAt }
+  }
+  task.missionEvents = goals.events(row.id, 10).map(({ snapshot, ...event }) => event)
+  task.collaborations = collaboration.get(row.id)
+  task.allowedCollaborations = !details || task.status === 'cancelled' ? [] : collaborationTools.filter(tool =>
+    !task.collaborations.some(item => item.tool === tool) && (tool === 'quality' || tool === 'reviewlater' ||
+    tool === 'review' && task.status === 'done' && result.receipt || tool === 'repair' && task.collaborations.some(c => c.tool === 'quality' && ['awaiting_review','done'].includes(c.status))))
+  if (runner.checkingBackground?.(row.id)) task.backgroundChecking=true
+  task.canBackgroundCheck = Boolean(result.accountBinding && ['awaiting_login','failed'].includes(row.status) &&
+    latestTaskForChannel.get(row.work_id,row.platform)?.id===row.id && surveyJob(task,accountBindings.get(result.accountBinding.id)))
+  task.canSurvey = surveyEligible(task)
+  const proposal = result.restartRequest
+  if (proposal?.kind && Object.hasOwn(confirmations, proposal.kind)) {
+    if (proposal.guard === turnGuard(task) && (task.allowedCollaborations.includes(proposal.kind) ||
+        task.canSurvey && ['survey','rebuild','fresh'].includes(proposal.kind))) task.restartPrompt = restartOptions(task, proposal.id, proposal.kind)
+  } else if (task.canSurvey && !proposal && !result.chatRequested && result.log?.at(-1)?.text?.startsWith('只读核对：') && result.receiptChecks?.length) {
+    task.restartPrompt = restartOptions(task, turnGuard(task), 'survey')
+  } else if (result.restartRequest && (result.restartRequest.check ? task.canConversationCheck : task.canRequestRestart) && result.restartRequest.guard === turnGuard(task)) {
+    task.restartPrompt = restartOptions(task, result.restartRequest.id)
+  } else if (task.canConversationCheck && !result.restartRequest && !result.chatRequested && !result.receiptImmediate) {
+    // Older conversations ended with a failed read. Offer an optional lookup, never replay the old request.
+    const last = result.log?.at(-1), observation = result.uploadObservation
+    if (observation?.at && observation.at === last?.at && last.text?.startsWith('原页核对：') &&
+        ['unavailable', 'unknown', 'historical'].includes(observation.outcome)) {
+      const prompt = restartOptions(task, turnGuard(task), 'check')
+      if (prompt.account || prompt.accounts.length) task.restartPrompt = prompt
+    }
+  }
+  return task
 }
 
 // Older agents recorded a handed-off login page as a failure with its location in prose.
@@ -404,7 +548,7 @@ function restoreLoginHandoffs() {
     const result = JSON.parse(row.result_json)
     const match = /已交还登录页[（(]浏览器空间\s*(\d+)[，,]\s*(p\d+)[）)]/.exec(result.message)
     if (!match || result.resumeAfterLogin || findActiveTask.get(row.work_id, row.platform)) continue
-    const details = publishDetails(row.work_id, row.platform)
+    const details = publishDetails(row.work_id, row.platform, undefined, JSON.parse(row.result_json))
     if (!details || details.blocked) continue
     const now = nowBeijing()
     result.taskSpaceId = Number(match[1])
@@ -430,8 +574,10 @@ function listAgentTasks({ status = '', activeOnly = false } = {}) {
 function piBot() {
   const row = readPiBot.get(piBotId)
   const binding = row.binding_json && JSON.parse(row.binding_json)
-  const active = getTaskRow.get(runner.activeTaskId())
-  const working = active?.status === 'running' && JSON.parse(active.result_json).botId === piBotId
+  const working = runningIds().some(id => {
+    const active = getTaskRow.get(id)
+    return active?.status === 'running' && JSON.parse(active.result_json).botId === piBotId
+  })
   const accounts = accountBindings.list()
   const status = working ? 'running' : !agentPiAvailable() ? 'unavailable' : binding || accounts.length ? 'ready' : 'unbound'
   return { id: row.id, name: row.name, platforms: [...new Set(['youtube', ...accounts.map(account => account.platform)])], binding, accountCount: accounts.length, status, ...handoffs.profile(row.id) }
@@ -448,7 +594,7 @@ function assignPiBot(platform, channel, accountBinding) {
   const aliases = accountAliasMap()
   const account = resolveAccountAlias(platform, binding.account, aliases)
   if ([channel.account, channel.configuredAccount].some(name => name && resolveAccountAlias(platform, name, aliases) !== account)) {
-    return { error: '作品的 YouTube 账号与 Pi 发布 Bot 当前绑定的频道不一致。' }
+    return { error: '作品的 YouTube 账号与 发布 Bot 当前绑定的频道不一致。' }
   }
   return { ...owner, botBinding: binding }
 }
@@ -459,7 +605,8 @@ function catalogPayload() {
     .map(row => hydrateTask(row, snap))
     .sort((a, b) => (taskOrder[a.status] ?? 9) - (taskOrder[b.status] ?? 9) || b.updatedAt.localeCompare(a.updatedAt))
   const accountAliases = listAccountAliases.all()
-  return { ...snap.data, snapshots: trafficSync.mergeSnapshots(snap.data), followerSnapshots: trafficSync.followerSnapshots(), workspace, extensionDirectory: join(app, 'chrome-extension'), agentTasks, agentBots: [piBot()], handoffSummary: handoffs.summary(), agentTaskStates, agentVersion: queueVersion(), accountAliases, accountRegistry: accountAliases.filter(row => row.account === row.canonical) }
+  const reviewActiveCount = workReviews.active()
+  return { ...snap.data, publishConcurrency:publishLimit.get().concurrency, sessionHistory:sessionHistory.states(), reviewSessions:reviewSessions.all(), snapshots: trafficSync.mergeSnapshots(snap.data), followerSnapshots: trafficSync.followerSnapshots(), workspace, extensionDirectory: join(app, 'chrome-extension'), agentTasks, agentBots: [piBot(), { id: 'local-review', name: '复盘 Bot', workspace: 'review', builtIn: true, enabled: botEnabled('local-review'), profile: reviewBotProfile, status: reviewActiveCount ? 'running' : agentPiAvailable() ? 'ready' : 'unavailable', activeCount: reviewActiveCount }], handoffSummary: handoffs.summary(), runningSessions: runningSessions(), agentTaskStates, agentVersion: queueVersion(), accountAliases, accountRegistry: accountAliases.filter(row => row.account === row.canonical) }
 }
 
 function accountAliasMap(aliases = listAccountAliases.all()) {
@@ -474,11 +621,12 @@ function accountAliasMap(aliases = listAccountAliases.all()) {
 function resolveAccountAlias(platform, account, aliases = accountAliasMap()) {
   const value = canonicalAccount(platform, account)
   if (!value) return ''
-  const canonical = aliases.get(JSON.stringify([platform, value]))
+  const canonical = aliases.get(JSON.stringify([basePlatform(platform), value]))
   return canonical || value
 }
 
 function bindingForAccount(platform, account, identity) {
+  platform = basePlatform(platform)
   if (identity) return accountBindings.forIdentity(platform, identity)
   const canonical = resolveAccountAlias(platform, account)
   return accountBindings.forAccount(platform, canonical) || accountBindings.forIdentity(platform, accountBindings.knownIdentity(platform, canonical))
@@ -492,10 +640,10 @@ function historicalAccountConflict(platform, groups, aliases) {
   }
   for (const row of listPlans.all()) {
     const plan = JSON.parse(row.payload)
-    if (plan.platform === platform) include(plan.account, plan.accountIdentity)
+    if (basePlatform(plan.platform) === platform) include(plan.account, plan.accountIdentity)
   }
   for (const row of listTaskRows.all()) {
-    if (row.platform !== platform) continue
+    if (basePlatform(row.platform) !== platform) continue
     const result = JSON.parse(row.result_json)
     if (result.accountBinding) include(result.accountBinding.account, result.accountBinding)
     else if (platform === 'youtube' && result.botBinding?.channelId) include(result.botBinding.account, { nativeType: 'youtube.channel', nativeId: result.botBinding.channelId })
@@ -503,11 +651,12 @@ function historicalAccountConflict(platform, groups, aliases) {
   return identities.size > 1 ? '历史任务或回执已核实为不同真实账号，不能合并这些名称。' : ''
 }
 
-function accountsPayload() {
+function accountsPayload(snap = catalog()) {
   const aliases = listAccountAliases.all()
   const aliasMap = accountAliasMap(aliases)
   const rows = new Map()
   function add(platform, account, source) {
+    platform = basePlatform(platform)
     const canonical = resolveAccountAlias(platform, account, aliasMap)
     if (!canonical) return
     const key = JSON.stringify([platform, account?.trim?.() || canonical])
@@ -516,7 +665,6 @@ function accountsPayload() {
     rows.set(key, existing)
   }
   for (const row of aliases) add(row.platform, row.account, '手动登记')
-  const snap = catalog()
   for (const follower of trafficSync.followerSnapshots()) add(follower.platform, follower.account, '粉丝快照')
   for (const work of snap.data.works) {
     for (const [platform, channel] of Object.entries(work.channels ?? {})) {
@@ -573,16 +721,23 @@ function updateAccounts(body) {
 }
 
 function snapPlatformIds() {
-  return baselineCatalog().data.platforms.map(platform => platform.id)
+  return baselineCatalog().data.platforms.filter(platform => !platform.basePlatform).map(platform => platform.id)
 }
 
-function publishDetails(workId, platformId, preloaded) {
+function publishDetails(workId, platformId, preloaded, saved) {
   const { assets, data, copyTexts } = preloaded ?? catalog()
   const work = data.works.find(work => work.id === workId)
   const platform = data.platforms.find(item => item.id === platformId)
   if (!work || !platform) return null
-  const channel = work.channels[platformId] ?? { status: 'pending' }
-  const edition = editionForPlatform(platformId)
+  const channel = platformId === 'wechat' ? wechatChannel(work, saved) : work.channels[platformId] ?? { status: 'pending' }
+  const edition = editionForPlatform(basePlatform(platformId))
+  const kind = contentKind(platformId)
+  if (kind !== 'video') {
+    if (!saved && channel.contentType !== kind) return null
+    return imageDetails({work, edition, assets, saved, resolveFile:assetPath,
+      platform:{ ...platform, id:basePlatform(platformId), contentType:kind, upload:publishingPages[basePlatform(platformId)] }, channel:{ ...channel, statusLabel:states[channel.status] },
+      blocked:Object.hasOwn(blockedPublish, channel.status) ? blockedPublish[channel.status] : ''})
+  }
   const configured = work.editions[edition]
   const errors = [...(channel.assetErrors ?? [])]
   for (const kind of materialKinds) {
@@ -615,6 +770,7 @@ function publishDetails(workId, platformId, preloaded) {
       else if (asset === channel[role] || asset === configured[role]) errors.push(`${materialLabels[role]}文件无效，请重新选择。`)
     }
   }
+  if (platformId !== 'stickers' && !video && Object.values(work.channels).some(c => isWritten(c.contentType))) errors.push('该作品缺少视频成片。')
   const materialError = errors.join(' ')
   const materials = materialError ? { title: '', body: '', topics: '', sourceText: '' } : publishMaterial(work, copyChannel)
   const files = assetsForPublish.map(asset => {
@@ -624,6 +780,7 @@ function publishDetails(workId, platformId, preloaded) {
   const materialKey = createHash('sha256').update(JSON.stringify([files, draft?.href, materials, materialError])).digest('hex')
   return {
     edition, materialKey,
+    requiresVideoProof: Object.keys(work.channels).some(key => key !== platformId && basePlatform(key) === platformId),
     work: { id: work.id, title: work.title, series: work.series },
     platform: { ...platform, upload: publishingPages[platformId] },
     channel: { ...copyChannel, statusLabel: states[channel.status] },
@@ -633,6 +790,97 @@ function publishDetails(workId, platformId, preloaded) {
     assets: materialError ? [] : assetsForPublish,
     draft: materialError ? null : draft,
   }
+}
+
+// Use the native creator landing page when the editor requires a logged-in session or channel selection.
+const writtenEntryPaths = {
+  xhs__image_set: '/publish/publish?source=official&target=image',
+  xhs__article: '/publish/publish?source=official',
+  bilibili__article: '/platform/upload/text/edit',
+  zhihu__article: '/write',
+}
+function manualUploadPage(channelId) {
+  if (channelId === 'wechat__image_set') return publishingPages.wechat
+  if (!isWritten(contentKind(channelId))) return publishingPages[channelId]
+  const [host] = contentRoutes[channelId]
+  return `https://${host}${writtenEntryPaths[channelId] ?? '/'}`
+}
+
+// A shared image package can have the same catalog key on several channels.
+// Bind the manual confirmation to the exact draft shown, without creating a task.
+function manualDraft(workId, channelId, scheduledAt = '', expectedKey = '', { registering = false, snapshot } = {}) {
+  if (typeof workId !== 'string' || !workId || typeof channelId !== 'string' || !channelId || channelId === 'stickers') {
+    return { errorStatus:400, error:'请选择视频、图文或文章的作品和平台。' }
+  }
+  if (typeof scheduledAt !== 'string' || (scheduledAt && (!validDate(scheduledAt) || (!registering && scheduleTime(scheduledAt) <= Date.now())))) {
+    return { errorStatus:400, error:'请选择有效的未来北京时间。' }
+  }
+  const draft = publishDetails(workId, channelId, snapshot)
+  if (!draft) return { errorStatus:404, error:'找不到该作品或平台对应的内容类型。' }
+  const { channel, platform } = draft
+  const contentType = contentKind(channelId)
+  const active = activeTasksForChannel.all(workId, channelId)
+  // An immediate video opens its read-only watch before the panel reloads.
+  if (active.length && (registering || scheduledAt || contentType !== 'video' || active.some(row => row.mode !== 'receipt'))) {
+    return { errorStatus:409, error:'该作品在此渠道有活动任务，请先处理原任务。' }
+  }
+  if (draft.blocked || channel.imageTaskId || channel.platformWorkId || channel.publishedAt || channel.submittedAt) {
+    return { errorStatus:409, error:draft.blocked || '该渠道已有提交记录。' }
+  }
+  const problem = isWritten(contentType) ? imageFilesProblem(draft) :
+    !draft.assets.some(asset => asset.role === 'video') && '该作品缺少视频成片。'
+  if (problem) return { errorStatus:409, error:problem }
+  const materialKey = createHash('sha256').update(JSON.stringify(['manual', workId, channelId, contentType,
+    draft.materialKey, channel.account, channel.configuredAccount, scheduledAt])).digest('hex')
+  if (expectedKey !== materialKey && (registering || (expectedKey && expectedKey !== draft.materialKey))) {
+    return { errorStatus:409, error:'作品、平台、账号、预约时间或素材已变更，请重新读取发布内容。' }
+  }
+  return { draft:{ ...draft, method:'manual', platform:{ ...platform, upload:manualUploadPage(channelId) }, channelId,
+    contentType, images:draft.images ?? [], scheduledAt, materialKey, sourceMaterialKey:draft.materialKey } }
+}
+
+// A browser observation confirmed by the operator is not a verified native identity.
+function validReportedId(id) {
+  return typeof id === 'string' && /^[a-zA-Z0-9_:-]{1,128}$/.test(id)
+}
+
+function registerManualPublication(body) {
+  const { workId, platform, contentType, status, account, scheduledAt = '', submittedAt = '', url = '' } = body
+  const fields = ['workId','platform','contentType','status','account','scheduledAt','submittedAt','url','materialKey','reportedWorkId']
+  if (Object.keys(body).some(key => !fields.includes(key)) || !['published','booked','queued'].includes(status) ||
+      (body.reportedWorkId != null && !validReportedId(body.reportedWorkId)) ||
+      !account || account !== textField(account, 128) || url !== textField(url, 2000) || !body.materialKey) {
+    return { errorStatus:400, error:'请明确选择手动登记状态、平台账号并提交原素材指纹。' }
+  }
+  const snapshot = catalog()
+  const result = manualDraft(workId, platform, scheduledAt, body.materialKey, { registering:true, snapshot })
+  if (result.error) return result
+  const { draft } = result
+  const { channel, platform:{ id } } = draft
+  if (contentType !== draft.contentType) return { errorStatus:409, error:'登记类型与原渠道不一致。' }
+  const due = scheduleTime(scheduledAt)
+  const actual = scheduleTime(submittedAt)
+  const validTime = status === 'booked'
+    ? due > Date.now() && submittedAt === '' && url === ''
+    : Number.isFinite(actual) && actual > 0 && actual <= Date.now() && (!scheduledAt || actual >= due)
+  if (!validTime) {
+    return { errorStatus:400, error:'未来时间只能登记预约。已发布或待审核须填写平台实际时间，且不能早于预约时间。' }
+  }
+  if (url && !validReceiptUrl(url, id)) return { errorStatus:400, error:'请填写该平台的作品链接。' }
+  const original = [channel.account, channel.configuredAccount].filter(Boolean)
+  if (original.some(value => resolveAccountAlias(id, value) !== resolveAccountAlias(id, account))) {
+    return { errorStatus:409, error:'请保留该渠道的原账号。' }
+  }
+  if (!accountsPayload(snapshot).accounts.some(row => row.platform === id && [row.account, row.canonical].includes(account))) {
+    return { errorStatus:400, error:'请选择该平台已有的账号。' }
+  }
+  const plan = { workId, platform, contentType, status, account, scheduledAt, url, note:channel.note,
+    source:'manual', verified:false, materialKey:draft.sourceMaterialKey }
+  if (body.reportedWorkId) plan.reportedWorkId = body.reportedWorkId
+  if (status !== 'booked') plan.submittedAt = submittedAt.replace('T', ' ')
+  if (status === 'published') plan.publishedAt = plan.submittedAt
+  savePlan.run(workId, platform, JSON.stringify(plan))
+  return { workId, channelId:platform, contentType, status, scheduledAt, submittedAt, account, url, source:'manual', verified:false }
 }
 
 // Read the current task and plan under the same write lock as their updates.
@@ -659,6 +907,25 @@ function qualityMaterialsChanged(packet) {
     const current = materialFingerprint(assetPath(asset.path))
     return !current || current.size !== asset.fingerprint.size || current.mtimeMs !== asset.fingerprint.mtimeMs
   })
+}
+
+async function runRepairHandoff(start) {
+  const controller = new AbortController()
+  const id = start.handoff.id
+  repairRuns.set(id, controller)
+  try {
+    const { runRepairs } = await import('./media-repair.mjs')
+    const packet = start.handoff.packet
+    const report = await runRepairs(packet, packet.sourceReport, { signal: controller.signal })
+    const changed = qualityMaterialsChanged(packet)
+    const error = changed ? '修复期间素材已变更，请重新发起'
+      : repairReport(report, packet.assets).error ? '修复结果格式无效，请重新发起' : ''
+    const result = handoffs.finishRepair(id, start.runToken, error ? undefined : report, error)
+    return result
+  } catch {
+    const result = handoffs.finishRepair(id, start.runToken, undefined, '素材修复未完成，请重新发起。')
+    return result
+  } finally { repairRuns.delete(id) }
 }
 
 async function runQualityHandoff(start) {
@@ -743,7 +1010,7 @@ function updateEdition(body) {
 
 function recoverInterruptedReceipt(row) {
   const prev = JSON.parse(row.result_json)
-  const details = publishDetails(row.work_id, row.platform)
+  const details = publishDetails(row.work_id, row.platform, undefined, JSON.parse(row.result_json))
   const problem = receiptRecoveryProblem(row, prev, details)
   if (problem) return { errorStatus: 409, error: problem }
   const now = nowBeijing()
@@ -779,23 +1046,100 @@ function requestImmediateReceipt(row, manualPublished = false) {
   return { taskId: row.id, status: 'awaiting_user', watching: true, message }
 }
 
-function retryTask(row, body = {}) {
-  const reply = textField(body?.reply, 500)
-  if (reply.length < 4) return { errorStatus: 400, error: '请填写回复，说明已改动的素材、平台状态或下一步。' }
-  if (!row || !['failed', 'cancelled'].includes(row.status)) return { errorStatus: 409, error: '只有已失败或已取消的任务可以回复或重新派发。' }
-  const previous = JSON.parse(row.result_json)
-  if (body?.dispatch === false) {
-    const now = nowBeijing()
-    const log = Array.isArray(previous.log) ? previous.log.slice(-19) : []
-    log.push({ at: now, status: row.status, text: `人工回复：${reply}` })
-    updateTaskRow.run(row.status, row.note, JSON.stringify({ ...previous, userReply: reply, userReplyAt: now, log }), now, row.id)
-    return { recorded: true, task: hydrateTask(getTaskRow.get(row.id)) }
+function resumeTask(id, body, reply, selectedTool, restart = false) {
+  const row = getTaskRow.get(id)
+  if (!row) return { errorStatus: 409, error: '找不到这条可恢复任务，请刷新队列。' }
+  const details = publishDetails(row.work_id, row.platform, undefined, JSON.parse(row.result_json))
+  const result = JSON.parse(row.result_json)
+  if (isWritten(result.contentType) && (!details || details.materialError || result.imageSet?.materialKey !== details.materialKey)) return { errorStatus:409, error:changedImages }
+  const problem = resumeProblem(row, result, details, restart || selectedTool === 'uploaded' || Boolean(reply && explicitTaskAction(reply) === 'uploaded'))
+  if (problem && reply && row.status === 'failed' && !resumeProblem(row, result, details, true)) {
+    return { errorStatus: 409, error: '原页的上传状态尚未确认，请先核对成片是否已上传。' }
   }
-  const details = publishDetails(row.work_id, row.platform)
+  if (problem) return { errorStatus: 409, error: problem }
+  const stale = Boolean(result.preparationKey && result.preparationKey !== details.materialKey)
+  if (stale && body.refreshMaterials !== true) {
+    return { errorStatus: 409, error: '暂停期间素材已变更，请确认「用最新素材继续」。' }
+  }
+  const now = reply ? messageTime() : nowBeijing()
+  const log = Array.isArray(result.log) ? [...result.log] : []
+  if (result.message && !log.some(entry => entry.status === row.status && entry.text === result.message)) {
+    log.push({ at: row.updated_at, status: row.status, text: result.message })
+  }
+  if (result.chatRequested) return { errorStatus: 409, error: 'Bot 正在处理上一条回复。' }
+  if (reply) {
+    result.userReply = reply
+    result.replyReadOnly = Boolean(selectedTool)
+    if (!selectedTool) result.userReplyAt = now
+    if (!selectedTool) log.push({ at: now, status: row.status, text: `人工回复：${reply}` })
+  }
+  delete result.restartRequest
+  const check=result.backgroundCheck
+  if (check && !stale && ['pending','published','scheduled','mismatch'].includes(check.outcome)) return {errorStatus:409,error:'后台存在待核实记录或账号冲突，请先核对平台状态。'}
+  const recover = check && result.uploadObservation?.missing && !result.checkpoint && !stale
+  if (recover) {
+    if (!hydrateTask(row).canBackgroundCheck || !['draft','uploaded'].includes(check.outcome) || !check.candidateId ||
+        !(Date.now()-Date.parse(check.at.replace(' ','T')+'+08:00')<15*60000)) return {errorStatus:409,error:'原页已丢失，尚无近期可复用的草稿或素材记录，请先核对后台。'}
+    const {taskSpaceId,pageLabel,pageCheckpoint,accountBinding,message}=result
+    result.recoveryHistory=[...(result.recoveryHistory||[]),{taskSpaceId,pageLabel,pageCheckpoint,accountBinding,message,at:now}]
+    result.recoveryCandidate={id:check.candidateId,kind:check.outcome,at:check.at}
+    for (const key of ['taskSpaceId','pageLabel','pageCheckpoint','resumeAfterLogin','resumeFromPage','firstUploadRequest']) delete result[key]
+    result.recoveryDraftOnly=true
+    result.recoveryLaunch='rebuild'
+  }
+  delete result.backgroundCheck
+  delete result.backgroundStopped
+  delete result.waitReason
+  delete result.schedulePhase
+  result.autoStart = true
+  if (result.checkpoint) result.resumeFromCheckpoint = true
+  else if (!recover) {
+    result.resumeAfterLogin = true
+    if (row.status === 'failed') result.resumeFromPage = true
+  }
+  if (stale) {
+    result.preparationKey = details.materialKey
+    result.materialsRefreshed = true
+  }
+  if (Object.hasOwn(body, 'model')) result.model = body.model
+  result.message = recover ? '将在原账号中核实并复用已有草稿或素材，不重新上传。' : stale ? '已确认按最新素材继续，等待核对原页面。' : '等待 Agent 核对原发布页面。'
+  result.log = [...log, { at: now, status: 'queued', text: result.message }]
+  const changed = db.prepare('UPDATE agent_tasks SET status = ?, result_json = ?, updated_at = ? WHERE id = ? AND status = ?')
+    .run('queued', JSON.stringify(result), now, id, row.status)
+  return changed.changes ? {} : { errorStatus: 409, error: '任务状态已更新，请刷新队列。' }
+}
+
+function recordTaskChat(row, previous, reply, fromChat, turn, summary) {
+  if (previous.chatRequested) return { errorStatus: 409, error: 'Bot 正在处理上一条回复。' }
+  const now = fromChat ? messageTime() : nowBeijing()
+  const log = Array.isArray(previous.log) ? previous.log.slice(-19) : []
+  if (!log.length && previous.message) log.push({ at: row.updated_at, status: row.status, text: previous.message })
+  log.push({ at: now, status: row.status, text: `人工回复：${reply}`, ...(summary && { input: summary }), ...(turn?.mode === 'readonly' && { readonly: true }) })
+  const chatRequested = row.status === 'running' ? undefined : { at: now, text: reply, ...turn }
+  // Read-only inputs must never replace a saved preparation instruction or retry guard.
+  delete previous.restartRequest
+  const instruction = turn?.mode === 'readonly' ? {} : { userReply: reply, replyReadOnly: fromChat, userReplyAt: now }
+  updateTaskRow.run(row.status, row.note, JSON.stringify({ ...previous, ...instruction, chatDraft: undefined, chatRequested, log }), now, row.id)
+  return { recorded: true, chatQueued: Boolean(chatRequested), task: hydrateTask(getTaskRow.get(row.id)) }
+}
+
+function retryTask(row, body = {}, fromChat = false) {
+  const reply = textField(body?.reply, 500)
+  if (!fromChat && reply.length < 4) return { errorStatus: 400, error: '请填写回复，说明已改动的素材、平台状态或下一步。' }
+  if (!row) return { errorStatus: 404, error: '找不到这个 Agent 任务。' }
+  const previous = JSON.parse(row.result_json)
+  const dispatchable = ['failed', 'cancelled'].includes(row.status)
+  if (body?.dispatch === false || !dispatchable) {
+    return recordTaskChat(row, previous, reply, fromChat)
+  }
+  const details = publishDetails(row.work_id, row.platform, undefined, JSON.parse(row.result_json))
   if (!details) return { errorStatus: 404, error: '找不到任务对应的作品或平台。' }
   if (details.blocked) return { errorStatus: 409, error: details.blocked }
+  if (isWritten(previous.contentType) && (previous.pageCheckpoint || previous.imageReadback || validSavedPage(previous))) {
+    return { errorStatus:409, error:'原图文任务已记录上传页面，禁止重新上传，请核对原页。' }
+  }
   const binding = previous.accountBinding
-  if (binding && ((previous.accountProtocol != null && previous.accountProtocol !== 1) || !validAccountBinding(binding, row.platform))) {
+  if (binding && ((previous.accountProtocol != null && previous.accountProtocol !== 1) || !validAccountBinding(binding, basePlatform(row.platform)))) {
     return { errorStatus: 409, error: '原任务的账号环境记录不完整，请先核对账号后再派发。' }
   }
   if (findActiveTask.get(row.work_id, row.platform)) return { errorStatus: 409, error: '该作品和平台已有活动任务，请等待其结束后再派发。' }
@@ -804,7 +1148,7 @@ function retryTask(row, body = {}) {
   const depth = (Number.isInteger(previous.retryDepth) ? previous.retryDepth : 0) + 1
   if (depth > 3) return { errorStatus: 409, error: '该任务已按回复重新派发 3 次。请直接到平台处理，或核对已发后结束任务。' }
   const id = `task-${randomUUID().slice(0, 8)}`
-  const now = nowBeijing()
+  const now = fromChat ? messageTime() : nowBeijing()
   const message = '已按你的回复重新派发，等待 Agent 重新准备发布页。'
   const result = {
     ...(previous.botId ? { botId: previous.botId } : {}),
@@ -812,6 +1156,8 @@ function retryTask(row, body = {}) {
     ...(previous.botBinding ? { botBinding: previous.botBinding } : {}),
     ...(binding && { accountProtocol: 1, accountBinding: binding, expectedAccount: binding.account }),
     ...(previous.expectedAccount && !binding && { expectedAccount: previous.expectedAccount }),
+    ...freezeImages(details),
+    ...(previous.schedule && { schedule: { at: previous.schedule.at, state: 'requested' } }),
     model: previous.model ?? null, autoStart: true, retryOf: row.id, retryDepth: depth, userReply: reply, message,
     log: [{ at: now, status: 'queued', text: `由任务 ${row.id} 重新派发，回复：${reply}` }],
   }
@@ -822,6 +1168,404 @@ function retryTask(row, body = {}) {
   log.push({ at: now, status: row.status, text: `人工回复：${reply}；已按回复重新派发 ${id}` })
   updateTaskRow.run(row.status, row.note, JSON.stringify({ ...previous, userReply: reply, userReplyAt: now, retryDepth: depth, log }), now, row.id)
   return { id, task: hydrateTask(getTaskRow.get(id)), catalog: catalogPayload() }
+}
+
+// Only complete, affirmative commands can change a publishing task. Questions and
+// instructions containing qualifiers stay in the read-only conversation.
+function explicitTaskAction(text) {
+  const command = text.trim().replace(/[。！!]+$/, '').replace(/[，,、\s]/g, '')
+  if (/^(?:我)?(?:已(?:经)?(?:在原页)?(?:手动)?上传(?:了|完成|成功|好了)?|上传(?:了|完成了?|好了|成功了?))(?:(?:请|可以)?继续(?:填写|填表|原页)?)?$/.test(command)) return 'uploaded'
+  // Explicit confirmations work offline. Free-form requests go through the task planner.
+  if (/^(?:请)?(?:用|使用|按)最新素材继续(?:原页|填写|填表)?$/.test(command)) return 'refresh'
+  if (['继续', '继续原页', '继续填写', '已登录继续填写', '已经确认了继续', '已确认继续'].includes(command)) return 'resume'
+  if (['已确认', '已登录', '已验证'].includes(command)) return 'confirmed'
+  if (/^(?:我)?(?:刚刚|刚才|刚)?(?:已(?:经)?(?:手动)?(?:点击|点了)?|(?:手动)?(?=发布好了|发好了|发布了|发了|发表了|投稿了|提交了))(?:发布|发表|发出|投稿|提交|发)(?:好了|了|成功|完成)?(?:(?:请|请帮我|帮我)?(?:立即)?(?:核对|查看|检查)(?:一下|回执|发布状态|已发)?)?$/.test(command) || command === '核对已发') return 'published'
+  if (['核对', '立即核对'].includes(command)) return 'check'
+  if (/^(?:已确认平台无草稿|已(?:经)?(?:更换|修改|换好|更新)(?:了)?(?:素材|成片|封面))?(?:请|可以|请按新素材|按新素材)?(?:重新派发|重试|重新准备|重新上传|再试一次)$/.test(command)) return 'retry'
+  return 'chat'
+}
+
+// A decision has no authority beyond this task snapshot. No tool takes model-supplied arguments.
+function turnGuard(task) {
+  const { result: r, details: d } = task
+  return createHash('sha256').update(JSON.stringify([bootId, task.id, task.status, task.mode, task.platform, task.workId,
+    r.model, r.contentType, r.imageSet?.materialKey, r.schedule, r.botId, r.accountProtocol, r.accountBinding, r.botBinding, r.expectedAccount, r.checkpoint, r.pageCheckpoint,
+    r.taskSpaceId, r.pageLabel, r.preparationKey, r.receiptVideoId, r.receipt, r.receiptImmediate, r.receiptChecks?.at(-1),
+    d?.materialKey, d?.channel?.status, d?.channel?.account, d?.channel?.configuredAccount, d?.blocked])).digest('hex')
+}
+
+// A restart proposal has no execution rights. Preserve the original page whenever one exists.
+function restartKind(task) {
+  const r = task.result
+  if (task.mode !== 'prepare' || !['failed', 'awaiting_login', 'cancelled'].includes(task.status) ||
+      !task.details || task.details.blocked || task.details.materialError ||
+      r.receipt || r.receiptImmediate || r.manualPublished || r.receiptRecovery || r.receiptVideoId ||
+      latestTaskForChannel.get(task.workId, task.platform)?.id !== task.id ||
+      activeTasksForChannel.all(task.workId, task.platform).some(other => other.id !== task.id)) return ''
+  if (validSavedPage(r) && (task.canResume || task.awaitingUpload)) {
+    if (task.materialChanged) return 'refresh'
+    // Legacy login recoveries sometimes stopped on the work list before a file was ever selected.
+    const claimed = r.log?.some(entry => !entry.readonly && entry.text?.startsWith('人工回复：') &&
+      ['published', 'uploaded'].includes(explicitTaskAction(entry.text.slice(5))))
+    if (task.awaitingUpload && !claimed && !r.checkpoint && !r.pageCheckpoint && !r.preparedMaterials &&
+        !r.firstUploadAttempted && !r.priorUploadEvidence && !r.botBinding && task.platform !== 'youtube' &&
+        !['ready', 'progress', 'processing'].includes(r.uploadObservation?.outcome) &&
+        /未上传任何文件|尚未选择或上传|尚未选片|从未选择文件|未选择任何文件/.test(r.message) &&
+        !/上传成功|已上传完成|已成功上传|上传已完成/.test(r.message)) return 'first'
+    return 'resume'
+  }
+  if (!task.materialChanged && task.status !== 'awaiting_login' && !r.taskSpaceId && !r.pageLabel && !r.checkpoint && !r.pageCheckpoint &&
+      !r.resumeAfterLogin && !r.resumeFromPage && !r.preparedMaterials && !r.firstUploadAttempted && (r.retryDepth ?? 0) < 3) return 'retry'
+  return ''
+}
+
+function restartOptions(task, id, kind = task.result.restartRequest?.check ? 'check' : task.result.restartRequest?.original ? 'resume' : restartKind(task)) {
+  const account = trustedReceiptAccount(task.result, task.details)
+  if (collaborationTools.includes(kind)) return {id,kind,account:'',accounts:[]}
+  if (kind === 'survey') return { id, kind, account, profileId: task.result.accountBinding?.profileId,
+    accounts: account ? [] : [...new Set(accountsPayload().accounts.filter(a => a.platform === task.platform).map(a => a.canonical))] }
+  if (['rebuild','fresh'].includes(kind)) return { id, kind, account:task.result.survey?.binding?.account, accounts:[] }
+  const accounts = account || !['first', 'check'].includes(kind) ? [] : [...new Set(accountsPayload().accounts
+    .filter(item => item.platform === task.platform && !item.binding).map(item => item.canonical))]
+  return { id, kind, account, accounts }
+}
+
+function proposeRestart(task, text, turn) {
+  if (!restartKind(task)) return { errorStatus: 409, error: '当前无法重启，请核对任务、素材及平台状态。' }
+  const value = task.result, now = messageTime()
+  if (!turn) {
+    value.log = [...(value.log || []).slice(-19), { at: now, status: task.status, text: `人工回复：${text}` }]
+    value.toolTurns = [...(value.toolTurns || []).slice(-9), { at: now, turnId: randomUUID(), tool: 'restart' }]
+  }
+  value.restartRequest = { id: randomUUID(), guard: turnGuard(task), ...(task.canSurvey && { kind:'survey' }) }
+  updateTaskRow.run(task.status, task.note, JSON.stringify(value), now, task.id)
+  return { action: 'confirm', tool: 'restart' }
+}
+
+function confirmRestart(row, body, reply) {
+  const task = hydrateTask(row), prompt = task.restartPrompt
+  const conflict = { errorStatus: 409, error: '重启确认已失效，请重新核对当前任务。' }
+  if (!prompt || (body.restartId !== undefined && body.restartId !== prompt.id)) return conflict
+  const r = task.result
+  delete r.restartRequest
+  if (reply === '取消重启') {
+    const at = messageTime()
+    r.log = [...(r.log || []).slice(-19), { at, status: row.status, text: `人工回复：${prompt.kind === 'check' ? '取消核对' : prompt.kind === 'refresh' ? '取消更新' : ({survey:'取消核查',rebuild:'取消重建',fresh:'取消上传',quality:'取消质检',review:'取消复盘',repair:'取消修复',reviewlater:'取消复盘'})[prompt.kind] || '取消重启'}` }]
+    updateTaskRow.run(row.status, row.note, JSON.stringify(r), at, row.id)
+    return { action: 'cancel' }
+  }
+  if (Object.hasOwn(confirmations, prompt.kind)) {
+    const kind = prompt.kind, at = messageTime()
+    if (body.restartId !== prompt.id || reply !== confirmations[kind]) return conflict
+    if (kind === 'survey') {
+      const account = body.restartAccount || prompt.account
+      if (!task.canSurvey || !account || (prompt.account ? account !== prompt.account : !prompt.accounts.includes(account))) return conflict
+      const target = recoveryTarget(task, account, body.verifiedProfile, accountBindings)
+      if (!target) return { errorStatus:409, error:'所选账号和登录环境无法核实，请重新检查。' }
+      const turnId = randomUUID()
+      r.toolTurns = [...(r.toolTurns || []).slice(-19), { at, turnId, tool:'survey' }]
+      return { action:'chat', ...recordTaskChat(row,r,reply,true,{ tool:'survey',turnId,target,guard:turnGuard(task) }) }
+    }
+    let status = row.status
+    if (collaborationTools.includes(kind)) {
+      const result = collaboration.request(task, kind, true)
+      if (result.error) return { errorStatus:409, error:result.error }
+      setImmediate(pumpCollaboration)
+    } else {
+      const target = r.survey?.target
+      const current = target && recoveryTarget(task,target.account,{id:target.profileId,name:target.profileName},accountBindings)
+      if (!current || JSON.stringify(current) !== JSON.stringify(target) || body.restartAccount && body.restartAccount !== prompt.account || !target ||
+          Date.now() > r.survey.expires || !stageRecovery(task,r.survey,kind,at)) return conflict
+      status = 'queued'
+      if (kind === 'fresh') r.firstUploadRequest = prompt.id
+    }
+    r.log = [...(r.log || []).slice(-19), { at,status,text:`人工回复：${reply}` }]
+    updateTaskRow.run(status,row.note,JSON.stringify(r),at,row.id)
+    goals.record(row.id,'confirmed',reply,at)
+    return { action:status === 'queued' ? 'resume' : 'collaboration' }
+  }
+  if (reply !== { refresh: '确认用最新素材继续', check: '确认核对', first: '确认首次上传', resume: '确认继续原页', retry: '确认重新准备' }[prompt.kind]) return conflict
+  const account = body.restartAccount || prompt.account
+  if (prompt.account ? account !== prompt.account : account && !prompt.accounts.includes(account)) return conflict
+  if (prompt.kind === 'check') {
+    if (!account || (!r.accountBinding && bindingForAccount(task.platform, account))) return conflict
+    return startConversationCheck(row, task, reply, account)
+  }
+  if (prompt.kind === 'first') {
+    if (!account) return { errorStatus: 409, error: '请先选择本次首次上传的目标账号。' }
+    if (!r.accountBinding && bindingForAccount(task.platform, account)) return conflict
+    r.expectedAccount = account
+    r.firstUploadRequest = prompt.id
+  }
+  updateTaskRow.run(row.status, row.note, JSON.stringify(r), row.updated_at, row.id)
+  if (prompt.kind === 'retry') return { action: 'retry', ...retryTask(getTaskRow.get(row.id), { reply, dispatch: true }, true) }
+  return { action: 'resume', ...resumeTask(row.id, { refreshMaterials: prompt.kind === 'refresh' }, reply, undefined, true) }
+}
+
+// A lookup on an interrupted editor is one shot. It must not turn a negative lookup into a permanent watch.
+function startConversationCheck(row, task, reply, selectedAccount) {
+  const value = task.result, now = messageTime()
+  if (!task.canConversationCheck && !(task.canBackgroundCheck && !reply && value.backgroundCheck?.outcome==='published' && value.backgroundCheck.candidateId)) return { errorStatus: 409, error: '当前无法核对原任务，请核对作品、素材与账号。' }
+  const account = selectedAccount || trustedReceiptAccount(value, task.details)
+  if (reply) value.log = [...(value.log || []).slice(-19), { at: now, status: row.status, text: `人工回复：${reply}` }]
+  if (!account) {
+    value.restartRequest = { id: randomUUID(), guard: turnGuard(task), check: true }
+    updateTaskRow.run(row.status, row.note, JSON.stringify(value), now, row.id)
+    return { action: 'confirm' }
+  }
+  if (!value.accountBinding && bindingForAccount(row.platform, account)) return { errorStatus: 409, error: '原任务未固定该账号的登录环境，不能自动更换环境。' }
+  delete value.restartRequest
+  const message = '已安排一次只读核对，未确认发布时保留原任务。'
+  const original = { status: row.status, message: value.message, expectedAccount: value.expectedAccount,
+    autoStart: value.autoStart, receiptAttempts: value.receiptAttempts, receiptNextCheckAt: value.receiptNextCheckAt }
+  Object.assign(value, { lookupOrigin: original, expectedAccount: account, autoStart: true, receiptImmediate: true,
+    receiptNextCheckAt: Date.now(), receiptAttempts: 0, message })
+  updateTaskRow.run('awaiting_user', row.note, JSON.stringify(value), now, row.id)
+  return { action: 'check' }
+}
+
+function readTaskStep(task, tool, output) {
+  const { details: d, result: r } = task
+  if (tool === 'history') {
+    const latest = r.log?.findLast(line => line.text === r.message && !line.readonly)
+    const time = latest?.at ? `最近一次任务记录时间为 ${latest.at}。` : ''
+    const page = validSavedPage(r) ? `保存的位置是空间 ${r.taskSpaceId}、标签 ${r.pageLabel}，不代表页面仍在。` : ''
+    const next = task.canConversationCheck ? '可单独核对发布结果，这不能还原上传百分比。' : ''
+    return { outcome: 'historical', detail: `${task.uploadInspectionProblem}${page}${time}本轮未访问平台。${next}` }
+  }
+  if (tool === 'facts') return { outcome: 'read', detail: [task.statusLabel, d?.channel?.statusLabel,
+    r.interruption, r.checkpoint ? '已保存上传检查点' : validSavedPage(r) ? '已记录原页位置' : '未登记原页',
+    r.receipt ? '已登记回执' : task.mission?.registration ? '另有发布登记，原任务无已核实回执' : '无已核实回执', r.receiptChecks?.at(-1)?.outcome].filter(Boolean).join(' · ') }
+  if (tool === 'materials') {
+    if (!d || d.materialError) return { outcome: 'unavailable', detail: '无法读取当前发布素材。' }
+    const count = role => d.assets.filter(a => a.role === role && materialFingerprint(a.path)?.size > 0).length
+    const state = !r.preparationKey ? '无旧指纹可比较' : task.materialChanged ? '素材已变化' : '素材指纹未变'
+    if (isWritten(d.contentType)) return { outcome:'read', detail:`${state}，${d.contentType==='article'?'文章配图':'图片'} ${count('image')} 张，标题 ${d.materials.title.length} 字、正文 ${d.materials.body.length} 字。` }
+    return { outcome: task.materialChanged ? 'changed' : 'read', detail: `${state}，可读取成片 ${count('video')} 个、封面 ${count('cover')} 张，标题 ${d.materials.title?.length || 0} 字、正文 ${d.materials.body?.length || 0} 字。未做解码质检。` }
+  }
+  if (tool === 'account') {
+    const b = r.accountBinding
+    if (output?.status === 'ok' && output.profileId === b.profileId && output.identity?.nativeType === b.nativeType && output.identity?.nativeId === b.nativeId)
+      return { outcome: 'verified', detail: `已核实登录账号与原任务绑定的 ${b.account} 一致。` }
+    return { outcome: 'unverified', detail: output?.status === 'ok' ? '登录身份与原任务不一致。' : browserSessionProblem(output) }
+  }
+  const valid = ['progress', 'processing', 'ready', 'empty', 'unknown', 'unavailable', 'mismatch'].includes(output?.outcome)
+  const detail = valid && typeof output.detail === 'string' && output.detail.trim() ? output.detail.trim().slice(0, 360) : '未能从原页面读取上传进度。'
+  return { outcome: valid ? output.outcome : 'unavailable', detail }
+}
+
+function taskPlan(task, text, steps = []) {
+  // The model sees a placeholder. Only a verified YouTube URL in this exact user turn can supply an ID.
+  const links = task.platform === 'youtube' && task.status === 'awaiting_user' && text.match(/https:\/\/[^\s，。！、；？]+/g)
+  const videoId = links?.length === 1 && youtubeReplyId(links[0])
+  const request = videoId ? text.replace(links[0], '这条视频') : text
+  const plan = planTaskTurn(task, request, steps)
+  // Evidence can narrow authority, never expand it. No continuation on ambiguous page or identity.
+  const blocked = steps.some(s => s.tool === 'account' && s.outcome !== 'verified' || s.tool === 'inspect' && s.outcome !== 'ready')
+  if (blocked) {
+    plan.tools = plan.tools.filter(t => ['facts', 'materials', 'answer'].includes(t))
+    plan.prompt = `本轮已受阻，只能选 ${plan.tools.join('、')}，说明原因并停止。\n` + plan.prompt
+  }
+  return { ...plan, request, videoId }
+}
+
+function planTurn(id, asked) {
+  const row = getTaskRow.get(id)
+  if (!row || !botEnabled(piBotId)) return null
+  const task = hydrateTask(row), pending = task.result.chatRequested
+  if (!asked.turnId || pending?.turnId !== asked.turnId || pending.tool !== asked.tool ||
+      asked.at !== row.updated_at || asked.guard !== turnGuard(task)) return null
+  if (asked.tool === 'survey') return task.canSurvey && pending.target && JSON.stringify(pending.target) === JSON.stringify(asked.target)
+    ? { tools:['survey'], input:surveyInput(task,pending.target) } : null
+  if (Date.now() - Date.parse(asked.at.replace(' ','T') + '+08:00') > 300000) return null
+  const plan = taskPlan(task, asked.text, asked.steps)
+  if (asked.tool !== 'planning' && !plan.tools.includes(asked.tool)) return null
+  return plan
+}
+
+function commitTurn(id, asked, plan, output, usage, model) {
+  return transaction(() => {
+    const latest = planTurn(id, asked)
+    if (!latest) return { error: '任务、页面或素材已变化，本次操作未执行。' }
+    const inspecting = ['inspect', 'account', 'survey'].includes(asked.tool)
+    const tool = inspecting ? asked.tool : parseTaskTool(plan, output, plan.request)
+    if (!latest.tools.includes(tool)) return { error: '任务状态已变化，本次操作未执行。' }
+    const row = getTaskRow.get(id), value = JSON.parse(row.result_json)
+    const now = messageTime()
+    delete value.chatDraft
+    delete value.chatRequested
+    if (tool === 'survey') {
+      const task = hydrateTask(row)
+      const decision = surveyDecision(task,asked.target,output,accountBindings,now)
+      Object.assign(value.toolTurns.at(-1), { outcome:decision.outcome, detail:decision.detail })
+      value.survey = { ...decision, target:asked.target, at:now, expires:Date.now()+300000 }
+      value.log = [...(value.log || []).slice(-19),{at:now,status:row.status,text:`环境核查：${decision.detail}`}]
+      if ((decision.kind === 'check' && task.canConversationCheck) || decision.kind === 'resume') {
+        value.accountBinding = decision.binding
+        value.accountProtocol = 1
+        value.expectedAccount = decision.binding.account
+        task.result = value
+        value.restartRequest = {id:randomUUID(),guard:turnGuard(task),check:decision.kind === 'check', original:decision.kind === 'resume'}
+      } else if (decision.kind && decision.kind !== 'check') value.restartRequest = {id:randomUUID(),guard:turnGuard(task),kind:decision.kind}
+      updateTaskRow.run(row.status,row.note,JSON.stringify(value),now,id)
+      goals.record(id,tool,decision.detail,now)
+      return { tool }
+    }
+    if (!inspecting) {
+      goals.record(id,'tool',tool,now)
+      value.toolTurns = [...(value.toolTurns || []).slice(-19), { at: now, turnId: asked.turnId, tool, model, usage }]
+      if (['answer', 'inspect', 'account'].includes(tool)) value.chatRequested = { ...asked, tool }
+    }
+    if (inspecting || ['facts', 'materials', 'history'].includes(tool)) {
+      const steps = asked.steps || []
+      if (steps.length >= 6 || steps.some(step => step.tool === tool)) return { error: '达到本轮检查上限，未执行后续操作。' }
+      const observation = readTaskStep(hydrateTask(row), tool, output)
+      const last = value.toolTurns.at(-1)
+      if (last?.turnId !== asked.turnId || last.tool !== tool) return { error: '工具记录已变更。' }
+      Object.assign(last, observation)
+      goals.record(id,tool,observation.detail,now)
+      if (tool === 'inspect' || tool === 'history') {
+        if (['progress', 'processing', 'ready'].includes(value.uploadObservation?.outcome)) value.priorUploadEvidence = value.uploadObservation
+        value.uploadObservation = { at: now, ...observation, ...(tool==='inspect' && output?.missing===true && {missing:true}) }
+        value.log = [...(value.log || []).slice(-19), { at: now, status: row.status, text: `原页核对：${observation.detail}` }]
+      }
+      const history = [...steps, { tool, ...observation }]
+      const blocked = tool === 'history' && !hydrateTask(row).canSurvey || tool === 'account' && observation.outcome !== 'verified' || tool === 'inspect' && observation.outcome !== 'ready'
+      const fallback = ((tool==='inspect' && ['empty','unknown','unavailable'].includes(observation.outcome)) || tool==='history') && hydrateTask(row).canBackgroundCheck
+      value.chatRequested = fallback ? {...asked,tool:'background',steps:history,checkedOriginal:true} : { ...asked, tool: blocked ? 'answer' : 'planning', steps: history }
+    }
+    if (tool === 'recover' || collaborationTools.includes(tool)) {
+      value.restartRequest = {id:randomUUID(), guard:turnGuard(hydrateTask(row)), kind:tool === 'recover' ? 'survey' : tool}
+      updateTaskRow.run(row.status,row.note,JSON.stringify(value),now,id)
+      return {tool}
+    }
+    if (tool === 'restart') {
+      const task = hydrateTask(row)
+      task.result = value
+      return proposeRestart(task, asked.text, asked.turnId)
+    }
+    if (tool === 'check') {
+      if (row.status !== 'awaiting_user' && hydrateTask(row).canBackgroundCheck) {
+        value.chatRequested={...asked,tool:'background'}
+        updateTaskRow.run(row.status,row.note,JSON.stringify(value),row.updated_at,id)
+        return {tool}
+      }
+      if (row.status !== 'awaiting_user') {
+        const task = hydrateTask(row)
+        task.result = value
+        return startConversationCheck(row, task)
+      }
+      if (runner.checkingReceipt(id)) return { error: '当前无法再次核对这条任务。' }
+      if (latest.videoId) {
+        if (value.checkpoint?.videoId && value.checkpoint.videoId !== latest.videoId) return { error: '链接与原任务登记的视频 ID 不一致。' }
+        value.receiptVideoId = latest.videoId
+      }
+      value.log = [...(value.log || []).slice(-19), { at: now, status: row.status, text: '已安排核对平台发布状态。' }]
+    }
+    updateTaskRow.run(row.status, row.note, JSON.stringify(value), value.chatRequested ? row.updated_at : now, id)
+    if (value.chatRequested) return { tool }
+    if (tool === 'check') return requestImmediateReceipt(getTaskRow.get(id))
+    if (tool === 'resume' || tool === 'uploaded') return resumeTask(id, {}, asked.text, tool)
+    return { error: '不支持这项操作。' }
+  })
+}
+
+function validTaskSnapshot(body) {
+  return ['id', 'status', 'updatedAt'].every(key => typeof body[key] === 'string' && body[key].trim()) &&
+    body.id === textField(body.id, 80)
+}
+
+function replyToTask(body, prepared, models) {
+  const row = getTaskRow.get(body.id)
+  if (!row) return { errorStatus: 404, error: '找不到这条发布任务。' }
+  if (row.status !== body.status || row.updated_at !== body.updatedAt) return { errorStatus: 409, error: '任务状态已变化，请核对最新记录后再发送。' }
+  const previous = JSON.parse(row.result_json)
+  const reply = body.reply.trim()
+  const hasInput = Boolean(prepared.summary.attachments.length || prepared.summary.referenceWorkTitle)
+  const mentions = validatedMentions(reply, body.mentions)
+  if (mentions.error) return { errorStatus: 400, error: mentions.error }
+  const stopped = mentions.ids.find(id => !botEnabled(id))
+  if (stopped) return { errorStatus: 409, error: botStoppedMessage(stopped) }
+  if (body.delegation !== undefined) {
+    if (body.mode || hasInput || body.restartId !== undefined || !body.mentions || body.restartProfileId !== undefined) return {errorStatus:400,error:'委派任务不能附带只读输入或其他确认。'}
+    const task = hydrateTask(row)
+    if (previous.chatRequested || previous.lookupOrigin || previous.receiptImmediate || runningIds().includes(row.id) || ['queued','running'].includes(row.status)) return {errorStatus:409,error:'任务正在执行。'}
+    const {tool,error} = validateDelegation(task,body,mentions.ids)
+    if (error || !task.allowedCollaborations.includes(tool)) return {errorStatus:400,error:error || '当前不可委派这项操作。'}
+    const at = messageTime()
+    previous.log = [...(previous.log || []).slice(-19),{at,status:row.status,text:`人工回复：${reply}`,readonly:true}]
+    previous.toolTurns = [...(previous.toolTurns || []).slice(-19),{at,tool,turnId:randomUUID()}]
+    previous.restartRequest = {id:randomUUID(),guard:turnGuard(task),kind:tool}
+    updateTaskRow.run(row.status,row.note,JSON.stringify(previous),at,row.id)
+    return {action:'confirm'}
+  }
+  const readonly = body.mode === 'readonly' || hasInput || mentions.ids.length > 0
+  if (!readonly && !body.restartId && /^(?:请|帮我)?(?:先别发了|先别发布了|别发了|先停一下|停下|暂停|停止|取消本轮)(?:当前任务|本轮|任务|发布|一下)?[。！!]*$/.test(reply)) {
+    if (runner.stopTurn(row.id, reply)) return { action: 'pause' }
+    return { errorStatus: 409, error: '当前没有正在执行的操作。' }
+  }
+  if (runner.checkingBackground?.(row.id) || previous.chatRequested || previous.lookupOrigin || row.status === 'running') return { errorStatus: 409, error: 'Bot 正在执行，可先暂停本轮。' }
+  function queueAnswer(turn) {
+    if (body.thinking || prepared.input.hasImages) {
+      if (!models) return { needsModels: true }
+      const model = previous.model ? models.models.find(m => m.provider === previous.model.provider && m.id === previous.model.id) : models.defaultModel
+      if (body.thinking && !model?.reasoning) return { errorStatus: 400, error: '当前模型不支持设置思考强度。' }
+      if (prepared.input.hasImages && !model?.images) return { errorStatus: 400, error: '当前模型不支持图片附件。' }
+      if (body.thinking) turn.thinking = body.thinking
+    }
+    return { action: 'chat', ...recordTaskChat(row, previous, reply, true, turn, hasInput && prepared.summary) }
+  }
+  if (readonly && body.restartId !== undefined) return { errorStatus: 400, error: '只读消息不能确认重启。' }
+  if (readonly) {
+    if (row.status === 'running' || runner.checkingReceipt(row.id)) return { errorStatus: 409, error: '任务正在执行，请稍后再发送。' }
+    return queueAnswer({ tool: 'answer', mode: 'readonly', ...(mentions.ids.length && { mentions: mentions.ids }), ...(hasInput && { inputId: randomUUID() }) })
+  }
+  if (body.restartId !== undefined || ((previous.restartRequest || previous.uploadObservation) && /^(?:取消重启|确认首次上传|确认继续原页|确认重新准备|确认用最新素材继续|确认核对)$/.test(reply))) {
+    return confirmRestart(row, body, reply)
+  }
+  const intent = explicitTaskAction(reply)
+  if (['failed', 'awaiting_login', 'cancelled'].includes(row.status) &&
+      /^(?:请|帮我|请帮我)?(?:重新(?:进行)?发布|重启(?:发布)?(?:任务)?|重新启动(?:发布)?任务|重新准备发布|重试|重新准备|再试一次)[吧。！!]*$/.test(reply)) {
+    return proposeRestart(hydrateTask(row), reply)
+  }
+  const paused = ['awaiting_login', 'failed'].includes(row.status)
+  if (paused && ['resume','confirmed','uploaded'].includes(intent) && previous.backgroundCheck &&
+      (['login','mismatch','pending','scheduled','published'].includes(previous.backgroundCheck.outcome) ||
+       previous.uploadObservation?.missing && !previous.backgroundCheck.candidateId)) {
+    const task=hydrateTask(row)
+    if(task.canBackgroundCheck) return queueAnswer({tool:'background',guard:turnGuard(task),turnId:randomUUID()})
+  }
+  if (paused && ['resume','uploaded'].includes(intent) && hydrateTask(row).canSurvey && !previous.recoveryDraftOnly) return proposeRestart(hydrateTask(row), reply)
+  if (paused && (intent === 'uploaded' || intent === 'resume' || intent === 'refresh' || (row.status === 'awaiting_login' && intent === 'confirmed'))) {
+    return { action: 'resume', ...resumeTask(row.id, { refreshMaterials: intent === 'refresh' }, reply) }
+  }
+  if (paused && (intent==='check' || intent==='published' || ['进行核对','核对一下'].includes(reply))) {
+    const task=hydrateTask(row)
+    if (task.canBackgroundCheck && (intent!=='published' || !task.canCheckPublished)) return queueAnswer({tool:'background',guard:turnGuard(task),turnId:randomUUID()})
+  }
+  if (paused && (intent === 'check' || intent === 'published' && !hydrateTask(row).canCheckPublished)) {
+    return startConversationCheck(row, hydrateTask(row), reply)
+  }
+  const linkedId = row.platform === 'youtube' && row.status === 'awaiting_user' && youtubeReplyId(reply)
+  if (linkedId && runner.checkingReceipt(row.id)) return { errorStatus: 409, error: '正在核对上一条记录，请在本次核对结束后发送链接。' }
+  if (linkedId && previous.checkpoint?.videoId && previous.checkpoint.videoId !== linkedId) return { errorStatus: 409, error: '链接与原任务登记的视频 ID 不一致。' }
+  if (linkedId || (row.status === 'awaiting_user' && ['published', 'check', 'resume'].includes(intent)) || (paused && intent === 'published')) {
+    const result = paused ? recoverInterruptedReceipt(row) : requestImmediateReceipt(row, intent === 'published')
+    if (result.error) return result
+    const updated = getTaskRow.get(row.id), value = JSON.parse(updated.result_json), now = messageTime()
+    if (linkedId) value.receiptVideoId = linkedId
+    value.userReply = reply; value.userReplyAt = now
+    value.log = [...(value.log || []), { at: now, status: updated.status, text: `人工回复：${reply}` }]
+    updateTaskRow.run(updated.status, updated.note, JSON.stringify(value), now, row.id)
+    return { action: 'check' }
+  }
+  const retry = ['failed', 'cancelled'].includes(row.status) && intent === 'retry'
+  if (retry && (validSavedPage(previous) || previous.checkpoint)) return { errorStatus: 409, error: '原任务保留了发布页面或上传记录，请先核对原页，避免重复上传。' }
+  if (retry) return { action: 'retry', ...retryTask(row, { reply, dispatch: true }, true) }
+  const task = hydrateTask(row)
+  const eligible = taskPlan(task, reply).tools.length > 1 && !previous.receiptImmediate
+  const turn = eligible ? { tool: 'planning', guard: turnGuard(task), turnId: randomUUID() } : { tool: 'answer' }
+  return queueAnswer(turn)
 }
 
 function watchPublication(workId, platform, model, { immediate = false, manualPublished = false, accountSelection } = {}) {
@@ -836,13 +1580,27 @@ function watchPublication(workId, platform, model, { immediate = false, manualPu
   }
   const [existing] = activeTasksForChannel.all(workId, platform)
   if (existing) {
-    if (immediate && existing.status === 'awaiting_user') return requestImmediateReceipt(existing, manualPublished)
+    if (immediate && existing.status === 'awaiting_user') return requestImmediateReceipt(existing, manualPublished && !JSON.parse(existing.result_json).schedule)
+    if (immediate && existing.status === 'awaiting_login') {
+      const task = hydrateTask(existing, snap)
+      if (task.canCheckPublished && manualPublished) return recoverInterruptedReceipt(existing)
+      if (task.canBackgroundCheck && !task.result.chatRequested && !task.result.restartRequest && !runningIds().includes(existing.id)) {
+        const at = messageTime()
+        updateTaskRow.run(existing.status, existing.note, JSON.stringify({ ...JSON.parse(existing.result_json),
+          chatRequested: { tool: 'background', turnId: randomUUID(), at, guard: turnGuard(task), source: 'detail' }
+        }), at, existing.id)
+        return { taskId: existing.id, watching: true }
+      }
+      const reason = task.result.waitReason === 'upload' ? '原任务待确认上传' : '原任务已暂停'
+      return { errorStatus: 409, error: `${reason}，${!task.result.accountBinding ? '未固定发布账号和登录环境' : '当前无法启动只读核对'}，请在发布 Bot 查看原任务。` }
+    }
     const watching = existing.status === 'awaiting_user' && JSON.parse(existing.result_json).autoStart === true
     return { taskId: existing.id, status: existing.status, watching,
       message: watching ? '已在自动核对发布回执。' : `已有活动任务（${agentTaskStates[existing.status]}），尚未启动自动核对。` }
   }
 
   const details = publishDetails(workId, platform, snap)
+  if (!details || isWritten(details.contentType)) return { errorStatus:409, error:'请在对应类型的原任务中核对，不得按视频新建图文核对任务。' }
   if (details.materialError) return { errorStatus: 409, error: details.materialError }
   const accounts = new Set()
   function collectAccounts(source) {
@@ -892,12 +1650,14 @@ function saveTaskUpdate(row, status, body, receipt, verified = false, preparatio
     ...(body.screenshotPath ? { screenshotPath: textField(body.screenshotPath, 400) } : {}),
     ...(receipt ? { receipt, receiptUrl: receipt.url } : {}),
   }
+  if (status === 'done') delete result.lookupOrigin
   const note = typeof body.note === 'string' ? textField(body.note, 500) : row.note
   updateTaskRow.run(status, note, JSON.stringify(result), now, row.id)
 }
 
 function handoffMinute(task) {
-  const { handedOffAt, log } = JSON.parse(task.result_json)
+  const { handedOffAt, log, lookupOrigin } = JSON.parse(task.result_json)
+  if (lookupOrigin) return task.created_at.slice(0, 16).replace(' ', 'T')
   // Older tasks recorded the transition in the log. Later notes can advance updated_at.
   const handoffLog = Array.isArray(log) ? log[log.findLastIndex(entry => entry.status !== 'awaiting_user') + 1] : null
   const at = handedOffAt || handoffLog?.at || task.updated_at
@@ -909,10 +1669,43 @@ function handoffMinute(task) {
   return at.slice(0, 16).replace(' ', 'T')
 }
 
+function lookupStillMatches(saved,row,draft) {
+  const b=saved.accountBinding, current=b && accountBindings.get(b.id)
+  return current && current.revision===b.revision && current.profileId===b.profileId && current.nativeId===b.nativeId &&
+    latestTaskForChannel.get(row.work_id,row.platform)?.id===row.id && draft.materialKey===saved.preparationKey && !draft.blocked
+}
+
 function recordReceipt(workId, platformId, receiptBody, task, update = {}, verified = false) {
-  const draft = publishDetails(workId, platformId)
+  const saved = task && JSON.parse(task.result_json)
+  const draft = publishDetails(workId, platformId, undefined, saved)
   if (!draft) return { errorStatus: 404, error: '找不到该作品或发布平台。' }
   const { channel, platform } = draft
+  if (!task && channel.status === 'booked') return { errorStatus:409, error:blockedPublish.booked }
+  const isImage = isWritten(saved?.contentType)
+  const nativeWorkId = receiptBody?.platformWorkId || receiptBody?.videoId || receiptBody?.nativeId
+  if (verified && draft.requiresVideoProof && !(platformId==='youtube' && receiptBody?.videoId && receiptBody?.channelId) && (receiptBody?.contentType !== 'video' || !nativeWorkId)) {
+    return {errorStatus:409,error:'该平台有多种内容，请核实原生视频类型和作品 ID。'}
+  }
+  if (verified && nativeWorkId) {
+    if (typeof nativeWorkId !== 'string' || !/^[\w:-]{1,128}$/.test(nativeWorkId)) return {errorStatus:409,error:'平台作品 ID 无效。'}
+    const collision = listPlans.all().map(row=>JSON.parse(row.payload)).some(p=>p.workId===workId && p.platform!==platformId &&
+      basePlatform(p.platform)===basePlatform(platformId) && p.platformWorkId===nativeWorkId)
+    if (collision) return {errorStatus:409,error:'该作品 ID 已用于同平台的其他内容类型。'}
+  }
+  if (isImage) {
+    if (!verified || !saved.accountBinding || !saved.imageReadback || contentKind(platformId) !== saved.contentType) return { errorStatus:409, error:'图文回执须由已核对素材的原账号任务验证。' }
+    const problem = platformId === 'wechat__image_set' ? imageReceiptProblem(saved, receiptBody) : contentReceiptProblem(saved, receiptBody, platformId)
+    if (problem) return { errorStatus:409, error:problem }
+    if (channel.platformWorkId && String(channel.platformWorkId) !== receiptBody.platformWorkId) return {errorStatus:409,error:'该类型已有不同作品的回执。'}
+  } else if (isWritten(receiptBody?.contentType) || receiptBody?.imageProof || isWritten(draft.contentType) ||
+      (!task && platformId === 'wechat' && activeTasksForChannel.all(workId, platformId).some(item => JSON.parse(item.result_json).imageSet))) {
+    return { errorStatus:409, error:'不同内容类型的回执不能混用，请在原任务中核对。' }
+  }
+  const scheduled = (task ? [task] : activeTasksForChannel.all(workId, platformId)).map(row => JSON.parse(row.result_json).schedule).find(Boolean)
+  if (scheduled && (!verified || receiptBody?.status !== 'published' || !(scheduleTime(scheduled.at) <= Date.now()) ||
+      !(scheduleTime(receiptBody.submittedAt) >= scheduleTime(scheduled.at)))) {
+    return { errorStatus: 409, error: '定时记录不能作为发布回执，请到点后核对实际公开状态和平台发布时间。' }
+  }
   if (!verified && ((!task && activeTasksForChannel.all(workId, platformId).some(row => JSON.parse(row.result_json).accountProtocol != null)) || (task && JSON.parse(task.result_json).accountProtocol != null))) {
     return { errorStatus: 409, error: '这条任务已指定账号环境，请通过原任务核对回执。' }
   }
@@ -927,7 +1720,11 @@ function recordReceipt(workId, platformId, receiptBody, task, update = {}, verif
   if ((verified && receiptBody.url != null && (typeof receiptBody.url !== 'string' || receiptBody.url.trim() !== url)) || (url && !validReceiptUrl(url, platform.id))) {
     return { errorStatus: invalid, error: `请填写${platform.name}的作品链接。` }
   }
-  const account = textField(receiptBody.account, 100)
+  const account = textField(receiptBody.account, 128)
+  if (!verified && account && ![channel.account, channel.configuredAccount].includes(account) &&
+      !accountsPayload().accounts.some(row => row.platform === basePlatform(platformId) && (row.account === account || row.canonical === account))) {
+    return { errorStatus: 400, error: '请选择该平台已有的账号。' }
+  }
   const evidence = textField(receiptBody.evidence, 600) || textField(update.message, 600)
   const submittedAt = textField(receiptBody.submittedAt, 20)
   const sameStatus = channel.status === status
@@ -943,8 +1740,16 @@ function recordReceipt(workId, platformId, receiptBody, task, update = {}, verif
     }
     const { expectedAccount, manualPublished, botBinding, checkpoint, accountBinding, accountProtocol } = JSON.parse(task.result_json)
     if (accountProtocol != null || accountBinding) {
-      const problem = receiptIdentityProblem(accountBinding, platformId, receiptBody.accountIdentity)
+      const problem = receiptIdentityProblem(accountBinding, basePlatform(platformId), receiptBody.accountIdentity)
       if (problem) return { errorStatus: 409, error: problem }
+    }
+    if (saved.schedule?.source==='platform_management' && saved.schedule.platformWorkId!==(receiptBody.nativeId || receiptBody.videoId || receiptBody.platformWorkId)) return {errorStatus:409,error:'平台作品编号与已核实的预约记录不一致。'}
+    if (saved.lookupOrigin && saved.backgroundCheck?.outcome==='published' && saved.backgroundCheck.candidateId &&
+        (status!=='published' || (receiptBody.nativeId || receiptBody.videoId || receiptBody.platformWorkId)!==saved.backgroundCheck.candidateId ||
+        !lookupStillMatches(saved,task,draft))) return {errorStatus:409,error:'作品编号、素材或账号与后台核对记录不符。'}
+    const candidate = platformId === 'youtube' && youtubeCandidate(JSON.parse(task.result_json))
+    if (candidate && (candidate !== receiptBody.videoId || candidate === 'conflict')) {
+      return { errorStatus: 409, error: '核对结果与用户提供的 YouTube 视频 ID 不一致。' }
     }
     if (botBinding && (receiptBody.channelId !== botBinding.channelId || !checkpoint?.videoId || receiptBody.videoId !== checkpoint.videoId)) {
       return { errorStatus: 409, error: '频道或作品 ID 与 Bot 登记的草稿不一致。' }
@@ -958,12 +1763,15 @@ function recordReceipt(workId, platformId, receiptBody, task, update = {}, verif
       return { errorStatus: 409, error: '平台显示的时间早于本次任务交还时间，请核对是否为同名旧作品。' }
     }
   }
-  if (((verified || sameStatus) && !boundReceipt && account && channel.account && account !== channel.account) ||
+  if (((verified || sameStatus) && !boundReceipt && account && channel.account &&
+      (verified ? account !== channel.account : resolveAccountAlias(platformId, account) !== resolveAccountAlias(platformId, channel.account))) ||
       (!sameStatus && (liveStates.includes(channel.status) || (verified && Object.hasOwn(blockedPublish, channel.status)))) ||
       (sameStatus && ((savedTime && submittedAt && savedTime !== submittedAt) || (url && channel.url && url !== channel.url)))) {
     return { errorStatus: 409, error: '该作品已有不同的发布记录。请到作品档案核对现有记录。' }
   }
   const receipt = {
+    ...(verified && !isImage && nativeWorkId && {platformWorkId:nativeWorkId}),
+    ...(isImage && { contentType:saved.contentType, platformWorkId:receiptBody.platformWorkId, imageProof:receiptBody.imageProof, materialKey:saved.imageSet.materialKey }),
     status, submittedAt: submittedAt || savedTime, account: account || channel.account || '',
     ...(verified && receiptBody.accountIdentity && { accountIdentity: receiptBody.accountIdentity }),
     url: url || ((!verified || sameStatus) && channel.url) || '', evidence: evidence || (sameStatus && channel.receiptEvidence) || '',
@@ -988,8 +1796,15 @@ function recordReceipt(workId, platformId, receiptBody, task, update = {}, verif
   if (needsPlan) {
     const plan = {
       workId, platform: platformId, status, url: receipt.url, account: receipt.account,
-      scheduledAt: channel.scheduledAt, note: channel.note, submittedAt: receipt.submittedAt.replace('T', ' '),
+      scheduledAt: scheduled?.at || channel.scheduledAt, note: channel.note, submittedAt: receipt.submittedAt.replace('T', ' '),
     }
+    if (!verified && !task) {
+      plan.source = 'manual'
+      plan.verified = false
+      if (receiptBody.reportedWorkId) plan.reportedWorkId = receiptBody.reportedWorkId
+    }
+    if (receipt.platformWorkId) plan.platformWorkId = receipt.platformWorkId
+    if (isImage) Object.assign(plan, { contentType:saved.contentType, platformWorkId:receipt.platformWorkId, materialKey:saved.imageSet.materialKey, imageTaskId:task.id })
     if (liveStates.includes(status)) plan.publishedAt = plan.submittedAt
     if (receipt.evidence) plan.receiptEvidence = receipt.evidence
     if (receipt.accountIdentity) plan.accountIdentity = receipt.accountIdentity
@@ -1028,7 +1843,7 @@ function saveUploadCheckpoint(row, body, token, result) {
   }
   const checkpoint = { channelId, taskSpaceId, pageLabel, ...(videoId && { videoId }) }
   const message = videoId ? '已登记 YouTube 草稿，正在填写发布页。' : '已记录上传页面，准备上传成片。'
-  updateTaskRow.run(row.status, row.note, JSON.stringify({ ...result, checkpoint, taskSpaceId, pageLabel, message }), nowBeijing(), row.id)
+  updateTaskRow.run(row.status, row.note, JSON.stringify({ ...result, checkpoint, taskSpaceId, pageLabel, message }), messageTime(), row.id)
   return {}
 }
 
@@ -1036,20 +1851,21 @@ async function taskSessionUpdateProblem(row, body, token) {
   if (!row) return ''
   const result = JSON.parse(row.result_json)
   if (!result.accountBinding && result.accountProtocol == null) return ''
-  if ((result.accountProtocol != null && result.accountProtocol !== 1) || !validAccountBinding(result.accountBinding, row.platform)) return '任务的账号环境记录不完整，不能继续。'
-  if (!body.receipt && !body.checkpoint && !body.pageCheckpoint && !['awaiting_user', 'awaiting_login'].includes(body.status)) return ''
-  if (!(body.receipt ? runner.ownsReceipt(row.id, token) : runner.owns(row.id, token))) return '本次任务已经结束或执行凭证已失效。'
+  if ((result.accountProtocol != null && result.accountProtocol !== 1) || !validAccountBinding(result.accountBinding, basePlatform(row.platform))) return '任务的账号环境记录不完整，不能继续。'
+  const proof = body.receipt || body.scheduleConfirmation
+  if (!proof && !body.checkpoint && !body.pageCheckpoint && !['awaiting_user', 'awaiting_login'].includes(body.status)) return ''
+  if (!(proof ? runner.ownsReceipt(row.id, token) : runner.owns(row.id, token))) return '本次任务已经结束或执行凭证已失效。'
   const spaceId = body.pageCheckpoint?.taskSpaceId ?? body.checkpoint?.taskSpaceId ?? body.taskSpaceId ?? result.taskSpaceId
   const pageLabel = body.pageCheckpoint?.pageLabel ?? body.checkpoint?.pageLabel ?? body.pageLabel ?? result.pageLabel
-  if (!body.receipt && (!validSavedPage(result) || spaceId !== result.taskSpaceId)) return '请使用本任务已登记的账号环境和原页面。'
-  if (body.receipt) {
-    const problem = receiptIdentityProblem(result.accountBinding, row.platform, body.receipt.accountIdentity)
+  if (!proof && (!validSavedPage(result) || spaceId !== result.taskSpaceId)) return '请使用本任务已登记的账号环境和原页面。'
+  if (proof) {
+    const problem = receiptIdentityProblem(result.accountBinding, basePlatform(row.platform), proof.accountIdentity)
     if (problem) return problem
   }
   const spaceOnly = body.status === 'awaiting_login'
-  const info = await readBrowserSession({ action: spaceOnly ? 'space' : 'inspect', platform: row.platform,
+  const info = await readBrowserSession({ action: spaceOnly ? 'space' : 'inspect', platform: basePlatform(row.platform),
     profileId: result.accountBinding.profileId, expected: result.accountBinding,
-    ...(!body.receipt && spaceId && { taskSpaceId: spaceId, pageLabel }),
+    ...(!proof && spaceId && { taskSpaceId: spaceId, pageLabel }),
   }).catch(() => null)
   if (info?.status !== 'ok') return browserSessionProblem(info)
   if (info.profileId !== result.accountBinding.profileId) return '原页面所属登录环境与任务不一致。'
@@ -1067,7 +1883,42 @@ function saveAccountPageCheckpoint(row, body, token, result) {
   }
   const pageCheckpoint = { taskSpaceId: page.taskSpaceId, pageLabel: page.pageLabel }
   const message = '已核对目标账号，原上传页面已登记。'
-  updateTaskRow.run(row.status, row.note, JSON.stringify({ ...result, ...pageCheckpoint, pageCheckpoint, message }), nowBeijing(), row.id)
+  updateTaskRow.run(row.status, row.note, JSON.stringify({ ...result, ...pageCheckpoint, pageCheckpoint, message }), messageTime(), row.id)
+  return {}
+}
+
+// A scheduled entry is evidence of acceptance only. Never close the original task or
+// produce a publication receipt until the public work and actual release time are verified.
+function confirmPlatformSchedule(row, body, result, verified) {
+  const proof = body.scheduleConfirmation
+  const { schedule, accountBinding, expectedAccount, botBinding, checkpoint } = result
+  const reject = error => ({ errorStatus: 409, error })
+  if (!verified || row.status !== 'awaiting_user' || body.status !== row.status || schedule?.state !== 'filled' ||
+      result.lookupOrigin || !proof || typeof proof !== 'object' || Array.isArray(proof) ||
+      Object.keys(body).some(k => !['id','status','scheduleConfirmation'].includes(k)) ||
+      Object.keys(proof).some(k => !['at','account','accountIdentity','evidence','videoId','channelId'].includes(k))) {
+    return reject('仅允许原定时任务的只读核对进程登记平台定时。')
+  }
+  const due = scheduleTime(schedule.at)
+  if (proof.at !== schedule.at || schedule.readback !== proof.at || !(due > Date.now())) return reject('平台定时时间与任务不符或已到期，请核对实际发布状态。')
+  const account = textField(proof.account, 128), evidence = textField(proof.evidence, 600)
+  if (!account || !evidence || account !== proof.account || evidence !== proof.evidence) return reject('请提供实际平台账号和定时记录证据。')
+  if (accountBinding) {
+    const problem = receiptIdentityProblem(accountBinding, basePlatform(row.platform), proof.accountIdentity)
+    if (problem) return reject(problem)
+  } else if (!expectedAccount || resolveAccountAlias(row.platform, account) !== resolveAccountAlias(row.platform, expectedAccount)) {
+    return reject('定时记录与任务的目标账号不一致。')
+  }
+  if (botBinding && (proof.channelId !== botBinding.channelId || !checkpoint?.videoId || proof.videoId !== checkpoint.videoId)) return reject('定时记录与本次频道或作品 ID 不一致。')
+  const now = messageTime()
+  result.schedule = { ...schedule, state: 'confirmed', account, evidence, confirmedAt: now,
+    ...(accountBinding && { accountIdentity: proof.accountIdentity }) }
+  result.receiptNextCheckAt = due
+  result.receiptAttempts = 0
+  delete result.receiptImmediate
+  result.message = `平台已确认定时发布 · ${schedule.at.replace('T', ' ')}（北京时间）`
+  result.log = [...(result.log || []).slice(-19), { at: now, status: row.status, text: result.message }]
+  updateTaskRow.run(row.status, row.note, JSON.stringify(result), now, row.id)
   return {}
 }
 
@@ -1075,12 +1926,37 @@ function updateAgentTask(id, body, token) {
   const row = getTaskRow.get(id)
   if (!row) return { errorStatus: token == null ? 404 : 409, error: '找不到这个 Agent 任务。' }
   const result = JSON.parse(row.result_json)
+  // A preparation worker can report progress only. This never accepts a booking or a receipt.
+  if (Object.hasOwn(body, 'schedulePhase')) {
+    const phase = body.schedulePhase
+    if (!token || !runner.owns(id, token) || row.status !== 'running' || row.mode !== 'prepare' ||
+        result.schedule?.state !== 'requested' || !['uploading', 'setting'].includes(phase) ||
+        Object.keys(body).some(key => !['id','schedulePhase'].includes(key)) ||
+        (result.schedulePhase === 'setting' && phase === 'uploading')) {
+      return { errorStatus:409, error:'当前任务不能登记此定时准备进度。' }
+    }
+    if (phase !== result.schedulePhase) saveTaskUpdate(row, row.status, { message:scheduleLabels[phase] }, null, false, { schedulePhase:phase })
+    return {}
+  }
   if (Object.hasOwn(body, 'pageCheckpoint')) return saveAccountPageCheckpoint(row, body, token, result)
   if (Object.hasOwn(body, 'checkpoint')) return saveUploadCheckpoint(row, body, token, result)
   let nextStatus = textField(body.status, 30) || row.status
   const automatic = result.autoStart === true
-  if ((result.accountProtocol != null || result.accountBinding) && ((result.accountProtocol != null && result.accountProtocol !== 1) || !validAccountBinding(result.accountBinding, row.platform))) return { errorStatus: 409, error: '任务的账号环境记录不完整，不能继续。' }
+  if (nextStatus === 'running' && row.status === 'queued' && !automatic && runner.conflictsWithWorker?.(row)) {
+    return { errorStatus:409, error:'账号或页面正在由其他任务使用。' }
+  }
+  if (body.taskSpaceId && runner.spaceTaken?.(id, body.taskSpaceId)) {
+    return { errorStatus:409, error:'浏览器空间正在由其他任务使用。' }
+  }
+  if ((result.accountProtocol != null || result.accountBinding) && ((result.accountProtocol != null && result.accountProtocol !== 1) || !validAccountBinding(result.accountBinding, basePlatform(row.platform)))) return { errorStatus: 409, error: '任务的账号环境记录不完整，不能继续。' }
   const verified = token != null && runner.ownsReceipt(id, token)
+  if (Object.hasOwn(body, 'scheduleConfirmation')) return confirmPlatformSchedule(row, body, result, verified)
+  if (isWritten(result.contentType) && nextStatus === 'done' && (!verified || !body.receipt)) return {errorStatus:409,error:'请先核对原任务的图文发布回执。'}
+  if (!isWritten(result.contentType) && body.imageReadback) return {errorStatus:409,error:'视频任务不可登记图片组。'}
+  if (result.schedule && nextStatus === 'done' && !body.receipt) return { errorStatus: 409, error: '定时任务必须核实实际发布回执后才能完成。' }
+  if (result.schedule?.state === 'confirmed' && row.status === 'awaiting_user' && nextStatus === 'cancelled') {
+    return { errorStatus: 409, error: '平台已接受定时，请先在平台处理定时记录。停止本地核对不会取消平台发布。' }
+  }
   if (verified) {
     if (row.status !== 'awaiting_user' || nextStatus !== 'done' || !body.receipt ||
         Object.keys(body).some(key => !['id', 'status', 'receipt', 'message'].includes(key))) {
@@ -1111,6 +1987,48 @@ function updateAgentTask(id, body, token) {
     return { errorStatus: 409, error: '任务已由其他执行者接单或已结束，请刷新队列。' }
   }
   const preparation = {}
+  if (isWritten(result.contentType) && nextStatus === 'awaiting_user') {
+    if (row.status !== 'running' || !result.accountBinding || !result.pageCheckpoint ||
+        result.pageCheckpoint.pageLabel !== (body.pageLabel ?? result.pageLabel) || result.pageCheckpoint.taskSpaceId !== result.taskSpaceId) {
+      return {errorStatus:409,error:'请先核对原生图片编辑页和账号，登记原页后再交还。'}
+    }
+    const issue = row.platform === 'wechat__image_set' ? imageReadbackProblem(result, body.imageReadback) : contentReadbackProblem(result,body.imageReadback,row.platform)
+    if (issue) return {errorStatus:409,error:issue}
+    preparation.imageReadback = body.imageReadback
+    body = { ...body, message:`已回读${result.contentType === 'article' ? '文章' : `图片组 ${result.imageSet.images.length} 张`}、标题、正文和声明，等待你在平台提交。` }
+  }
+  if (nextStatus === 'awaiting_login' && body.waitReason === 'images') {
+    if (!isWritten(result.contentType) || !validSavedPage(body)) return {errorStatus:409,error:'图片核对必须保留原任务页面。'}
+    preparation.waitReason = 'images'
+  }
+  if (result.schedule && nextStatus === 'awaiting_user' && row.status !== nextStatus) {
+    if (row.status !== 'running' || body.scheduleReadback !== result.schedule.at || !(scheduleTime(result.schedule.at) > Date.now())) {
+      return { errorStatus: 409, error: '请核对平台定时设置，回读的北京时间须与任务一致且尚未到期。' }
+    }
+    const observed = textField(body.scheduleAccount, 128)
+    const expected = result.accountBinding?.account || result.expectedAccount || result.botBinding?.account
+    if (!expected && !observed) return { errorStatus: 409, error: '请回读并记录当前平台账号后再交还定时页面。' }
+    if (!result.accountBinding && expected && observed && resolveAccountAlias(row.platform, expected) !== resolveAccountAlias(row.platform, observed)) {
+      return { errorStatus: 409, error: '定时页面账号与任务指定的账号不一致。' }
+    }
+    preparation.expectedAccount = expected || observed
+    preparation.autoStart = true
+    preparation.schedule = { ...result.schedule, readback: body.scheduleReadback, state: 'filled' }
+    body = { ...body, message: `已核对平台时间 ${body.scheduleReadback.replace('T', ' ')}（北京时间），等待你在平台提交定时。` }
+  }
+  if (nextStatus === 'awaiting_login' && body.waitReason === 'schedule') {
+    if (!result.schedule || result.schedule.state !== 'requested' || !validSavedPage(body)) {
+      return { errorStatus: 409, error: '请保留当前定时任务的原发布页面。' }
+    }
+    preparation.waitReason = 'schedule'
+  }
+  if (nextStatus === 'awaiting_login' && body.waitReason === 'upload') {
+    if (!result.resumeAfterLogin || result.checkpoint || !validSavedPage(result) ||
+        body.taskSpaceId !== result.taskSpaceId || body.pageLabel !== result.pageLabel) {
+      return { errorStatus: 409, error: '等待上传确认必须保留原任务的上传页。' }
+    }
+    preparation.waitReason = 'upload'
+  }
   if (row.status === 'running' && nextStatus === 'failed' && !result.checkpoint) preparation.interruption = 'content_failure'
   if (result.botBinding && row.status === 'running' && nextStatus === 'awaiting_user') {
     const checkpoint = result.checkpoint
@@ -1127,8 +2045,12 @@ function updateAgentTask(id, body, token) {
     body = { ...body, taskSpaceId: result.checkpoint.taskSpaceId, pageLabel: result.checkpoint.pageLabel }
   }
   if (nextStatus === 'running' || (row.mode === 'prepare' && nextStatus === 'awaiting_user')) {
-    const details = publishDetails(row.work_id, row.platform)
+    const details = publishDetails(row.work_id, row.platform, undefined, JSON.parse(row.result_json))
     if (!details || details.materialError) return { errorStatus: 409, error: details?.materialError || '找不到该作品或平台。' }
+    if (isWritten(result.contentType)) {
+      const issue = imageFilesProblem(details)
+      if (issue || result.imageSet?.materialKey !== details.materialKey) return {errorStatus:409,error:issue || changedImages}
+    }
     if (nextStatus === 'running') preparation.preparationKey = details.materialKey
     else {
       const { preparationKey } = JSON.parse(row.result_json)
@@ -1166,25 +2088,260 @@ function validReceiptUrl(value, platform) {
 
 const bootId = randomUUID()
 const changes = db.prepare('SELECT total_changes() AS n')
-const queueVersion = () => `${bootId}-${changes.get().n}`
+const queueVersion = () => `${bootId}-${changes.get().n}-${botRuntimes?.revision() ?? 0}`
+const chatUpdates = new EventEmitter().setMaxListeners(0)
+const runtimeStreams = new Set()
+const runningIds = () => runner.activeTaskIds?.() ?? [runner.activeTaskId()].filter(Boolean)
+// Only the latest, unchanged task with its original verified binding may open a survey space.
+function backgroundPlan(snapshot) {
+  const row=getTaskRow.get(snapshot.id)
+  if (!row || row.result_json!==snapshot.result_json || !botEnabled(piBotId) || !['failed','awaiting_login'].includes(row.status)) return null
+  const task=hydrateTask(row), r=task.result, request=r.chatRequested
+  if (!task.canBackgroundCheck || r.restartRequest || (request && (request.tool!=='background' || request.mode==='readonly' ||
+      request.inputId || request.mentions?.length || request.guard!==turnGuard(task) || request.at!==row.updated_at))) return null
+  return surveyJob(task,accountBindings.get(r.accountBinding.id))
+}
+function completeBackground(snapshot,input,output) {
+  if (!input) return false
+  return transaction(()=>{
+    const fresh=backgroundPlan(snapshot)
+    if (!fresh || JSON.stringify(fresh)!==JSON.stringify(input)) return false
+    const row=getTaskRow.get(snapshot.id), r=JSON.parse(row.result_json), now=messageTime(), asked=r.chatRequested
+    const original=output?.original
+    if(original) {
+      if(['ready','progress','processing'].includes(r.uploadObservation?.outcome)) r.priorUploadEvidence=r.uploadObservation
+      r.uploadObservation={at:now,...readTaskStep(hydrateTask(row),'inspect',original),...(original.missing===true && {missing:true})}
+    }
+    let result=summarizeSurvey(input,output,r.backgroundCheck,now,Date.now())
+    if(['ready','progress','processing','mismatch'].includes(original?.outcome)) {
+      const retry=['progress','processing'].includes(original.outcome)
+      result={at:now,outcome:original.outcome,detail:r.uploadObservation.detail,coverage:{},nextAt:retry?Date.now()+90000:0}
+    }
+    const changed=r.backgroundCheck?.outcome!==result.outcome || r.backgroundCheck?.detail!==result.detail ||
+      JSON.stringify(r.backgroundCheck?.coverage)!==JSON.stringify(result.coverage)
+    r.backgroundCheck=result
+    delete r.backgroundStopped
+    delete r.chatRequested
+    if(changed || asked) {
+      goals.record(row.id,'background',result.detail,now)
+      r.backgroundHistory=[...(r.backgroundHistory||[]).slice(-19),result]
+    }
+    if (r.schedule?.state==='requested' && verifiedBooking(input,output,result,Date.now()) &&
+        (!r.botBinding || r.checkpoint?.videoId===result.candidateId)) {
+      const {nativeType,nativeId,profileId}=r.accountBinding
+      r.schedule={...r.schedule,state:'confirmed',account:input.account,confirmedAt:now,source:'platform_management',
+        platformWorkId:result.candidateId,accountIdentity:{nativeType,nativeId,profileId},
+        evidence:`平台管理页已预约，作品 ${result.candidateId} 的账号、标题、正文和定时目标一致。`}
+      r.receiptNextCheckAt=scheduleTime(input.at)
+      r.receiptAttempts=0
+      r.preparedMaterials=hydrateTask(row).details.materials
+      delete r.waitReason
+      delete r.backgroundCheck
+      r.message=`平台已确认定时发布 · ${input.at.replace('T',' ')}（北京时间）`
+      r.log=[...(r.log||[]).slice(-19),{at:now,status:'awaiting_user',text:r.message}]
+      updateTaskRow.run('awaiting_user',row.note,JSON.stringify(r),now,row.id)
+      return true
+    }
+    // Only the existing receipt worker can verify publication and write a receipt.
+    if(result.outcome==='published' && result.candidateId && (!r.schedule || scheduleTime(r.schedule.at)<=Date.now()) &&
+        (!r.checkpoint?.videoId || result.candidateId===r.checkpoint.videoId)) {
+      const task=hydrateTask(row)
+      task.result=r
+      const lookup=startConversationCheck(row,task)
+      if(lookup.action==='check') return true
+    }
+    if(asked && asked.source !== 'detail') {
+      const step={tool:'background',outcome:result.outcome,detail:result.detail}
+      r.toolTurns=[...(r.toolTurns||[]).slice(-19),{...step,at:now,turnId:asked.turnId}]
+      r.chatRequested={...asked,tool:'answer',steps:[...(asked.steps||[]),step]}
+    }
+    updateTaskRow.run(row.status,row.note,JSON.stringify(r),changed||asked?now:row.updated_at,row.id)
+    return true
+  })
+}
 const runner = createAgentRunner({
-  db, workspace, now: nowBeijing, publishDetails, address: () => `http://${host}:${server.address().port}`,
+  background: {plan:backgroundPlan,complete:completeBackground},
+  concurrency: publishLimit.get().concurrency,
+  planTurn, commitTurn, mentionEnabled: botEnabled,
+  mentionContext: (mentionId, workId) => mentionContext(mentionId, workId),
+  onChatChange: id => chatUpdates.emit(id),
+  db, workspace, now: nowBeijing, messageTime, publishDetails, address: () => `http://${host}:${server.address().port}`,
   commitReceipt(id, token, receipt) {
     const result = transaction(() => updateAgentTask(id, { id, status: 'done', receipt }, token))
     for (const item of result.closedSpaces ?? []) cleanupTaskSpaces({ spaceId: item.spaceId })
     return result.error
   },
 })
+const workReviews = createWorkReviews({ db, workspace, catalog: catalogPayload, ownershipEvidence: rawCommentSnapshots })
+function botWorkerCount(id) {
+  if (id === 'pi-local') return runningIds().length + (runner.stoppingCount?.() || 0)
+  if (id === 'local-quality') return qualityRuns.size
+  if (id === 'local-repair') return repairRuns.size
+  if (id === 'local-review') return workReviews.active()
+  return 0
+}
+function runtimeSnapshot(id) {
+  const runtime = botRuntimes?.get(id)
+  return runtime && { ...runtime, runtimeEpoch: bootId, runtimeRevision: botRuntimes.revision(), enabled: botEnabled(id), workerActiveCount: botWorkerCount(id) }
+}
+function conversationLink(value, platform) {
+  if (!isWebLink(value)) return undefined
+  const url = new URL(value)
+  if (url.username || url.password) return undefined
+  const video = url.searchParams.get('v')
+  url.search = ''; url.hash = ''
+  if (platform === 'youtube' && url.pathname === '/watch') {
+    if (!/^[\w-]{11}$/.test(video || '')) return undefined
+    url.searchParams.set('v', video)
+  }
+  return url.href
+}
+// Only the selected work can supply role facts. Never import another Bot's private transcript.
+function mentionContext(mentionId, workId) {
+  if (!workId || !catalog().data.works.some(work => work.id === workId)) return { work: null }
+  const context = botConversationContext(mentionId, { workId })
+  if (context.tasks) context.tasks = context.tasks.slice(0, 5).map(task => ({ platform: task.platform, status: task.status,
+    updatedAt: task.updatedAt, summary: task.report?.summary, review: task.review?.decision,
+    receipt: task.receipt && { status: task.receipt.status, submittedAt: task.receipt.submittedAt }, latestCheck: task.latestCheck?.outcome }))
+  // Retain valid structured evidence when a large review exceeds the context budget.
+  if (Buffer.byteLength(JSON.stringify(context)) > 64000) return { work: context.work, coverage: '本作品数据过多，未提供明细，不得推测。' }
+  return context
+}
+function botConversationContext(id, { workId, reviewSeries, handoffId, mentionId } = {}) {
+  if (mentionId) {
+    if (!botEnabled(mentionId)) throw Object.assign(new Error(botStoppedMessage(mentionId)), { status: 409 })
+    const context = mentionContext(mentionId, workId)
+    if (handoffId) {
+      const source = botConversationContext(id, { workId, handoffId })
+      const { platform, status, report, review } = source.tasks[0]
+      context.currentTask = { platform, status, summary: report?.summary, review: review?.decision, publication: source.publication }
+    }
+    return context
+  }
+  const snap = catalogPayload()
+  const work = workId ? snap.works.find(item => item.id === workId) : null
+  if (workId && !work) { const error = new Error('找不到这件作品。'); error.status = 404; throw error }
+  const context = { work: work ? { id: work.id, title: work.title, series: work.series } : null }
+  if (handoffId) {
+    const task = handoffs.get(handoffId)
+    if (!task || task.botId !== id || task.workId !== workId) throw Object.assign(new Error('交接任务已变更。'), { status: 409 })
+    const { platform, status, report, result, review, updatedAt } = task
+    context.tasks = [{ id: handoffId, workId, platform, status, report, result, review, updatedAt }]
+    const channel = platform && work.channels?.[platform]
+    context.publication = channel ? { platform, status: channel.status, publishedAt: channel.publishedAt,
+      url: conversationLink(channel.url, platform) } : null
+    return context
+  }
+  if (id === 'pi-local') context.tasks = listTaskRows.all().filter(row => !workId || row.work_id === workId).slice(0, 20).map(row => {
+    const result = JSON.parse(row.result_json)
+    return { id: row.id, workId: row.work_id, platform: row.platform, status: row.status, updatedAt: row.updated_at,
+      message: result.message, receipt: result.receipt, latestCheck: result.receiptChecks?.at(-1) }
+  })
+  else if (id === 'local-quality' || id === 'local-repair') context.tasks = handoffs.listAll()
+    .filter(task => task.botId === id && (!workId || task.workId === workId)).slice(0, 20)
+    .map(task => ({ id: task.id, workId: task.workId, platform: task.platform, status: task.status, report: task.report, result: task.result, review: task.review }))
+  else if (id === 'local-review' && reviewSeries) context.data = seriesChatData(snap, reviewSeries)
+  else if (id === 'local-review' && workId) {
+    context.data = reviewChatData(db, snap, workId, rawCommentSnapshots())
+    context.reports = workReviews.list(workId).body.reviews.slice(0, 2).map(task => ({ id: task.id, status: task.status, report: task.report, createdAt: task.createdAt }))
+    while (context.reports.length && Buffer.byteLength(JSON.stringify(context)) > 124000) context.reports.pop()
+  }
+  return context
+}
+botRuntimes = createBotRuntimes({ db, workspace, directory: join(dirname(database), 'bot-runtime'), contextFor: botConversationContext })
+function abandonToolTurns(detail) {
+  for (const row of db.prepare(`SELECT id, result_json FROM agent_tasks WHERE json_extract(result_json, '$.chatRequested.tool') IN ('planning', 'inspect', 'account', 'survey', 'background') OR json_type(result_json, '$.chatRequested.mentions') = 'array'`).all()) {
+    const value = JSON.parse(row.result_json)
+    delete value.chatRequested
+    delete value.chatDraft
+    value.chatErrors = [...(value.chatErrors || []).slice(-5), { at: messageTime(), reason: 'cancelled', detail }]
+    db.prepare('UPDATE agent_tasks SET result_json = ? WHERE id = ? AND result_json = ?').run(JSON.stringify(value), row.id, row.result_json)
+    chatUpdates.emit(row.id)
+  }
+}
+
+async function stopBot(id) {
+  writeBotControl.run(0, id)
+  runner.stopMentions(id)
+  const stoppingMentions = botRuntimes.stopMentions(id)
+  if (id === 'pi-local') { runner.pause(); abandonToolTurns('发布 Bot 已停止，未继续执行本次请求。') }
+  else if (id === 'local-review') workReviews.cancelAll('用户停止复盘 Bot，本次复盘已取消。')
+  else {
+    const cancelled = handoffs.cancelLocal(id, '用户停止 Bot，本次执行已取消。')
+    const runs = id === 'local-quality' ? qualityRuns : repairRuns
+    for (const taskId of cancelled) runs.get(taskId)?.abort()
+  }
+  await Promise.all([stoppingMentions, botRuntimes.stop(id)])
+  return runtimeSnapshot(id)
+}
 const startedAt = new Date().toISOString()
 const controlToken = randomUUID()
 let controlId
 const executingTasks = db.prepare(`SELECT COUNT(*) AS count FROM agent_tasks WHERE status = 'running'
-  OR (status = 'queued' AND json_extract(result_json, '$.autoStart') = 1) OR id = ?`)
-const activeTasks = () => executingTasks.get(runner.activeTaskId()).count + Number(stickerSync.active()) + Number(trafficSync.active()) + Number(workComments.active()) + qualityRuns.size + repairRuns.size + bindingReads.size
+  OR (? = 1 AND ((status = 'queued' AND json_extract(result_json, '$.autoStart') = 1) OR json_type(result_json, '$.chatRequested') = 'object')) OR id IN (SELECT value FROM json_each(?))`)
+const activeTasks = () => Number(publicationSync.active()) + Number(storage.active()) + executingTasks.get(Number(botEnabled('pi-local')), JSON.stringify(runningIds())).count + Number(stickerSync.active()) + Number(trafficSync.active()) + Number(workComments.active()) + workReviews.active() + qualityRuns.size + repairRuns.size + bindingReads.size + botRuntimes.active() + (runner.stoppingCount?.() || 0)
 let controlFile
 let stopping = false
 const qualityRuns = new Map()
 const repairRuns = new Map()
+// Only current work belongs in the navigation count. Do not expose commands, leases or messages.
+const runningRecords = db.prepare(`SELECT id, 'handoff' AS phase FROM bot_handoffs
+  WHERE status='running' AND lease_until > ? AND bot_id NOT IN ('local-quality','local-repair')
+  UNION ALL SELECT id, 'preparation' FROM agent_tasks WHERE status='running' AND json_extract(result_json,'$.autoStart') IS NOT 1`)
+function runningSessions() {
+  const sessions = new Map(runningRecords.all(Date.now()).map(row=>[row.id,row.phase]))
+  for (const id of workReviews.runningSessions()) sessions.set(id, 'review')
+  for (const [id, controller] of qualityRuns) if (!controller.signal.aborted) sessions.set(id, 'quality')
+  for (const [id, controller] of repairRuns) if (!controller.signal.aborted) sessions.set(id, 'repair')
+  for (const [id,phase] of runner.runningSessions?.() ?? []) sessions.set(id,phase)
+  for (const id of botRuntimes?.runningSessions?.() ?? []) sessions.set(id,'chat')
+  return Object.fromEntries(sessions)
+}
+const reviewSessions = db.prepare('SELECT id,work_id AS workId,status,created_at AS createdAt,updated_at AS updatedAt FROM work_reviews ORDER BY rowid DESC')
+const sessionHistory = createSessionHistory(db,(kind,id) => {
+  if (kind === 'review') return workReviews.get(id)
+  if (kind === 'handoff') {
+    const task = handoffs.get(id)
+    if (!task) return null
+    const runtime = localBotIds.includes(task.botId) && botRuntimes.get(task.botId)
+    return { ...task, busy: runtime?.status === 'running' && runtime.handoffId === id }
+  }
+  const row = getTaskRow.get(id)
+  return row && {status:row.status,updatedAt:row.updated_at,result:JSON.parse(row.result_json),busy:runningIds().includes(id)}
+})
+const collaboration = createCollaboration({ db, handoffs, workReviews, catalog, workHandoffPacket, runQualityHandoff, runRepairHandoff, botEnabled })
+const storage = createStorage({root,db,catalog,executing:runningIds})
+const pumpCollaboration = () => { if (!stopping) collaboration.pump() }
+const messages = createMessageCenter(db)
+let lastMessageScan, updateReady, scanFailed = false
+const dataVersion = db.prepare('PRAGMA data_version')
+function scanMessages() {
+  const now=nowBeijing()
+  const revision = () => `${changes.get().n}:${dataVersion.get().data_version}:${now.slice(0,16)}:${updateReady || ''}`
+  if (revision() === lastMessageScan) return
+  if (!messageTitles) catalog()
+  const traffic=trafficSync.noticeState?.() ?? {}
+  traffic.eligible=Array.from(messageTitles,([workId,title])=>({workId,title}))
+  const items = [...publishNotices(db,now), ...collectionNotices(db,now,traffic,stickerSync.state?.() ?? {}),
+    {id:'system:version',key:currentVersion,title:'洞察工作台',at:now,category:'系统',summary:`当前版本 v${currentVersion}`,pending:false,preference:'none'}]
+  if (updateReady) items.push({id:'system:update',key:updateReady,title:'洞察工作台',at:now,category:'系统',summary:`新版本 v${updateReady} 已就绪`,pending:false,preference:'none'})
+  for (const item of items) {
+    const title = messageTitles.get(item.target?.workId)
+    if (title && item.target.kind !== 'work') item.title=title
+  }
+  transaction(()=>{ messages.sync(items,now); return {} })
+  lastMessageScan=revision()
+}
+function refreshMessages() {
+  if (stopping) return
+  try { scanMessages(); scanFailed=false } catch (e) {
+    if (!scanFailed) console.error('消息中心读取失败',e.message)
+    scanFailed=true
+  }
+}
+const messageTimer = setInterval(refreshMessages,3000).unref()
+const collaborationTimer = setInterval(pumpCollaboration, 5000).unref()
+setImmediate(pumpCollaboration)
 let pendingWrites = 0
 function forgetControl() {
   if (!controlFile) return
@@ -1204,7 +2361,7 @@ const server = createServer(async (req, res) => {
   if (!hosts.has(req.headers.host)) return response(res, 403, { error: '请使用本机地址访问。' })
   try {
     const { pathname, searchParams } = new URL(req.url, `http://${req.headers.host}`)
-    const extensionRoute = pathname === '/api/publish' || pathname === '/api/publish-watch' || pathname === '/api/publish-receipt' || pathname.startsWith('/asset/')
+    const extensionRoute = (req.method === 'GET' && pathname === '/api/accounts') || pathname === '/api/publish' || pathname === '/api/publish-manual' || pathname === '/api/publish-watch' || pathname === '/api/publish-receipt' || pathname.startsWith('/asset/')
     if (req.headers.origin === extensionOrigin && extensionRoute) {
       res.setHeader('Access-Control-Allow-Origin', extensionOrigin)
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
@@ -1218,18 +2375,128 @@ const server = createServer(async (req, res) => {
     const workerRoute = pathname.match(/^\/api\/agent\/handoff-worker\/(claim|renew|finish)$/)?.[1]
     if (req.headers.authorization && !workerRoute) return response(res, 403, { error: 'Bot 令牌仅用于交接接单接口。' })
     const token = req.headers['x-desk-run']
+    if (token != null && /^\/api\/agent\/bots\/(?:runtime$|[^/]+\/(?:runtime|events|start|stop|messages|thread|interrupt)$)/.test(pathname)) return response(res, 403, { error: '任务凭据不能访问 Bot 独立会话。' })
     if (token != null && req.method !== 'GET' && !taskUpdate) return response(res, 409, { error: '自动任务只能通过原任务回写。' })
+    if (pathname.startsWith('/api/storage/')) return await storageRoute(storage, req, res, pathname.slice('/api/storage/'.length), searchParams, input, response)
     if (req.method === 'GET' && pathname === '/api/service') {
       return response(res, 200, { app: 'creator-desk', version: currentVersion, frontend: 'next-react', pid: process.pid, startedAt, controlId, activeTasks: activeTasks(), managed: Boolean(controlFile) })
+    }
+    if (req.method === 'GET' && pathname === '/api/agent/bots/runtime') {
+      return response(res, 200, { runtimes: localBotIds.map(runtimeSnapshot) })
+    }
+    const botRuntimeRoute = pathname.match(/^\/api\/agent\/bots\/([^/]+)\/(runtime|events|start|stop|messages|thread|interrupt)$/)
+    if (botRuntimeRoute) {
+      const [, id, action] = botRuntimeRoute
+      if (!localBotIds.includes(id)) return response(res, 404, { error: '仅支持本机内置 Bot 的独立会话。' })
+      if (req.method === 'GET' && action === 'runtime') return response(res, 200, { runtime: runtimeSnapshot(id) })
+      if (req.method === 'GET' && action === 'events') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
+        let unsubscribe, closed = false, blocked = false, pending = null
+        runtimeStreams.add(res)
+        const write = data => { if (!closed && !res.writableEnded && !res.destroyed) blocked = !res.write(data) }
+        const send = () => {
+          if (closed) return
+          const data = `data: ${JSON.stringify({ runtime: runtimeSnapshot(id) })}\n\n`
+          if (blocked) pending = data // One latest snapshot; no unbounded per-client queue.
+          else write(data)
+        }
+        const drain = () => {
+          blocked = false
+          if (pending && !closed) { const data = pending; pending = null; write(data) }
+        }
+        res.on('drain', drain)
+        const timer = setInterval(() => { if (!closed && !blocked) write(': heartbeat\n\n') }, 15_000)
+        timer.unref()
+        const close = () => { closed = true; pending = null; clearInterval(timer); res.removeListener('drain', drain); unsubscribe?.(); runtimeStreams.delete(res) }
+        res.once('close', close)
+        unsubscribe = botRuntimes.subscribe(id, send)
+        send()
+        return
+      }
+      if (req.method !== 'POST' || !['start', 'stop', 'messages', 'thread', 'interrupt'].includes(action)) return response(res, 405, { error: '请选择有效的会话操作。' })
+      pendingWrites++
+      res.once('close', () => { pendingWrites-- })
+      const body = await dispatchBody(req, res)
+      if (!body) return
+      const keys = action === 'start' ? ['model'] : action === 'thread' ? ['threadId', 'model', 'expectedThread'] : action === 'interrupt' ? ['threadId', 'handoffId'] : action === 'stop' ? [] : ['text', 'workId', 'reviewSeries', 'handoffId', 'thinking', 'threadId', 'mentions']
+      if (Object.keys(body).some(key => !keys.includes(key))) return response(res, 400, { error: '会话操作字段无效。' })
+      try {
+        if (action === 'stop') return response(res, 200, { runtime: await stopBot(id) })
+        if (action === 'start') {
+          const runtime = await botRuntimes.start(id, body.model)
+          writeBotControl.run(1, id)
+          if (id === 'pi-local') runner.resume()
+          return response(res, 200, { runtime: runtimeSnapshot(id) || runtime })
+        }
+        if (!botGate(id, res)) return
+        const current = botRuntimes.get(id)
+        if (action === 'thread') {
+          if (body.threadId !== null && (typeof body.threadId !== 'string' || !body.threadId)) return response(res, 400, { error: '请选择有效的会话。' })
+          if (body.expectedThread !== current.threadId) return response(res, 409, { error: '当前会话已切换，请刷新。' })
+          await botRuntimes.switchThread(id, body.threadId, body.model)
+          return response(res, 200, { runtime: runtimeSnapshot(id) })
+        }
+        if (Object.hasOwn(body, 'threadId') && body.threadId !== current.threadId) return response(res, 409, { error: '会话已变化，请刷新后再试。' })
+        if (action === 'interrupt') {
+          if (body.threadId !== current.threadId || (body.handoffId ?? null) !== (current.handoffId ?? null)) return response(res, 409, { error: '当前回复不属于此会话。' })
+          await botRuntimes.interrupt(id)
+          return response(res, 200, { runtime: runtimeSnapshot(id) })
+        }
+        const mentions = validatedMentions(body.text, body.mentions)
+        if (mentions.error) return response(res, 400, { error: mentions.error })
+        if (body.reviewSeries !== undefined && (id !== 'local-review' || body.workId != null || body.handoffId || mentions.ids.length ||
+            !body.reviewSeries || !catalog().data.works.some(work => work.series === body.reviewSeries))) {
+          return response(res, 400, { error: '系列分析仅支持复盘 Bot 独立会话，请选择有效系列。' })
+        }
+        if (mentions.ids.length) body.mentions = mentions.ids
+        for (const target of mentions.ids) if (!botGate(target, res)) return
+        const sourceThread = current.threadId
+        delete body.threadId
+        if (Object.hasOwn(body, 'handoffId')) {
+          if (Object.hasOwn(body, 'workId') || typeof body.handoffId !== 'string' || !/^handoff-[\w-]{1,72}$/.test(body.handoffId) ||
+              typeof body.text !== 'string' || !body.text.trim() || body.text.length > 16000 || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(body.text)) {
+            return response(res, 400, { error: '交接任务编号或消息无效。' })
+          }
+          const task = handoffs.get(body.handoffId)
+          if (!task) return response(res, 404, { error: '找不到这条交接任务。' })
+          if (!['local-quality', 'local-repair'].includes(id) || task.botId !== id) return response(res, 403, { error: '交接任务不属于这个 Bot。' })
+          body.workId = task.workId
+          // A task question may wake an idle conversation, never resume an explicitly stopped worker.
+          if (botRuntimes.get(id).status === 'stopped') await botRuntimes.start(id)
+          if (!botGate(id, res)) return
+        }
+        if (botRuntimes.get(id).threadId !== sourceThread) return response(res, 409, { error: '当前会话已切换，请刷新。' })
+        for (const target of mentions.ids) if (!botGate(target, res)) return
+        const runtime = await botRuntimes.message(id, body)
+        return response(res, 202, { runtime: runtimeSnapshot(id) || runtime })
+      } catch (error) { return response(res, Number(error.status || error.statusCode) || 500, { error: error.message || 'Bot 会话操作失败。', runtime: runtimeSnapshot(id) }) }
     }
     if (req.method === 'POST' && pathname === '/api/service/stop') {
       if (req.headers['x-desk-control'] !== controlToken) return response(res, 403, { error: '请使用本机工作台命令停止服务。' })
       const count = activeTasks()
       if (count || pendingWrites) return response(res, 409, { error: count ? `有 ${count} 项任务正在执行或等待启动，请在任务结束后重试。` : '工作台正在保存，请稍后重试。' })
       stopping = true
+      for (const stream of runtimeStreams) stream.end()
+      try {
+        // Close idle conversations first. Business engines remain recoverable on failure.
+        await Promise.all(localBotIds.map(id => botRuntimes.stop(id)))
+        if (activeTasks() || pendingWrites) {
+          stopping = false
+          return response(res, 409, { error: '停止会话期间有任务开始执行，请在任务结束后重试。' })
+        }
+        await botRuntimes.dispose()
+      } catch {
+        stopping = false
+        return response(res, 503, { error: '部分 Bot 进程未能关闭，请停止相应 Bot 后重试。' })
+      }
+      publicationSync.stop()
       trafficSync.stop()
       stickerSync.stop()
+      clearInterval(messageTimer)
+      clearInterval(collaborationTimer)
+      collaboration.stop()
       runner.stop()
+      workReviews.stop()
       forgetControl()
       res.setHeader('Connection', 'close')
       response(res, 200, { ok: true })
@@ -1276,15 +2543,26 @@ const server = createServer(async (req, res) => {
       return info && !info.error && Array.isArray(info.profiles) ? response(res, 200, info)
         : response(res, 503, { error: '无法读取 Ego Lite 登录环境，请打开浏览器后重试。' })
     }
-    if (req.method === 'POST' && pathname === '/api/accounts/binding') {
-      const body = await dispatchBody(req, res)
+    if (req.method === 'POST' && ['/api/browser/profiles', '/api/accounts/binding'].includes(pathname)) {
+      const body = await requestObject(req, res, 8192)
       if (!body) return
       const platform = textField(body.platform, 40)
       const account = resolveAccountAlias(platform, textField(body.account, 128))
       if (!accountBindingPlatforms.includes(platform) || !accountsPayload().accounts.some(row => row.platform === platform && row.canonical === account)) {
         return response(res, 400, { error: '请选择可核实身份的平台及已登记账号。' })
       }
-      if (body.action === 'unbind') {
+      if (pathname === '/api/browser/profiles') {
+        if (Object.keys(body).some(k => !['platform','account'].includes(k))) return response(res, 400, { error: '只能创建新的空白环境。' })
+        if (bindingReads.has('create')) return response(res, 409, { error: '正在创建登录环境。' })
+        bindingReads.add('create')
+        try {
+          const result = await createBrowserProfile(readBrowserProfiles, `洞察 ${platform} ${account}`.slice(0, 60).trim())
+          return response(res, result.error ? 503 : 201, result)
+        } finally { bindingReads.delete('create') }
+      }
+      const action = body.action === undefined ? 'bind' : body.action
+      if (!['bind','unbind','login','check','complete'].includes(action)) return response(res, 400, { error: '未知账号操作。' })
+      if (action === 'unbind') {
         const result = transaction(() => accountBindings.unbind(platform, account, body.expectedRevision))
         return response(res, result.errorStatus || 200, result.error ? result : { ...result, accounts: accountsPayload(), catalog: catalogPayload() })
       }
@@ -1294,22 +2572,64 @@ const server = createServer(async (req, res) => {
       if (bindingReads.has(key)) return response(res, 409, { error: '正在核对这个登录环境，请等待当前操作完成。' })
       bindingReads.add(key)
       try {
-        const aliasesBefore = JSON.stringify(listAccountAliases.all().filter(row => row.platform === platform))
+        const aliases = () => JSON.stringify(listAccountAliases.all().filter(row => row.platform === platform))
+        const aliasesBefore = aliases()
         const current = accountBindings.forAccount(platform, account)
-        if (body.expectedRevision !== (current?.revision ?? null)) return response(res, 409, { error: '账号环境已更改，请刷新后重试。' })
+        const stale = () => body.expectedRevision !== (accountBindings.forAccount(platform, account)?.revision ?? null) || aliases() !== aliasesBefore
+        const staleError = { error: '账号环境或名称归属已更改，请刷新后重试。', errorStatus: 409 }
+        if (stale()) return response(res, 409, staleError)
+        for (const [k, item] of loginWindows) if (item.expires <= Date.now()) loginWindows.delete(k)
+        const window = loginWindows.get(key)
+        const expired = () => !window || window.id !== body.loginId || window.account !== account || window.expires <= Date.now() ||
+          window.aliases !== aliasesBefore || window.bindingId !== current?.id || window.revision !== body.expectedRevision
+        if (action === 'complete' && expired()) return response(res, 409, { error: '登录核对已失效，请重新打开登录窗口。' })
+        const conflict = () => accountBindings.list().find(b => b.platform === platform && b.profileId === profileId && b.account !== account)
+        const occupied = conflict()
+        if (occupied && action !== 'check') return response(res, 409, { error: `此登录环境已绑定「${occupied.account}」，请使用独立环境。` })
         const profiles = await readBrowserProfiles().catch(() => null)
         const profile = profiles?.profiles?.find(item => item.id === profileId)
         if (!profile) return response(res, 409, { error: browserSessionProblem({ reason: 'profile_unavailable' }) })
-        const info = await readBrowserSession({ action: 'inspect', platform, profileId }).catch(() => null)
-        if (info?.status !== 'ok' || info.profileId !== profileId) return response(res, 409, { error: browserSessionProblem(info) })
-        const result = transaction(() => {
-          if (JSON.stringify(listAccountAliases.all().filter(row => row.platform === platform)) !== aliasesBefore) return { errorStatus: 409, error: '核对期间账号名称归属已更改，请重新核对。' }
-          if ((!current || current.nativeId !== info.identity?.nativeId) && resolveAccountAlias(platform, info.identity?.name) !== account) {
-            return { errorStatus: 409, error: `此环境实际登录「${textField(info.identity?.name, 128) || '无法识别的账号'}」，与「${account}」不一致。` }
+        if (res.destroyed || stopping) return
+        const info = await readBrowserSession({ action: action === 'bind' ? 'inspect' : action === 'login' ? 'login' : 'check', platform, profileId }).catch(() => null)
+        if (res.destroyed || stopping) return
+        if (stale() || (action === 'complete' && expired())) return response(res, 409, staleError)
+        if (action === 'login') {
+          if (info?.status !== 'awaiting_login' || info.profileId !== profileId) return response(res, 409, { error: browserSessionProblem(info) })
+          const id = randomUUID()
+          loginWindows.set(key, { id, account, aliases: aliasesBefore, bindingId: current?.id, revision: body.expectedRevision, expires: Date.now() + 330000 })
+          return response(res, 200, { status: info.status, loginId: id, taskSpaceId: info.taskSpaceId, pageLabel: info.pageLabel })
+        }
+        const checkedAt = nowBeijing()
+        if (info?.status !== 'ok' || info.profileId !== profileId || !validAccountIdentity(platform, info.identity)) {
+          if (action !== 'bind' && info?.profileId === profileId && ['login_required', 'account_unverified'].includes(info.reason)) {
+            const login = info.reason === 'login_required'
+            return response(res, 200, { status: login ? 'awaiting_login' : 'unverified', checkedAt, message: login ? '未登录或登录已失效' : browserSessionProblem(info) })
           }
-          return accountBindings.save({ platform, account, profile: { ...profile, name: profile.name || profile.id }, identity: info.identity, expectedRevision: body.expectedRevision })
+          return response(res, 409, { error: browserSessionProblem(info) })
+        }
+        const displayName = textField(info.identity.name, 128)
+        const result = transaction(() => {
+          if (stale()) return staleError
+          const known = current || accountBindings.knownIdentity(platform, account)
+          const matches = known ? known.nativeId === info.identity.nativeId && known.nativeType === info.identity.nativeType : resolveAccountAlias(platform, displayName) === account
+          if (!matches || conflict() || (accountBindings.forIdentity(platform, info.identity)?.account ?? account) !== account) {
+            const message = `此环境实际登录「${displayName || '无法识别的账号'}」，与「${account}」不一致。`
+            return action === 'bind' ? { errorStatus: 409, error: message } : { status: 'mismatch', displayName, checkedAt, message }
+          }
+          const verified = { status: 'verified', displayName, checkedAt }
+          if (action === 'check') return verified
+          if (action === 'complete' && current?.profileId === profileId && current.displayName === displayName) return { ...verified, binding: current }
+          return { ...verified, ...accountBindings.save({ platform, account, profile: { ...profile, name: profile.name || profile.id }, identity: info.identity, expectedRevision: body.expectedRevision }) }
         })
-        return response(res, result.errorStatus || 200, result.error ? result : { ...result, accounts: accountsPayload(), catalog: catalogPayload() })
+        if (result.binding) loginWindows.delete(key)
+        if (result.status==='verified' && current?.profileId===profileId && ['check','complete'].includes(action)) {
+          const awakened=db.prepare(`UPDATE agent_tasks SET result_json=json_set(result_json,'$.backgroundCheck.nextAt',?)
+            WHERE platform=? AND status IN ('awaiting_login','failed') AND json_extract(result_json,'$.backgroundCheck.outcome')='login'
+            AND json_extract(result_json,'$.accountBinding.id')=? AND json_extract(result_json,'$.accountBinding.revision')=?
+            AND json_type(result_json,'$.chatRequested') IS NULL AND json_extract(result_json,'$.backgroundStopped') IS NOT 1`).run(Date.now(),platform,current.id,current.revision)
+          if (awakened.changes) runner.schedule()
+        }
+        return response(res, result.errorStatus || 200, result.binding ? { ...result, accounts: accountsPayload(), catalog: catalogPayload() } : result)
       } finally { bindingReads.delete(key) }
     }
     if (pathname === '/api/accounts') {
@@ -1328,6 +2648,15 @@ const server = createServer(async (req, res) => {
       if (result.error) return response(res, result.errorStatus, { error: result.error })
       return response(res, 200, catalogPayload())
     }
+    if (pathname === '/api/publication-sync') {
+      if (req.method === 'GET') return response(res,200,publicationSync.state())
+      if (req.method === 'POST') {
+        const body = await requestObject(req,res,4096)
+        if (!body) return
+        const result=publicationSync.request(body)
+        return response(res,result.error?400:200,result)
+      }
+    }
     if (pathname === '/api/traffic-sync') {
       if (req.method === 'GET') return response(res, 200, trafficSync.state())
       if (req.method === 'POST') {
@@ -1341,6 +2670,16 @@ const server = createServer(async (req, res) => {
     // changes: [{workId, title, from, to, checkedAt}], login: null | {taskSpaceId, pageLabel, account}.
     // Catalog row timing: channel.stickerSync.checkedAt is ISO; lastUpdated preserves the platform's displayed precision.
     // reminders.items contains the newest 50 unread transitions. Clients acknowledge the IDs they displayed.
+    if (pathname === '/api/messages' && ['GET','POST'].includes(req.method)) {
+      const body = req.method === 'POST' ? await requestObject(req,res,512*1024) : undefined
+      if (req.method === 'POST' && !body) return
+      scanMessages()
+      if (body) {
+        const result = transaction(()=>messages.change(body,nowBeijing()))
+        if (result.error || body.action === 'claim') return response(res,result.error ? 400 : 200,result)
+      }
+      return response(res,200,messages.snapshot())
+    }
     if (pathname === '/api/sticker-sync') {
       if (req.method === 'GET') return response(res, 200, stickerSync.state())
       if (req.method === 'POST') {
@@ -1427,8 +2766,10 @@ const server = createServer(async (req, res) => {
       return response(res, result.errorStatus || 201, result)
     }
     if (req.method === 'POST' && pathname === '/api/agent/handoffs/quality') {
+      if (!botGate('local-quality', res)) return
       const body = await requestObject(req, res)
       if (!body) return
+      if (!botGate('local-quality', res)) return
       if (qualityRuns.size) return response(res, 409, { error: '已有素材质检正在执行，请完成后重试。' })
       const start = handoffs.startQuality(textField(body.id, 80))
       if (start.error) return response(res, start.errorStatus, start)
@@ -1436,34 +2777,24 @@ const server = createServer(async (req, res) => {
       return response(res, result.errorStatus || 200, result)
     }
     if (req.method === 'POST' && pathname === '/api/agent/handoffs/repair') {
+      if (!botGate('local-repair', res)) return
       const body = await requestObject(req, res)
       if (!body) return
+      if (!botGate('local-repair', res)) return
       if (repairRuns.size) return response(res, 409, { error: '已有素材修复正在执行，请完成后重试。' })
       const created = handoffs.createRepair(textField(body.id, 80), textField(body.requestId, 80) || null)
       if (created.error) return response(res, created.errorStatus, created)
       if (created.handoff.status !== 'queued') return response(res, 200, created)
       const start = handoffs.startRepair(created.handoff.id)
       if (start.error) return response(res, start.errorStatus, start)
-      const controller = new AbortController()
-      const id = start.handoff.id
-      repairRuns.set(id, controller)
-      try {
-        const { runRepairs } = await import('./media-repair.mjs')
-        const packet = start.handoff.packet
-        const report = await runRepairs(packet, packet.sourceReport, { signal: controller.signal })
-        const changed = qualityMaterialsChanged(packet)
-        const error = changed ? '修复期间素材已变更，请重新发起'
-          : repairReport(report, packet.assets).error ? '修复结果格式无效，请重新发起' : ''
-        const result = handoffs.finishRepair(id, start.runToken, error ? undefined : report, error)
-        return response(res, result.errorStatus || 200, result)
-      } catch {
-        const result = handoffs.finishRepair(id, start.runToken, undefined, '素材修复未完成，请重新发起。')
-        return response(res, result.errorStatus || 200, result)
-      } finally { repairRuns.delete(id) }
+      const result = await runRepairHandoff(start)
+      return response(res, result.errorStatus || 200, result)
     }
     if (req.method === 'POST' && pathname === '/api/agent/handoffs/quality-from-repair') {
+      if (!botGate('local-quality', res)) return
       const body = await requestObject(req, res)
       if (!body) return
+      if (!botGate('local-quality', res)) return
       if (qualityRuns.size) return response(res, 409, { error: '已有素材质检正在执行，请完成后重试。' })
       const created = handoffs.createQualityFromRepair(textField(body.id, 80), textField(body.requestId, 80) || null)
       if (created.error) return response(res, created.errorStatus, created)
@@ -1525,60 +2856,90 @@ const server = createServer(async (req, res) => {
         return response(res, 200, { catalog: catalogPayload() })
       } finally { bindingBot = false }
     }
-    if (req.method === 'GET' && pathname === '/api/agent/status') return response(res, 200, { version: queueVersion() })
+    if (pathname === '/api/agent/work-reviews' || pathname.startsWith('/api/agent/work-reviews/')) {
+      if (req.method === 'POST' && !botGate('local-review', res)) return
+      if (req.headers['sec-fetch-site'] && !['same-origin', 'none'].includes(req.headers['sec-fetch-site'])) {
+        return response(res, 403, { error: '请从本地工作台读取复盘。' })
+      }
+      return await handleWorkReviewRequest(req, res, { reviews: workReviews, pathname, searchParams, readBody: async () => {
+        const body = await dispatchBody(req, res, validateWorkReviewInput)
+        if (!body || !botGate('local-review', res)) return null
+        if (body?.model) body.model = { provider: body.model.provider, id: body.model.id }
+        return body
+      } })
+    }
+    if (req.method === 'POST' && pathname === '/api/agent/concurrency') {
+      const body = await requestObject(req, res)
+      if (!body) return
+      const { limit, previous } = body
+      if (![limit, previous].every(n => Number.isInteger(n) && n >= 1 && n <= 8) || Object.keys(body).length !== 2) {
+        return response(res, 400, { error: '并行任务数应为 1 至 8 的整数。' })
+      }
+      if (!updateLimit.run(limit, previous).changes) return response(res, 409, { error: '并行任务数已变化，请刷新后再试。' })
+      runner.setConcurrency(limit)
+      return response(res, 200, { limit, catalog: catalogPayload() })
+    }
+    if (req.method === 'GET' && pathname === '/api/agent/status') {
+      const id = searchParams.get('task')
+      if (!id) return response(res, 200, { version: queueVersion(), runningSessions: runningSessions() })
+      const row = getTaskRow.get(id)
+      if (!row) return response(res, 404, { error: '找不到这个发布任务。' })
+      const activity = runner.activity(id)
+      const current = activity.activeId && getTaskRow.get(activity.activeId)
+      const saved = JSON.parse(row.result_json)
+      return response(res, 200, { version: queueVersion(), activity: { ...activity, id, status:row.status,
+        updatedAt:row.updated_at, platform:current?.platform, schedulePhase:saved.schedulePhase,
+        pageRegistered:!!(saved.pageCheckpoint || saved.checkpoint), loginVerified:!!saved.sessionVerifiedAt,
+        waitingSince:saved.chatRequested?.at || [...(saved.log || [])].reverse().find(item => item.status === 'queued')?.at || row.updated_at } })
+    }
+    const chatStreamId = pathname.match(/^\/api\/agent\/tasks\/([^/]+)\/chat-stream$/)?.[1]
+    if (req.method === 'GET' && chatStreamId) {
+      if (!getTaskRow.get(chatStreamId)) return response(res, 404, { error: '找不到任务。' })
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
+      const send = () => {
+        const row = getTaskRow.get(chatStreamId)
+        const { chatRequested, chatDraft, agentSteps, agentUsage, agentReplies, chatErrors, toolTurns } = JSON.parse(row?.result_json || '{}')
+        const pending = Boolean(chatRequested)
+        const update = { pending, toolTurns: toolTurns || [], tool: chatRequested?.tool, chatDraft: chatDraft ?? '', agentSteps: agentSteps ?? [], agentUsage: agentUsage ?? null,
+          ...(chatRequested?.mentions && { mentionId: chatRequested.mentions[0] }),
+          ...(pending && !chatRequested?.mentions ? {} : { agentReplies: agentReplies ?? [], chatErrors: chatErrors ?? [] }) }
+        if (!res.write(`data: ${JSON.stringify(update)}\n\n`) || !pending) res.end()
+      }
+      const heartbeat = setInterval(() => { if (!res.write(': heartbeat\n\n')) res.end() }, 15_000)
+      heartbeat.unref()
+      res.once('close', () => { clearInterval(heartbeat); chatUpdates.off(chatStreamId, send) })
+      chatUpdates.on(chatStreamId, send)
+      send()
+      return
+    }
     if (req.method === 'GET' && pathname.startsWith('/api/agent/tasks/')) {
       const row = getTaskRow.get(pathname.slice('/api/agent/tasks/'.length))
       return row ? response(res, 200, { task: hydrateTask(row) }) : response(res, 404, { error: '找不到任务。' })
     }
     if (req.method === 'POST' && pathname === '/api/agent/resume') {
+      if (!botGate('pi-local', res)) return
       const body = await dispatchBody(req, res)
       if (!body) return
+      if (!botGate('pi-local', res)) return
       const id = textField(body?.id, 80)
       if (Object.keys(body).some(key => !['id', 'model', 'refreshMaterials'].includes(key))) {
         return response(res, 400, { error: '继续原页只能指定原任务、模型和素材确认。' })
       }
-      const resumed = transaction(() => {
-        const row = getTaskRow.get(id)
-        if (!row) return { errorStatus: 409, error: '找不到这条可恢复任务，请刷新队列。' }
-        const details = publishDetails(row.work_id, row.platform)
-        const result = JSON.parse(row.result_json)
-        const problem = resumeProblem(row, result, details)
-        if (problem) return { errorStatus: 409, error: problem }
-        const stale = Boolean(result.preparationKey && result.preparationKey !== details.materialKey)
-        if (stale && body.refreshMaterials !== true) {
-          return { errorStatus: 409, error: '暂停期间素材已变更，请确认「用最新素材继续」。' }
-        }
-        const now = nowBeijing()
-        const log = Array.isArray(result.log) ? [...result.log] : []
-        if (row.status === 'failed' && !log.some(entry => entry.status === 'failed' && entry.text === result.message)) {
-          log.push({ at: row.updated_at, status: 'failed', text: result.message })
-        }
-        result.autoStart = true
-        if (result.checkpoint) result.resumeFromCheckpoint = true
-        else {
-          result.resumeAfterLogin = true
-          if (row.status === 'failed') result.resumeFromPage = true
-        }
-        if (stale) {
-          result.preparationKey = details.materialKey
-          result.materialsRefreshed = true
-        }
-        if (Object.hasOwn(body, 'model')) result.model = body.model
-        result.message = stale ? '已确认按最新素材继续，等待核对原页面。' : '等待 Agent 核对原发布页面。'
-        result.log = [...log, { at: now, status: 'queued', text: result.message }]
-        const changed = db.prepare('UPDATE agent_tasks SET status = ?, result_json = ?, updated_at = ? WHERE id = ? AND status = ?')
-          .run('queued', JSON.stringify(result), now, id, row.status)
-        return changed.changes ? {} : { errorStatus: 409, error: '任务状态已更新，请刷新队列。' }
-      })
+      const resumed = transaction(() => resumeTask(id, body))
       if (resumed.error) return response(res, resumed.errorStatus, { error: resumed.error })
       runner.schedule()
       return response(res, 200, { catalog: catalogPayload() })
     }
     if (req.method === 'POST' && pathname === '/api/agent/check-receipt') {
+      if (!botGate('pi-local', res)) return
       const body = await dispatchBody(req, res)
       if (!body) return
+      if (!botGate('pi-local', res)) return
       const id = textField(body?.id, 80)
-      if (id) {
+      // Older detail pages included their local pending key alongside the work target.
+      const legacyKey = body.workId && body.platform && body.id === `${body.workId}:${body.platform}`
+      if (id && !legacyKey && (body.workId || body.platform)) return response(res, 400, { error: '核对任务与作品平台不能同时指定。' })
+      if (id && !legacyKey) {
         const result = transaction(() => {
           const row = getTaskRow.get(id)
           if (!row) return { errorStatus: 404, error: '找不到这个 Agent 任务。' }
@@ -1599,25 +2960,133 @@ const server = createServer(async (req, res) => {
       runner.schedule()
       return response(res, 200, { task: hydrateTask(getTaskRow.get(result.taskId)), catalog: catalogPayload() })
     }
+    if (req.method === 'POST' && pathname === '/api/agent/reschedule') {
+      const body = await requestObject(req, res)
+      if (!body || !botGate('pi-local', res)) return
+      if (!validTaskSnapshot(body) || Object.keys(body).some(k => !['id','updatedAt','status','at','previous'].includes(k)) ||
+          !(scheduleTime(body.at) > Date.now())) return response(res, 400, { error: '请选择未来的北京时间。' })
+      const result = transaction(() => {
+        const row = getTaskRow.get(body.id)
+        const prev = row && JSON.parse(row.result_json)
+        if (row?.status !== 'awaiting_login' || body.status !== row.status || body.updatedAt !== row.updated_at ||
+            prev.waitReason !== 'schedule' || prev.schedule?.state !== 'requested' || prev.schedule.at !== body.previous ||
+            prev.chatRequested || prev.restartRequest || !prev.autoStart) {
+          return { errorStatus: 409, error: '仅能调整尚未交还提交、且暂停在原页的定时任务。' }
+        }
+        const at = messageTime()
+        const text = `定时时间由 ${prev.schedule.at} 调整为 ${body.at}（北京时间）`
+        prev.log = [...(prev.log || []).slice(-19), { at, status: row.status, text }]
+        prev.schedule = { at: body.at, state: 'requested' }
+        updateTaskRow.run(row.status, row.note, JSON.stringify(prev), at, row.id)
+        return resumeTask(row.id, {})
+      })
+      if (result.error) return response(res, result.errorStatus, { error: result.error })
+      runner.schedule()
+      return response(res, 200, { task: hydrateTask(getTaskRow.get(body.id)) })
+    }
+    if (req.method === 'POST' && pathname === '/api/agent/stop-turn') {
+      const body = await requestObject(req, res)
+      if (!body || !botGate('pi-local', res)) return
+      if (!validTaskSnapshot(body) || Object.keys(body).some(key => !['id', 'status', 'updatedAt'].includes(key))) {
+        return response(res, 400, { error: '请指定任务、状态和更新时间。' })
+      }
+      const result = transaction(() => {
+        const row = getTaskRow.get(body.id)
+        if (!row) return { errorStatus: 404, error: '找不到这条发布任务。' }
+        if (row.status !== body.status || row.updated_at !== body.updatedAt || !runner.stopTurn(row.id)) {
+          return { errorStatus: 409, error: '任务已变化或本轮已结束，请刷新后再试。' }
+        }
+        return {}
+      })
+      if (result.error) return response(res, result.errorStatus, { error: result.error })
+      return response(res, 200, { task: hydrateTask(getTaskRow.get(body.id)) })
+    }
+    if (req.method === 'POST' && pathname === '/api/agent/reply') {
+      const body = await requestObject(req, res, 5 * 1024 * 1024)
+      if (!body || !botGate('pi-local', res)) return
+      if (!validTaskSnapshot(body) || Object.keys(body).some(key => !['id', 'reply', 'status', 'updatedAt', 'mode', 'thinking', 'referenceWorkId', 'attachments', 'mentions', 'delegation', 'restartId', 'restartAccount', 'restartProfileId'].includes(key)) ||
+          (body.restartId !== undefined && (typeof body.restartId !== 'string' || typeof body.restartAccount !== 'string')) ||
+          (body.restartAccount !== undefined && !body.restartId) ||
+          (body.mode !== undefined && body.mode !== 'readonly') || (body.thinking !== undefined && !['low', 'medium', 'high'].includes(body.thinking)) ||
+          typeof body.reply !== 'string' || !body.reply.trim() || body.reply.length > 500) return response(res, 400, { error: '请发送有效的任务回复。' })
+      const prepared = prepareTaskInput(body, catalog().data)
+      if (prepared.error) return response(res, 400, { error: prepared.error })
+      if (body.restartProfileId !== undefined) {
+        if (!body.restartId || body.reply !== confirmations.survey || typeof body.restartProfileId !== 'string' || body.mode || body.attachments?.length || body.referenceWorkId || body.mentions?.length) return response(res,400,{error:'环境仅用于确认检查。'})
+        const profiles = await readBrowserProfiles().catch(() => null)
+        body.verifiedProfile = profiles?.profiles?.find(p => p.id === body.restartProfileId)
+        if (!botGate('pi-local',res)) return
+      }
+      let result = transaction(() => replyToTask(body, prepared))
+      if (result.needsModels) {
+        let models
+        try { models = await listAgentModels(workspace) } catch { return response(res, 503, { error: '未能读取本机 Pi 模型列表。' }) }
+        if (!botGate('pi-local', res)) return
+        result = transaction(() => replyToTask(body, prepared, models))
+      }
+      if (result.error) return response(res, result.errorStatus, { error: result.error })
+      const inputId = result.task?.result.chatRequested?.inputId
+      if (inputId) runner.rememberInput(body.id, inputId, prepared.input)
+      runner.schedule()
+      return response(res, result.id ? 201 : 200, { action: result.action, task: result.task ?? hydrateTask(getTaskRow.get(body.id)) })
+    }
     if (req.method === 'POST' && pathname === '/api/agent/retry') {
+      if (!botGate('pi-local', res)) return
       const body = await dispatchBody(req, res)
       if (!body) return
+      if (!botGate('pi-local', res)) return
       const id = textField(body?.id, 80)
       const row = getTaskRow.get(id)
       if (!row) return response(res, 404, { error: '找不到这个 Agent 任务。' })
       const result = transaction(() => retryTask(row, body))
       if (result.error) return response(res, result.errorStatus, { error: result.error })
-      if (result.recorded) return response(res, 200, { task: result.task, catalog: catalogPayload() })
+      if (result.recorded) {
+        if (result.chatQueued) runner.schedule()
+        return response(res, 200, { task: result.task, catalog: catalogPayload() })
+      }
       runner.schedule()
       return response(res, 201, { created: result.id, task: result.task, catalog: result.catalog })
     }
+    if (req.method === 'POST' && pathname === '/api/agent/session-history') {
+      const body = await requestObject(req,res,2048)
+      if (!body) return
+      const result = transaction(() => sessionHistory.change(body))
+      return response(res,result.errorStatus || 200,result)
+    }
+    if (req.method === 'POST' && pathname === '/api/agent/task-model') {
+      const body = await dispatchBody(req, res, input => {
+        if (Object.keys(input).some(key => !['id', 'status', 'updatedAt', 'model', 'previous'].includes(key)) ||
+            !Object.hasOwn(input, 'model') || !Object.hasOwn(input, 'previous') || typeof input.id !== 'string' ||
+            typeof input.status !== 'string' || typeof input.updatedAt !== 'string') return '请选择任务和模型。'
+      })
+      if (!body) return
+      // Model discovery may take seconds. Re-read the row under a write lock, then change only the preference.
+      const result = transaction(() => {
+        const row = getTaskRow.get(body.id)
+        if (!row) return { errorStatus: 404, error: '找不到这条发布任务。' }
+        const value = JSON.parse(row.result_json)
+        if (row.status !== body.status || row.updated_at !== body.updatedAt ||
+            (value.model?.provider ?? null) !== (body.previous?.provider ?? null) || (value.model?.id ?? null) !== (body.previous?.id ?? null)) {
+          return { errorStatus: 409, error: '任务或模型已变化，请刷新后再选择。' }
+        }
+        if (row.status === 'running' || runningIds().includes(row.id) || value.chatRequested || value.receiptImmediate) {
+          return { errorStatus: 409, error: '当前任务正在执行，结束后可切换模型。' }
+        }
+        db.prepare("UPDATE agent_tasks SET result_json=json_set(result_json,'$.model',json(?)) WHERE id=?").run(JSON.stringify(body.model), row.id)
+        return {}
+      })
+      if (result.error) return response(res, result.errorStatus, result)
+      return response(res, 200, { catalog: catalogPayload() })
+    }
     if (req.method === 'POST' && pathname === '/api/agent/start') {
+      if (!botGate('pi-local', res)) return
       const body = await dispatchBody(req, res)
       if (!body) return
+      if (!botGate('pi-local', res)) return
       const id = textField(body?.id, 80)
       const row = getTaskRow.get(id)
       if (!row || row.status !== 'queued') return response(res, 409, { error: '只能启动待接单任务。' })
-      const details = publishDetails(row.work_id, row.platform)
+      const details = publishDetails(row.work_id, row.platform, undefined, JSON.parse(row.result_json))
       if (!details || details.blocked) return response(res, 409, { error: details?.blocked || '找不到任务对应的作品或平台。' })
       const result = JSON.parse(row.result_json)
       if (!result.botId) {
@@ -1639,29 +3108,58 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/agent/tasks') {
       const body = await dispatchBody(req, res)
       if (!body) return
+      if (body.autoStart === true && !botGate('pi-local', res)) return
       const workId = textField(body?.workId, 120)
       const platformIds = Array.isArray(body?.platforms)
         ? [...new Set(body.platforms.map(item => textField(item, 40)).filter(Boolean))]
         : (body?.platform ? [textField(body.platform, 40)] : [])
       const note = textField(body?.note, 500)
       if (!workId || !platformIds.length) return response(res, 400, { error: '请选择要交给 Agent 的作品和至少一个平台。' })
+      const issue = scheduleProblem(body, platformIds)
+      if (issue) return response(res, 400, { error: issue })
       const snap = catalog()
       if (!snap.data.works.some(w => w.id === workId)) return response(res, 404, { error: '找不到这件作品。' })
       const now = nowBeijing()
       const created = []
       const skipped = []
+      const dispatchBatch = randomUUID()
+      const drafts = new Map()
+      if (body.imageKeys && Object.keys(body.imageKeys).some(key => !platformIds.includes(key) || contentKind(key)==='video')) {
+        return response(res,409,{error:'素材类型已变化，请刷新并选择对应的图文渠道。'})
+      }
       for (const pid of platformIds) {
-        const details = publishDetails(workId, pid, snap)
+        if (contentKind(pid)==='video') continue
+        const draft = publishDetails(workId, pid, snap)
+        if (!draft || !draft.materialKey || body.imageKeys?.[pid] !== draft.materialKey) return response(res,409,{error:'图文素材缺失或已变化，请刷新并核对所选版本。'})
+        const issue = draft.blocked || imageFilesProblem(draft)
+        if (issue) return response(res,409,{error:issue})
+        const target = accountBindings.select(basePlatform(pid), body.accounts?.[pid], draft.channel, resolveAccountAlias)
+        if (!target.binding) return response(res,409,{error:target.error || '请先绑定并选择已核验的发布账号和登录环境。'})
+        const prior = latestTaskForChannel.get(workId,pid)
+        if (prior) {
+          const previous = JSON.parse(getTaskRow.get(prior.id).result_json)
+          if (previous.pageCheckpoint || previous.imageReadback || previous.receipt || previous.checkpoint || validSavedPage(previous)) {
+            return response(res,409,{error:'该类型已有上传页或回执，请先核对原任务，不能重复入队。'})
+          }
+        }
+        drafts.set(pid,draft)
+      }
+      for (const pid of platformIds) {
+        const details = drafts.get(pid) ?? publishDetails(workId, pid, snap)
         if (!details) { skipped.push({ platform: pid, reason: '未知平台' }); continue }
         if (details.blocked) { skipped.push({ platform: pid, reason: details.blocked }); continue }
         if (findActiveTask.get(workId, pid)) { skipped.push({ platform: pid, reason: '该平台已在 Agent 待发队列中' }); continue }
-        const target = accountBindings.select(pid, body.accounts?.[pid], details.channel, resolveAccountAlias)
+        const target = accountBindings.select(basePlatform(pid), body.accounts?.[pid], details.channel, resolveAccountAlias)
         if (target.error) { skipped.push({ platform: pid, reason: target.error }); continue }
         const assignment = body.autoStart === true ? assignPiBot(pid, details.channel, target.binding)
           : target.binding ? { accountProtocol: 1, accountBinding: target.binding, expectedAccount: target.binding.account } : {}
         if (assignment.error) { skipped.push({ platform: pid, reason: assignment.error }); continue }
         const id = `task-${randomUUID().slice(0, 8)}`
-        const initResult = { ...assignment, autoStart: body.autoStart === true, model: body.model ?? null, message: '已加入队列，等待 Agent 接单', log: [{ at: now, status: 'queued', text: note ? `入队备注：${note}` : '已加入待发队列' }] }
+        if (body.schedules && !assignment.accountBinding) {
+          const account = assignment.botBinding?.account || details.channel.account || details.channel.configuredAccount
+          if (account) assignment.expectedAccount = account
+        }
+        const initResult = { ...assignment, dispatchBatch, ...freezeImages(details), ...(body.schedules && { schedule: { at: body.schedules[pid], state: 'requested' } }), autoStart: body.autoStart === true, model: body.model ?? null, message: '已加入队列，等待 Agent 接单', log: [{ at: now, status: 'queued', text: note ? `入队备注：${note}` : '已加入待发队列' }] }
         insertTaskRow.run(id, workId, pid, 'prepare', 'queued', note, JSON.stringify(initResult), now, now)
         created.push(id)
       }
@@ -1673,7 +3171,7 @@ const server = createServer(async (req, res) => {
     }
     if (taskUpdate) {
       if (!req.headers['content-type']?.startsWith('application/json')) return response(res, 415, { error: '请提交 JSON 表单。' })
-      const body = await input(req)
+      const body = await input(req, token ? 256 * 1024 : 16_384)
       const id = req.method === 'PATCH' ? pathname.slice('/api/agent/tasks/'.length) : textField(body?.id, 80)
       const rowBefore = getTaskRow.get(id)
       const sessionError = await taskSessionUpdateProblem(rowBefore, body || {}, token)
@@ -1681,9 +3179,10 @@ const server = createServer(async (req, res) => {
       const result = transaction(() => updateAgentTask(id, body || {}, token))
       if (result.error) return response(res, result.errorStatus, { error: result.error })
       if (result.cancelled) runner.cancel(id)
+      if (rowBefore?.status === 'running' || (body?.scheduleReadback && body.status === 'awaiting_user')) runner.schedule()
       if (result.handOff) handOffTaskSpace(result.handOff)
       for (const item of result.closedSpaces ?? []) {
-        cleanupTaskSpaces({ spaceId: item.spaceId, ...(runner.activeTaskId() !== item.id ? { receiptTask: item.id } : {}) })
+        cleanupTaskSpaces({ spaceId: item.spaceId, ...(!runningIds().includes(item.id) ? { receiptTask: item.id } : {}) })
       }
       return response(res, 200, { task: hydrateTask(getTaskRow.get(id)), tasks: listAgentTasks(), catalog: catalogPayload() })
     }
@@ -1693,6 +3192,7 @@ const server = createServer(async (req, res) => {
       if (!id || !getTaskRow.get(id)) return response(res, 404, { error: '找不到这个 Agent 任务。' })
       if (activeTaskStatuses.has(getTaskRow.get(id).status)) return response(res, 409, { error: '请先取消活动任务。' })
       removeTaskRow.run(id)
+      chatUpdates.emit(id)
       return response(res, 200, { tasks: listAgentTasks(), catalog: catalogPayload() })
     }
     if (req.method === 'GET' && pathname.startsWith('/asset/')) {
@@ -1707,15 +3207,30 @@ const server = createServer(async (req, res) => {
       return path ? file(res, path) : response(res, 404, { error: '工作区中找不到该素材。' })
     }
     if (req.method === 'GET' && pathname === '/api/publish') {
+      if (searchParams.get('method') === 'manual') {
+        if (token != null) return response(res, 409, { error:'任务凭据不能用于手动发布。' })
+        const result = manualDraft(searchParams.get('workId'), searchParams.get('platform'),
+          searchParams.get('scheduledAt') ?? '', searchParams.get('materialKey') ?? '')
+        return result.error ? response(res, result.errorStatus, { error:result.error }) : response(res, 200, result.draft)
+      }
       const draft = publishDetails(searchParams.get('workId'), searchParams.get('platform'))
-      return draft ? response(res, 200, draft) : response(res, 404, { error: '找不到该作品或发布平台。' })
+      return draft ? response(res, 200, { ...draft, watchEnabled: botEnabled('pi-local') }) : response(res, 404, { error: '找不到该作品或发布平台。' })
+    }
+    if (req.method === 'POST' && pathname === '/api/publish-manual') {
+      const body = await requestObject(req, res)
+      if (!body) return
+      const result = transaction(() => registerManualPublication(body))
+      return result.error ? response(res, result.errorStatus, { error:result.error }) : response(res, 200, result)
     }
     if (req.method === 'POST' && pathname === '/api/publish-watch') {
+      if (!botGate('pi-local', res)) return
       const body = await dispatchBody(req, res)
       if (!body) return
+      if (!botGate('pi-local', res)) return
       const workId = textField(body.workId, 120)
       const platform = textField(body.platform, 40)
       if (!workId || !platform) return response(res, 400, { error: '请选择要核对的作品和平台。' })
+      if (body.method === 'manual' || body.scheduledAt || body.materialKey) return response(res, 409, { error:'手动发布不启动自动核对。' })
       const result = transaction(() => watchPublication(workId, platform, body.model, { accountSelection: body.accounts?.[platform] }))
       if (result.error) return response(res, result.errorStatus, { error: result.error })
       if (result.watching) runner.schedule()
@@ -1724,7 +3239,24 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/publish-receipt') {
       if (!req.headers['content-type']?.startsWith('application/json')) return response(res, 415, { error: '请提交 JSON 表单。' })
       const body = await input(req)
-      const rec = transaction(() => recordReceipt(body?.workId, body?.platform, body))
+      const rec = transaction(() => {
+        if (body?.method === 'manual' || body?.scheduledAt || body?.materialKey || scheduleTime(body?.submittedAt) > Date.now()) {
+          return { errorStatus:409, error:'请通过手动登记接口确认实际发布或预约状态。' }
+        }
+        if (typeof body?.workId === 'string' && typeof body.platform === 'string' &&
+            activeTasksForChannel.all(body.workId, body.platform).some(row => {
+              const saved = JSON.parse(row.result_json)
+              return row.mode !== 'receipt' || saved.accountBinding || saved.botBinding || saved.lookupOrigin
+            })) return { errorStatus:409, error:'请通过原任务核对回执。' }
+        if (body?.reportedWorkId != null && !validReportedId(body.reportedWorkId)) return {errorStatus:400,error:'作品编号无效。'}
+        if (body?.draftKey != null) {
+          const original = publishDetails(body.workId, body.platform)
+          if (!body.draftKey || original?.materialKey !== body.draftKey) return {errorStatus:409,error:'素材已变化，请重新核对作品。'}
+          const owner = original.channel.account || original.channel.configuredAccount
+          if (owner && (!body.account || resolveAccountAlias(body.platform, owner) !== resolveAccountAlias(body.platform, body.account))) return {errorStatus:409,error:'平台账号与原作品不符。'}
+        }
+        return recordReceipt(body?.workId, body?.platform, body)
+      })
       if (rec.error) return response(res, rec.errorStatus, { error: rec.error })
       for (const item of rec.closedSpaces ?? []) {
         runner.cancel(item.id)
@@ -1752,13 +3284,34 @@ const server = createServer(async (req, res) => {
       const work = works.find(work => work.id === body?.workId)
       const platform = platforms.find(platform => platform.id === body?.platform)
       if (!work || !platform) return response(res, 400, { error: '请选择工作台里的作品和平台。' })
+      const active = activeTasksForChannel.all(work.id, platform.id)
+      const timed = active.find(row => JSON.parse(row.result_json).schedule)
+      const original = timed && JSON.parse(timed.result_json)
+      if (contentKind(platform.id) !== 'video') {
+        const current = publishDetails(work.id, platform.id, undefined, original)?.channel
+        if (current?.imageTaskId || (!timed && active.some(row => JSON.parse(row.result_json).imageSet)) ||
+            (!current || (platform.id === 'wechat__image_set' && ((body.status !== 'booked' && Object.hasOwn(blockedPublish, body.status)) || body.publishedAt)))) {
+          return response(res,409,{error:'图文素材缺失或已有受保护的图文任务，请先核对原任务。'})
+        }
+      }
+      if (timed || body.takeover) {
+        const guard = body.takeover
+        if (!timed || active.length !== 1 || body.remove || guard?.id !== timed.id || guard.status !== timed.status ||
+            guard.updatedAt !== timed.updated_at || guard.at !== original.schedule.at || guard.state !== original.schedule.state) {
+          return response(res, 409, { error: '定时任务已变更或未确认手动接管，请重新打开登记窗口。' })
+        }
+        if (!['awaiting_login','awaiting_user','queued'].includes(timed.status) || runningIds().includes(timed.id) ||
+            original.chatRequested || original.receiptImmediate || original.lookupOrigin || original.receipt) {
+          return response(res, 409, { error: '任务正在执行或核对，请先停止本轮或等执行结束。' })
+        }
+      }
       if (body.remove === true) {
         removePlan.run(work.id, platform.id)
         return response(res, 200, catalogPayload())
       }
       const { status } = body
       const baseline = work.channels[platform.id]
-      if (typeof status !== 'string' || !Object.hasOwn(states, status) || (status === 'approved' && platform.id !== 'stickers') ||
+      if (typeof status !== 'string' || !Object.hasOwn(states, status) || (status === 'approved' && platform.id !== 'stickers') || (status === 'booked' && platform.id === 'stickers') ||
           (liveStates.includes(baseline?.status) && status !== baseline.status)) {
         return response(res, 400, { error: '请选择适用于该平台的状态。' })
       }
@@ -1770,8 +3323,35 @@ const server = createServer(async (req, res) => {
       const url = textField(body.url, 2000)
       if (url && !isWebLink(url)) return response(res, 400, { error: '作品链接须以 https:// 或 http:// 开头。' })
       if (liveStates.includes(status) && baseline?.stickerSync?.status !== status && !baseline?.publishedAt && !publishedAt) return response(res, 400, { error: '登记发布或上架时，请填写实际时间。' })
-      const plan = { workId: work.id, platform: platform.id, status, scheduledAt, url, account: textField(body.account, 100), note: textField(body.note, 1000) }
+      const account = textField(body.account, 128)
+      if (publishedAt && (!liveStates.includes(status) || scheduleTime(publishedAt) > Date.now())) {
+        return response(res, 400, { error: '实际发布时间不能在未来。已在平台预约的作品请选择「已预约（手动登记）」。' })
+      }
+      if (status === 'booked' && (!scheduledAt || !account || (!timed && active.length))) {
+        return response(res, 400, { error: '登记预约需要平台账号、预约时间，且不能覆盖其他活动任务。' })
+      }
+      const frozenAccount = original?.accountBinding?.account || original?.expectedAccount || original?.schedule.account
+      if (frozenAccount && (!account || resolveAccountAlias(platform.id,account) !== resolveAccountAlias(platform.id,frozenAccount))) {
+        return response(res, 409, { error: '手动接管须保留原任务的平台账号。' })
+      }
       const previousChannel = publishDetails(work.id, platform.id)?.channel
+      if (account && ![previousChannel?.account, previousChannel?.configuredAccount, frozenAccount].includes(account) &&
+          !accountsPayload().accounts.some(row => row.platform === basePlatform(platform.id) && (row.account === account || row.canonical === account))) {
+        return response(res, 400, { error: '请选择该平台已有的账号。' })
+      }
+      const plan = { workId: work.id, platform: platform.id, status, scheduledAt, url, account, note: textField(body.note, 1000) }
+      if (platform.id==='xhs') {
+        const title=textField(body.platformTitle,256)
+        if (title) plan.platformTitle=title
+        if (previousChannel?.publicationSync && previousChannel.account===account &&
+            previousChannel.status===status && previousChannel.platformTitle===title &&
+            (previousChannel.publishedAt||'').replace(' ','T')===publishedAt && (previousChannel.url||'')===url) {
+          for (const key of ['publicationSync','platformWorkId','reportedWorkId','verified','source','receiptEvidence','submittedAt']) {
+            if(previousChannel[key]!==undefined) plan[key]=previousChannel[key]
+          }
+        }
+      }
+      if (isWritten(contentKind(platform.id))) plan.contentType = contentKind(platform.id)
       if (previousChannel?.accountIdentity && previousChannel.status === plan.status &&
           resolveAccountAlias(platform.id, previousChannel.account) === resolveAccountAlias(platform.id, plan.account) &&
           (previousChannel.publishedAt || '').replace(' ', 'T') === publishedAt && (previousChannel.url || '') === plan.url) {
@@ -1781,6 +3361,17 @@ const server = createServer(async (req, res) => {
       if (platform.id === 'stickers') plan.stickerRevision = randomUUID()
       if (publishedAt && status !== 'approved') plan.publishedAt = publishedAt.replace('T', ' ')
       const { finished } = transaction(() => {
+        if (timed) {
+          const manualTakeover = { at: messageTime(), status, scheduledAt, publishedAt, account }
+          plan.manualTaskId = timed.id
+          if (platform.id === 'wechat') plan.contentType = 'video'
+          saveTaskUpdate(timed, 'cancelled', { message: `已手动接管，停止本地自动跟进 · ${states[status]}` }, null, false, { manualTakeover })
+        }
+        if(platform.id==='xhs') {
+          const old=db.prepare("SELECT payload FROM plans WHERE work_id=? AND platform='xhs'").get(work.id)
+          if (status==='booked' && !plan.publicationSync) {plan.source='manual';plan.verified=false}
+          publicationSync.auditManual(old && JSON.parse(old.payload),plan)
+        }
         savePlan.run(work.id, platform.id, JSON.stringify(plan))
         const finished = []
         if (liveStates.includes(status) && (publishedAt || baseline?.publishedAt)) {
@@ -1797,6 +3388,7 @@ const server = createServer(async (req, res) => {
         }
         return { finished }
       })
+      if (timed) runner.schedule()
       for (const item of finished) {
         runner.cancel(item.id)
         cleanupTaskSpaces({ spaceId: item.spaceId, receiptTask: item.id })
@@ -1805,12 +3397,13 @@ const server = createServer(async (req, res) => {
     }
     return response(res, 404, { error: '找不到这个页面。' })
   } catch (error) {
+    if (!res.headersSent && error.message === 'storage_locked') return response(res,409,{error:'工程正在清理制作缓存，请稍后重试。'})
     console.error(error)
     if (!res.headersSent) response(res, 500, { error: '无法读取工作区或保存记录。请查看启动窗口。' })
     else res.destroy()
   }
 })
-process.on('exit', () => { trafficSync.stop(); stickerSync.stop(); runner.stop(); forgetControl() })
+process.on('exit', () => { trafficSync.stop(); stickerSync.stop(); runner.stop(); workReviews.stop(); void botRuntimes?.dispose(); forgetControl() })
 server.listen(port, host, () => {
   const boundPort = server.address().port
   const record = controlPath(boundPort)
@@ -1836,9 +3429,13 @@ server.listen(port, host, () => {
       if (Number.isSafeInteger(taskSpaceId) && taskSpaceId > 0) handOffTaskSpace({ spaceId: taskSpaceId, pageLabel })
     } catch { /* Best-effort handoff for persisted waiting spaces on boot. */ }
   }
+  abandonToolTurns('工作台已重启，上次未完成的工具请求已停止。')
+  if (!botEnabled('pi-local')) runner.pause()
   runner.start()
+  refreshMessages()
   stickerSync.start()
   trafficSync.start()
+  publicationSync.start()
   const address = `http://${host}:${server.address().port}`
   console.log(`洞察  ${address}`)
   if (process.argv.includes('--open') && process.platform === 'win32') {

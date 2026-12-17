@@ -9,7 +9,7 @@ const watching = { taskId: 'task-a', status: 'awaiting_user', watching: true, me
 test('worker opens or reuses the platform before registering and records both outcomes', async t => {
   const records = {}
   let listener, tabOpen = false, createFails = false, panelFails = false, blocked = false
-  let response = watching, materialKey = 'first'
+  let watchEnabled = true, response = watching, materialKey = 'first'
   const operations = []
   const event = { addListener() {} }
   const session = { get: async () => records, set: async items => Object.assign(records, items) }
@@ -21,7 +21,7 @@ test('worker opens or reuses the platform before registering and records both ou
       return Response.json(response)
     }
     assert.equal(url, `${deskOrigin}/api/publish?workId=work-a&platform=xhs`)
-    return Response.json({ materialKey, platform: { name: '小红书', upload }, blocked: blocked && '已有发布记录。' })
+    return Response.json({ watchEnabled, materialKey, platform: { name: '小红书', upload }, blocked: blocked && '已有发布记录。' })
   })
   globalThis.chrome = {
     runtime: { onInstalled: event, onStartup: event, onMessage: { addListener(fn) { listener = fn } } },
@@ -49,6 +49,11 @@ test('worker opens or reuses the platform before registering and records both ou
   assert.equal((await open()).watch.watching, true)
   assert.equal(records[slot(7)].freshTab, true)
   assert.deepEqual(operations.splice(0), ['create', 'watch'])
+  watchEnabled = false
+  assert.equal((await open()).watch.status, 'bot_stopped')
+  assert.deepEqual(operations.splice(0), ['reuse'])
+  assert.equal(records[slot(7)].watch.message, '')
+  watchEnabled = true
   response = { taskId: 'other', status: 'running', watching: false, message: '尚未启动核对。' }
   assert.equal((await open()).watch.watching, false)
   assert.deepEqual(operations.splice(0), ['reuse', 'watch'])
@@ -82,4 +87,12 @@ test('missing API, malformed JSON, incomplete task or network error cannot confi
     assert.match(watch.message, /无法确认/)
     mock.mock.restore()
   }
+})
+
+test('only a stopped Bot race silently skips registration', async t => {
+  const mock = t.mock.method(globalThis, 'fetch', async () => Response.json({code:'BOT_STOPPED', error:'发布 Bot已停止，请先启动。'}, {status:409}))
+  assert.equal((await registerPublishWatch(deskOrigin, selection, false)).status, 'bot_stopped')
+  assert.equal(mock.mock.callCount(), 0)
+  assert.equal((await registerPublishWatch(deskOrigin, selection)).message, '')
+  assert.equal(mock.mock.callCount(), 1)
 })

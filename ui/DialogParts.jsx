@@ -1,4 +1,5 @@
 import React, { useLayoutEffect, useRef, useState } from 'react'
+import { workPlatforms } from './shared'
 import * as Dialog from '@radix-ui/react-dialog'
 
 export function Modal({ id, titleId, className = '', setDialog, children, ...attributes }) {
@@ -25,9 +26,7 @@ export function Cancel({ id, children = '取消' }) {
   return <Dialog.Close className="btn btn-pill" data-close={id}>{children}</Dialog.Close>
 }
 
-export function FormError({ id, message }) {
-  return <p id={id} className="form-error wide" role="alert" hidden={!message}>{message}</p>
-}
+export { FormError } from './FormControls'
 
 // Refresh after every successful write, even if the user has since opened another dialog.
 export function useDialogSave({ refresh, reportError, setDialog }) {
@@ -67,6 +66,6 @@ export function useDialogSave({ refresh, reportError, setDialog }) {
 }
 
 export function publishPlatforms(work, { catalog, publishBlocked }) {
-  const available = catalog.platforms.filter(({ id }) => !publishBlocked.has(work.channels[id]?.status))
+  const available = workPlatforms(work, catalog.platforms).filter(({ id }) => !publishBlocked.has(work.channels[id]?.status))
   return [...available.filter(({ id }) => work.channels[id]), ...available.filter(({ id }) => !work.channels[id])]
 }

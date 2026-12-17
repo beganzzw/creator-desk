@@ -1,0 +1,225 @@
+// Server: await readXhsList({ accountBinding }) or readXhsList({ account, nativeId }).
+// Read both list filters. Missing rows never attest removal or failure.
+import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { validAccountBinding, validAccountIdentity } from '../account-bindings.mjs'
+import { egoExecutable } from '../browser-profile.mjs'
+import { accountEntries, inspectAccount, readProfiles, safeSessionReason } from './browser-account-session.mjs'
+
+const marker = 'XHS_LIST_JSON='
+function fail(reason) { throw new Error(reason) }
+function validate(job) {
+  const b = job?.accountBinding
+  if (b != null && (!validAccountBinding(b, 'xhs') ||
+    (job.account != null && job.account !== b.account) || (job.nativeId != null && job.nativeId !== b.nativeId))) fail('invalid_input')
+  const { account, nativeId } = b ?? job ?? {}
+  if (typeof account !== 'string' || !account.trim() || account !== account.trim() || account.length > 128 ||
+    !validAccountIdentity('xhs', { nativeType: 'xhs.user', nativeId }) ||
+    (job.platform != null && job.platform !== 'xhs') || (job.profileId != null && job.profileId !== b?.profileId)) fail('invalid_input')
+  return { ...(b && {accountBinding:b}), account, nativeId, interactive:job.interactive===true }
+}
+
+// Read only card metadata. Never classify from the title, action buttons, metrics or the clock.
+export function parseXhsCard({ id, title, type, duration, time, tags = [] }) {
+  const statusText = [...new Set([...tags, time].filter(Boolean))].join(' ')
+  const states = new Set()
+  const labels = [...tags, time].filter(Boolean)
+  if (labels.includes('定时发布') && /^20\d\d[-年]/.test(time || '')) states.add('scheduled')
+  for (const label of labels) {
+    if (/^(?:审核未通过|未通过审核|笔记未通过审核|发布失败|定时发布失败|审核失败)(?:$|[\s：:])/.test(label)) states.add('failed')
+    else if (/^(?:定时发布已取消|已取消定时发布|预约已取消)$/.test(label)) states.add('cancelled')
+    else if (/^(?:审核中|正在审核|笔记审核中)(?:$|[\s：:])/.test(label)) states.add('reviewing')
+    else if (/^(?:定时发布(?:时间|于)?\s*[:：]?\s*20\d\d|将于\s*20\d\d.+发布$|20\d\d.+定时发布$|定时中$|待定时发布$)/.test(label)) states.add('scheduled')
+    else if (/^(?:已发布|发布于)(?:$|[\s：:]|\d)/.test(label)) states.add('published')
+  }
+  const contentType = type === 'video' ? 'video' : ['normal','image'].includes(type) ? 'image_set' : type === 'article' ? 'article' : null
+  const validDuration = contentType === 'video' && typeof duration === 'string' && /^(?:\d+:[0-5]\d|\d{1,2}):[0-5]\d$/.test(duration)
+  const times = [...new Set(statusText.match(/20\d{2}(?:-\d\d-\d\d |年\d\d月\d\d日\s*)(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?/g))]
+    .map(t => t.replace(/年|月/g, '-').replace(/日\s*/, ' '))
+  const timeValue = times.length === 1 ? times[0] : null
+  const date = timeValue && new Date(timeValue.replace(' ', 'T') + 'Z')
+  const validTime = date && Number.isFinite(+date) && date.toISOString().replace('T', ' ').startsWith(timeValue)
+  return { id: typeof id === 'string' && /^[a-f\d]{24}$/i.test(id) ? id : null, title: title || null,
+    contentType, duration: validDuration ? duration : null,
+    durationSeconds: validDuration ? duration.split(':').reduce((n, v) => n * 60 + Number(v), 0) : null,
+    time: validTime ? timeValue : null, timeText: time || null, statusText: statusText || null,
+    status: states.size === 1 && !/未发布|草稿|已删除/.test(statusText) ? [...states][0] : 'unknown' }
+}
+
+function readView({ url, name, published, action }) {
+  if (location.origin + location.pathname.replace(/\/$/, '') !== url) return { error: 'creator_page_unverified' }
+  const shown = (root, selector) => [...root.querySelectorAll(selector)].filter(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden')
+  const text = el => el.innerText.trim()
+  const one = (root, selector) => {
+    const nodes = shown(root, selector)
+    return nodes.length === 1 ? text(nodes[0]) : null
+  }
+  if (one(document, '.user-info .name-box') !== name) return { error: 'account_unverified' }
+  const tab = one(document, '.notes-container .tab-list .tab-item--active')
+  const lists = shown(document, '.notes-container .d-tabs-pane > .content')
+  const publishedTab = /^已发布(?:\s*[（(]?(\d+)[)）]?)?$/
+  const match = (published ? publishedTab : /^全部(?:笔记)?(?:\s*[（(]?(\d+)[)）]?)?$/).exec(tab || '')
+  if (!match || lists.length !== 1) return { error: 'unverified_result' }
+  if (action === 'published') {
+    // The only allowed click is the exact read-only filter in the manager tab strip.
+    const tabs = shown(document, '.notes-container .tab-list .tab-item').filter(el => publishedTab.test(text(el)))
+    if (published || tabs.length !== 1 || tabs[0].closest('.note-card, form')) return { selected: false }
+    const previousPane = [...document.querySelectorAll('.notes-container .d-tabs-pane > .content')].indexOf(lists[0])
+    tabs[0].click()
+    return { selected: true, previousPane }
+  }
+  const cards = shown(lists[0], '.note-card')
+  if (!cards.length && !/^(?:暂无笔记|暂无作品|还没有发布作品|暂无内容|暂无数据)$/.test(text(lists[0]))) return { error: 'unverified_result' }
+  const ended = shown(lists[0], '[class*="load-more"],[class*="loading-text"],[class*="no-more"],.end-text')
+    .some(el => !el.closest('.note-card') && /^(?:没有更多(?:笔记|了)?|暂无更多|已全部加载|已经到底了?)$/.test(text(el)))
+  if (action === 'scroll') lists[0].scrollTop = lists[0].scrollHeight
+  return { ended, total: match[1] == null ? null : Number(match[1]), cards: cards.map(card => {
+    let note
+    try { note = JSON.parse(card.getAttribute('data-impression')).noteTarget.value } catch { /* Missing metadata stays null. */ }
+    const play=one(card,'.note-card__cover .play_time_wrap .play_time')
+    const video=play && /^(?:\d+:)?\d{1,2}:[0-5]\d$/.test(play) && shown(card,'.note-card__cover .play').length===1
+    const type=note?.noteType ?? note?.type
+    return { id: note?.noteId, type: video ? (type==null || type==='video' ? 'video' : null) : type, title: one(card, '.note-card__title'),
+      time: one(card, '.note-card__time'), duration: play || one(card, '[class*="duration"]'),
+      tags: shown(card, '.status,.note-card__schedule,.note-card__status,[class*="note-card__tag"],.note-card__row--tags-placeholder,.note-card__row--time').flatMap(el => text(el).split(/\n+/).map(s => s.trim())) }
+  }) }
+}
+
+// Completeness requires a continuous list from the first card, with distinct native IDs.
+async function readTab(page, ctx, deadline) {
+  const sample = async action => {
+    const view = await page.evaluate(readView, { ...ctx, action })
+    if (view.error) fail(view.error)
+    return view
+  }
+  let view = await sample(), rows = view.cards.map(parseXhsCard)
+  const total = view.total
+  for (let step = 0; ; step++) {
+    const ids = new Set(rows.map(r => r.id))
+    const unique = !ids.has(null) && ids.size === rows.length
+    const complete = unique && (total == null ? view.ended && rows.length > 0 : rows.length === total)
+    if (complete || !unique || !rows.length || view.ended || (total != null && rows.length >= total) || step >= 40 || Date.now() >= deadline) {
+      return { rows, complete: !!complete }
+    }
+    await sample('scroll')
+    let next
+    for (let poll = 0; poll < 16; poll++) {
+      await page.waitForTimeout(250)
+      next = await sample()
+      if (next.cards.length !== rows.length || next.ended) break
+    }
+    if (next.total !== total || rows.some((r,i) => r.id !== next.cards[i]?.id) ||
+      (next.cards.length === rows.length && !next.ended)) return { rows, complete: false }
+    view = next
+    rows = view.cards.map(parseXhsCard)
+  }
+}
+
+export async function collectXhsList(input, runtime = globalThis) {
+  const job = validate(input)
+  const { profiles } = await readProfiles(runtime)
+  const selected = profiles?.filter(p => job.accountBinding ? p.id === job.accountBinding.profileId : p.isDefault)
+  if (selected?.length !== 1) fail('profile_unavailable')
+  const profileId = selected[0].id, name = `小红书笔记只读核对 ${randomUUID()}`
+  const task = await runtime.taskSpace(name, { profileId })
+  const checkSpace = async () => {
+    const found = (await runtime.listTaskSpaces()).filter(s => s.id === task.spaceId)
+    if (found.length !== 1 || found[0].name !== name || found[0].ownership !== 'agent') fail('browser_control_required')
+    if (found[0].profileId !== profileId) fail('task_space_profile_mismatch')
+  }
+  let controlled = true
+  try {
+    await checkSpace()
+    const page = task.page('p1'), url = accountEntries.xhs
+    await page.goto(url, { timeout: 20000 })
+    const verify = async () => {
+      const identity = await inspectAccount(page, 'xhs')
+      if (identity.error==='login_required' && job.interactive) {
+        await checkSpace()
+        await task.handOff()
+        controlled=false
+      }
+      if (identity.error) fail(identity.error)
+      if (identity.nativeType !== 'xhs.user' || identity.nativeId !== job.nativeId) fail('account_mismatch')
+      return identity
+    }
+    const first = await verify()
+    const waitForList = (previousPane = null) => page.waitForFunction(previous => {
+      const tab = document.querySelector('.notes-container .tab-list .tab-item--active')
+      const lists = [...document.querySelectorAll('.notes-container .d-tabs-pane > .content')]
+      return tab && (previous === null || tab.innerText.trim().startsWith('已发布')) && document.querySelector('.user-info .name-box') &&
+        lists.some((el, index) => (previous === null || lists.length === 1 || index !== previous) && el.getClientRects().length &&
+          (el.querySelector('.note-card') || /^(暂无笔记|暂无作品|还没有发布作品|暂无内容|暂无数据)$/.test(el.innerText.trim())))
+    }, previousPane, { timeout: 10000 })
+    await waitForList()
+    const ctx = { url, name: first.name }, deadline = Date.now() + 22000
+    const all = await readTab(page, ctx, deadline)
+    const selection = await page.evaluate(readView, { ...ctx, action: 'published' })
+    if (selection.error) fail(selection.error)
+    if (selection.selected) {
+      await waitForList(selection.previousPane)
+      const published = await readTab(page, { ...ctx, published: true }, deadline)
+      const confirmed = new Map()
+      for (const r of published.rows) {
+        if (r.id) confirmed.set(r.id, confirmed.has(r.id) ? null : r)
+      }
+      for (const row of all.rows) {
+        const other = confirmed.get(row.id)
+        if (!other) continue
+        if (!row.title || row.title !== other.title || (row.time && other.time && row.time !== other.time) ||
+          [row, other].some(r => !['unknown','published'].includes(r.status) || /未发布|草稿|已删除|未通过/.test(r.statusText || ''))) {
+          row.status = 'unknown'
+          continue
+        }
+        row.status = 'published'
+        row.verifiedBy = '已发布'
+      }
+    }
+    for (const row of all.rows) {
+      if (row.status === 'published' && !row.verifiedBy) row.status = 'unknown'
+    }
+    const last = await verify()
+    if (last.name !== first.name) fail('account_mismatch')
+    await checkSpace()
+    return { identity: { nativeType: last.nativeType, nativeId: last.nativeId, profileId }, account: job.account,
+      observedAccount: last.name, ...all }
+  } catch (error) {
+    if (safeSessionReason(error) === 'browser_control_required') controlled = false
+    throw error
+  } finally {
+    if (controlled) {
+      const owned = (await runtime.listTaskSpaces()).find(s => s.id === task.spaceId && s.name === name && s.ownership === 'agent')
+      if (!owned) fail('browser_control_required')
+      await task.finish({ keep: [] })
+    }
+  }
+}
+
+export async function readXhsList(input) {
+  const job = validate(input), dir = await mkdtemp(join(tmpdir(), 'desk-xhs-list-'))
+  try {
+    const path = join(dir, 'input.json'), worker = new URL(import.meta.url)
+    await writeFile(path, JSON.stringify(job), { flag: 'wx', mode: 0o600 })
+    worker.searchParams.set('input', path)
+    const { stdout, stderr } = await promisify(execFile)(egoExecutable(), ['nodejs', '-e', `await import('${worker.href.replaceAll("'", '%27')}')`],
+      { windowsHide: true, timeout: 90000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8' }).catch(e => fail(safeSessionReason(e)))
+    const lines = [stdout, stderr].flatMap(s => s.split(/\r?\n/)).filter(s => s.startsWith(marker))
+    if (lines.length !== 1) fail('unverified_result')
+    const result = JSON.parse(lines[0].slice(marker.length))
+    if (result.error) fail(result.error)
+    const identity = result.identity
+    if (!Array.isArray(result.rows) || identity?.nativeType !== 'xhs.user' || identity.nativeId !== job.nativeId ||
+      !identity.profileId || (job.accountBinding && identity.profileId !== job.accountBinding.profileId)) fail('unverified_result')
+    return result
+  } finally { await rm(dir, { recursive: true, force: true }) }
+}
+
+const path = new URL(import.meta.url).searchParams.get('input')
+if (path) {
+  try { console.log(marker + JSON.stringify(await collectXhsList(JSON.parse(await readFile(path, 'utf8'))))) }
+  catch (error) { console.log(marker + JSON.stringify({ error: safeSessionReason(error) })) }
+}

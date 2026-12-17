@@ -1,4 +1,12 @@
 export const adaptable = {
+  wechat: {
+    id: 'wechat', name: '微信公众号', origin: 'https://mp.weixin.qq.com',
+    paths: ['/cgi-bin/appmsg', '/cgi-bin/video_edit', '/cgi-bin/operate_video'],
+    manualOnly: true,
+    title: 'input[placeholder*="标题"], input[name="title"], input#js_title',
+    body: 'textarea[placeholder*="简介"], textarea[placeholder*="描述"], textarea[name="desc"], textarea#js_desc',
+    topicsInBody: false, coverPreference: '16:9',
+  },
   douyin: {
     id: 'douyin',
     name: '抖音',
@@ -73,13 +81,29 @@ export const adaptable = {
   },
 }
 
-export function inspectCreatorPage(site) {
+// Serialized by chrome.scripting. Resolve the same form again at file handoff.
+export function inspectCreatorPage(site, command = null) {
   const paths = Array.isArray(site.paths) ? site.paths : [site.path]
-  const onOrigin = location.origin === site.origin
-  const onUploadPath = onOrigin && paths.some(prefix => location.pathname.startsWith(prefix))
+  const wechat = site.id === 'wechat' || location.hostname === 'mp.weixin.qq.com'
+  const onOrigin = location.origin === site.origin && (!wechat || (site.id === 'wechat' && location.origin === 'https://mp.weixin.qq.com'))
+  const params = new URLSearchParams(location.search)
+  const action = params.get('action')
+  const videoRoute = !['type', 'action', 't', 'oper', 'isNew'].some(key => params.getAll(key).length > 1) &&
+    !['appmsgid', 'video_id', 'vid'].some(key => params.has(key)) &&
+    (!params.has('isNew') || params.get('isNew') === '1') &&
+    (location.pathname === '/cgi-bin/appmsg'
+      ? !params.has('oper') && action === 'edit' && params.get('type') === '15' && (!params.has('t') || /^media\/(?:appmsg_edit_v2|video_edit)$/.test(params.get('t')))
+      : (!params.has('type') || params.get('type') === '15') && !params.has('t') &&
+        ((location.pathname === '/cgi-bin/video_edit' && !params.has('oper') && (!action || action === 'edit')) ||
+         (location.pathname === '/cgi-bin/operate_video' && (action === 'edit' && !params.has('oper') || !action && params.get('oper') === 'add'))))
+  const xhs = site.id === 'xhs'
+  const xhsRoute = location.pathname === '/publish/publish' && params.getAll('target').length <= 1 &&
+    (!params.has('target') || params.get('target') === 'video') && ![...params.keys()].some(k => /^(note_?id|draft_?id|edit|id)$/i.test(k))
+  const onUploadPath = onOrigin && (xhs ? xhsRoute : wechat ? videoRoute : paths.some(prefix => location.pathname.startsWith(prefix)))
   const text = (document.body?.innerText ?? '').slice(0, 1200)
   const loginRequired = /login|passport|signin|oauth/i.test(location.pathname + location.search)
-    || (!onOrigin && /扫码登录|验证码登录|手机号登录|登录/i.test(text))
+    || ((!onOrigin || wechat || xhs) && /扫码登录|验证码登录|手机号登录|请先登录/.test(text))
+    || (!onOrigin && /登录/.test(text))
 
   const visibleUnique = selector => {
     if (!selector) return null
@@ -90,21 +114,113 @@ export function inspectCreatorPage(site) {
     return null
   }
 
-  const inputs = Array.from(document.querySelectorAll('input[type="file"]')).filter(input => !input.disabled)
-  const videoInputs = inputs.filter(input => /video\/|\.mp4\b/i.test(input.accept))
-  const videoInput = videoInputs.length === 1 ? videoInputs[0] : (inputs.length === 1 && !inputs[0].accept ? inputs[0] : null)
-  const coverInputs = inputs.filter(input => /image\/|\.(png|jpe?g|webp)\b/i.test(input.accept))
-
+  const store = globalThis.__deskVideoState ??= { sent: new Set(), used: new WeakSet(), pending: new Map() }
+  const visible = node => node.getClientRects().length && !node.closest('[hidden],[inert],[aria-hidden="true"]') && node.checkVisibility?.() !== false
+  const all = (root, selector) => Array.from(root.querySelectorAll(selector))
+  const forms = 'form,[role="form"],.video-editor,.video_editor,#js_video_editor,.publish-form,.upload-form,ytcp-uploads-dialog'
+  const inputs = all(document, 'input[type="file"]').filter(input => !input.matches(':disabled'))
+  const videos = inputs.filter(input => /video\/|\.(mp4|mov|m4v|avi|wmv|flv|mkv|webm)\b/i.test(input.accept))
+  const fallback = !wechat && !videos.length && inputs.length === 1 && !inputs[0].accept && /上传视频|选择视频|发布视频|拖拽视频|Upload video/i.test(text)
+  const video = videos.length === 1 ? videos[0] : fallback ? inputs[0] : null
+  const title = visibleUnique(site.title), body = visibleUnique(site.body)
+  const form = (video || title || body)?.closest(forms)
+  const belongs = node => form && node?.closest(forms) === form && (!node.form || form.contains(node.form))
+  const ready = onUploadPath && !loginRequired
+  const videoArea = video?.closest('#js_video_upload,#js_video_uploader,.video-upload,.video_uploader,.video-upload-container,[data-type="video"]')
+  const accepts = (input, mime, extension) => input.accept.split(',').some(value => {
+    const type = value.trim().toLowerCase()
+    return type === mime || type === extension || type === `${mime.split('/')[0]}/*`
+  })
+  const acceptsVideo = video && accepts(video, 'video/mp4', '.mp4') && video.accept.split(',').every(type => /^(video\/[\w.*+-]+|\.(mp4|mov|m4v|avi|wmv|flv|mkv|webm))$/i.test(type.trim()))
+  const videoEditor = video && belongs(video) && !video.multiple && acceptsVideo &&
+    (title || body || videoArea || /上传视频|选择视频|视频上传/.test(form.innerText))
+  const previous = store.editor
+  const sameEditor = previous && previous.form === form && previous.href === location.href && (!videos.length || previous.video === video)
+  const editor = ready && form && visible(form) && (!title || belongs(title)) && (!body || belongs(body)) &&
+    (!wechat || (previous ? sameEditor : videoEditor))
+  // XHS mounts the drop zone before the title/body form, with a hidden file input.
+  let xhsZone = null
+  if (xhs && video) {
+    for (let node = video.parentElement; node && node !== document.body; node = node.parentElement) {
+      if (node.matches('[role="tabpanel"][aria-hidden="true"],.upload-content[hidden]')) break
+      if (!node.matches('[class*="upload" i],[data-type="video"],form,[role="form"]') || !visible(node)) continue
+      if (/上传视频|选择视频|视频上传|拖[拽动放].{0,12}视频|点击上传.{0,6}视频/.test(node.innerText)) {
+        xhsZone = node
+        break
+      }
+    }
+  }
+  const wrongTab = xhs && all(document, '.creator-tab.active,.tab.active,.active-tab,[role="tab"][aria-selected="true"]').some(n => visible(n) && /图文|图片|长文|文章/.test(n.innerText))
+  const xhsInput = xhsZone && !wrongTab && !video.closest('[inert],[aria-disabled="true"]') &&
+    (accepts(video, 'video/mp4', '.mp4') || fallback) && !/image\/|\.(png|jpe?g|webp)\b/i.test(video.accept)
+  const usableVideo = ready && video && (xhs ? xhsInput : visible(video.parentElement) && (wechat ? editor && videoEditor :
+    (belongs(video) || (videoArea && visible(videoArea)))))
+  const busy = form && (form.querySelector('video[src],video source[src],[data-video-id]:not([data-video-id=""]),[role="progressbar"],progress') || /上传中|转码中|正在上传|上传成功|重新上传视频|更换视频/.test(form.innerText))
+  const occupied = wechat && form && all(form, `${site.title},${site.body}`).some(n => n.value?.trim())
+  const xhsOccupied = xhs && (all(document, 'video[src],video source[src],[data-video-id]:not([data-video-id=""]),[role="progressbar"],progress,.upload-progress').some(n => visible(n.closest('video') || n)) ||
+    /正在上传|上传中|转码中|重新上传视频|更换视频|取消上传/.test(text) ||
+    all(document, `${site.title},${site.body}`).some(n => visible(n) && (n.value ?? n.innerText)?.trim()))
+  const selected = Boolean(xhsOccupied || video?.files.length || store.sent.has('video') || busy || occupied)
+  const crop = all(document, '[role="dialog"],dialog,.cropper-container,[class*="crop-dialog"],[class*="crop_modal"]').some(node => visible(node) && node !== form && !node.contains(form))
+  const uploadProblem = xhs && (wrongTab ? '请切换到小红书「上传视频」标签。' :
+    crop ? '请先处理小红书页面上的弹窗。' : videos.length > 1 ? '检测到多个视频上传框，未选择文件。' : '')
+  const covers = []
+  let coverNeedsReview = crop
+  if (editor && !crop && (video || sameEditor || (title && body))) for (const input of inputs) {
+    if (!belongs(input) || input.multiple || !input.accept.split(',').every(t => /^(image\/[\w.*+-]+|\.(png|jpe?g|webp))$/i.test(t.trim()))) continue
+    const host = input.parentElement
+    if (!visible(host)) continue
+    const local = host !== form && host.querySelectorAll('input[type="file"]').length === 1
+    const hint = [input.name, input.id, input.className, input.title, input.getAttribute('aria-label'), input.dataset.ratio, input.dataset.orientation,
+      ...Array.from(input.labels || [], label => label.innerText), local && host.innerText, local && host.className,
+      local && host.dataset.ratio, local && host.dataset.orientation, local && host.getAttribute('aria-label')].join(' ')
+    if (!/封面|cover|thumbnail|缩略图/i.test(hint) || /头像|水印|avatar/i.test(hint)) continue
+    const ratios = [...new Set(Array.from(hint.matchAll(/(\d+(?:\.\d+)?)\s*[:：x×]\s*(\d+(?:\.\d+)?)/gi), m => `${m[1]}:${m[2]}`))]
+    const wide = /横|landscape|horizontal|16:9|4:3/i.test(hint + ' ' + ratios.join(' '))
+    const tall = /竖|portrait|vertical|3:4|9:16/i.test(hint + ' ' + ratios.join(' '))
+    if (/裁剪|裁切|crop/i.test(hint) || (wide && tall) || ratios.length > 1 ||
+      (ratios.length && !['16:9', '4:3', '3:4', '9:16'].includes(ratios[0]))) {
+      coverNeedsReview = true
+      continue
+    }
+    const slot = wide ? 'landscape' : tall ? 'portrait' : 'cover'
+    const chosen = !!(input.files.length || store.used.has(input) || store.sent.has(slot) || (local && (host.querySelector('img[src]:not([src=""]),[style*="background-image"]') || /更换|重新上传|已选择/.test(hint))))
+    covers.push({ input, slot, ratio: ratios[0] || '', selected: chosen })
+  }
+  const unique = covers.filter(c => covers.length === 1 || (c.slot !== 'cover' && covers.every(other => other === c || other.slot !== c.slot)))
+  if (command) {
+    const { id, slot, phase } = command
+    const cover = unique.find(c => c.slot === slot)
+    const input = slot === 'video' ? !uploadProblem && usableVideo && video : cover?.input
+    if (wechat && !(command.userInitiated === true && command.accountVerified === true)) return { error: '请点击并核实公众号账号。' }
+    if (!input || (cover && command.ratio !== cover.ratio)) return { error: '无法确认唯一上传控件，请手动选择文件并核对裁切。' }
+    if (slot === 'video' ? selected : cover.selected) return { alreadySelected: true, fileName: input.files[0]?.name || '' }
+    if (input.accept && !accepts(input, command.mime, command.extension)) return { error: '文件格式不符合上传要求，请手动选择。' }
+    if (phase === 'begin') {
+      if ([...store.pending.values()].some(t => t.slot === slot || t.input === input)) return { error: '该文件正在传输，未重复上传。' }
+      store.pending.set(id, { slot, input, form, xhsZone, href: location.href, parts: [] })
+      return { ready: true }
+    }
+    const transfer = store.pending.get(id)
+    if (!transfer || transfer.input !== input || transfer.xhsZone !== xhsZone || transfer.form !== form || transfer.href !== location.href || transfer.slot !== slot) return { error: '上传表单已变化，未传入文件。' }
+    const file = new File(transfer.parts, command.name, { type: command.mime })
+    if (!file.size || file.size !== command.size) return { error: '文件传输不完整。' }
+    const data = new DataTransfer()
+    data.items.add(file)
+    input.files = data.files
+    store.sent.add(slot)
+    store.used.add(input)
+    if (wechat && slot === 'video') store.editor = { form, href: location.href, video }
+    input.dispatchEvent(new Event('input', { bubbles: true, composed: true }))
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+    return { ok: true }
+  }
   return {
-    url: location.href,
-    onOrigin,
-    onUploadPath,
-    loginRequired,
-    hasVideoInput: Boolean(videoInput),
-    hasVideoSelected: Boolean(videoInput?.files?.length),
-    hasTitle: Boolean(visibleUnique(site.title)),
-    hasBody: Boolean(visibleUnique(site.body)),
-    hasCoverInput: coverInputs.length === 1,
+    url: wechat ? location.origin + location.pathname : location.href, onOrigin, onUploadPath, loginRequired,
+    uploadProblem, hasVideoInput: Boolean(!uploadProblem && usableVideo), hasVideoSelected: selected,
+    hasTitle: Boolean(title), hasBody: Boolean(body), hasCoverInput: !!unique.length,
+    coverNeedsReview: coverNeedsReview || covers.length !== unique.length,
+    coverSlots: unique.map(({ slot, ratio, selected }) => ({ slot, ratio, selected })),
   }
 }
 
@@ -114,8 +230,18 @@ export function fillCreatorPage(site, copy, options = {}) {
     return { error: '请先登录并打开对应的视频发布表单。' }
   }
 
+  const wechat = site.id === 'wechat' || location.hostname === 'mp.weixin.qq.com'
+  const editor = globalThis.__deskVideoState?.editor
+  if (wechat && (site.id !== 'wechat' || location.origin !== 'https://mp.weixin.qq.com' ||
+    options.fromAutoStart || options.userInitiated !== true || options.accountVerified !== true || editor?.href !== location.href || !editor.form.isConnected)) {
+    return { error: '请核实公众号账号，并在本次视频编辑页点击填写。' }
+  }
   const findControl = selector => {
     if (!selector) return null
+    if (wechat) {
+      const nodes = [...editor.form.querySelectorAll(selector)].filter(n => n.getClientRects().length && !n.disabled && !n.readOnly)
+      return nodes.length === 1 ? nodes[0] : null
+    }
     for (const part of selector.split(',').map(s => s.trim()).filter(Boolean)) {
       const elements = Array.from(document.querySelectorAll(part)).filter(node => node.getClientRects().length && !node.disabled && !node.readOnly)
       if (elements.length === 1) return elements[0]
@@ -158,7 +284,7 @@ export function fillCreatorPage(site, copy, options = {}) {
   const expectedBody = bodyParts.join('\n\n').trim()
 
   const titleNode = expectedTitle ? findControl(site.title) : null
-  const bodyNode = expectedBody ? (findControl(site.body) ?? findControl('[contenteditable="true"]')) : null
+  const bodyNode = expectedBody ? (findControl(site.body) ?? (wechat ? null : findControl('[contenteditable="true"]'))) : null
 
   if ((expectedTitle && !titleNode) || (expectedBody && !bodyNode)) {
     return { code: 'form_not_ready', error: '发布页尚未出现唯一的标题或正文控件。传完成片后会自动重试，也可以复制文案手动填写。' }
@@ -185,7 +311,7 @@ export function fillCreatorPage(site, copy, options = {}) {
   }
 
   let tagsFilled = 0
-  if (includeTopics && !site.topicsInBody && site.tagInput && copy.topics) {
+  if (!wechat && includeTopics && !site.topicsInBody && site.tagInput && copy.topics) {
     const tagBox = findControl(site.tagInput)
     if (tagBox) {
       const tags = copy.topics.split(/[\s,，、#＃]+/).map(t => t.trim()).filter(Boolean).slice(0, 10)
@@ -239,34 +365,66 @@ function mimeFromPath(path) {
   return 'video/mp4'
 }
 
-export async function uploadCreatorFile(tabId, site, asset, url, { kind = 'video', onProgress, signal } = {}) {
-  await chrome.scripting.executeScript({ target: { tabId }, files: ['upload-bridge.js'] })
-  const port = chrome.tabs.connect(tabId, { name: 'creator-desk-upload', frameId: 0 })
-  let queued
-  port.onMessage.addListener(message => queued?.(message))
-  port.onDisconnect.addListener(() => queued?.({ error: '发布页已关闭或切换，请重新打开。' }))
-
-  function send(data) {
-    return new Promise((resolve, reject) => {
-      if (signal?.aborted) return reject(new Error('已取消自动填写。'))
-      const timeout = setTimeout(() => finish({ error: '发布页没有响应，请用页面的文件选择按钮上传。' }), 12000)
-      function finish(message) {
-        clearTimeout(timeout)
-        queued = null
-        if (message.error) reject(new Error(message.error))
-        else resolve(message)
-      }
-      queued = finish
-      try { port.postMessage(data) } catch { finish({ error: '发布页已关闭或切换，请重新打开。' }) }
-    })
+function requireVerifiedClick(site, options) {
+  if ((site.id === 'wechat' || site.origin === adaptable.wechat.origin) &&
+      (options.userInitiated !== true || options.accountVerified !== true || options.fromAutoStart)) {
+    throw Error('请核实公众号账号后手动点击填写。')
   }
+}
 
+function transferChunk(id, bytes) {
+  const pending = globalThis.__deskVideoState?.pending
+  if (bytes === null) return pending?.delete(id)
+  const transfer = pending?.get(id)
+  if (!transfer) return false
+  transfer.parts.push(Uint8Array.fromBase64 ? Uint8Array.fromBase64(bytes) : Uint8Array.from(atob(bytes), c => c.charCodeAt(0)))
+  return true
+}
+
+async function inspectTab(tabId, site, documentId) {
+  const target = documentId ? { tabId, documentIds: [documentId] } : { tabId }
+  const [frame] = await chrome.scripting.executeScript({ target, func: inspectCreatorPage, args: [site] })
+  return { ...frame?.result, documentId: frame?.documentId }
+}
+
+function coverInfo(asset) {
+  const text = `${asset.title || ''} ${asset.path.split(/[\\/]/).pop()}`
+  const ratios = [...new Set(Array.from(text.matchAll(/(16|9|3|4)\s*[:：x×]\s*(16|9|3|4)/gi), m => `${m[1]}:${m[2]}`))]
+  const wide = /横|landscape|horizontal|16:9|4:3/i.test(text + ratios.join(' '))
+  const tall = /竖|portrait|vertical|3:4|9:16/i.test(text + ratios.join(' '))
+  return { slot: wide === tall ? '' : wide ? 'landscape' : 'portrait', ratio: ratios.length === 1 ? ratios[0] : '' }
+}
+
+function matchesCover(asset, target) {
+  const info = coverInfo(asset)
+  return (target.slot === 'cover' || info.slot === target.slot) && (!target.ratio || target.ratio === info.ratio)
+}
+
+export async function uploadCreatorFile(tabId, site, asset, url, options = {}) {
+  requireVerifiedClick(site, options)
+  const { kind = 'video', onProgress, signal, userInitiated = false, accountVerified = false } = options
+  signal?.throwIfAborted()
+  const state = await inspectTab(tabId, site, options.documentId)
+  if (!state.documentId || !state.onUploadPath || state.loginRequired) throw Error('无法确认当前视频编辑页。')
+  const target = { tabId, documentIds: [state.documentId] }
+  const cover = kind === 'cover' && state.coverSlots.find(c => (!options.slot || options.slot === c.slot) && matchesCover(asset, c))
+  if (kind === 'cover' && !cover) return { skipped: true, reason: '请在发布表单手动选择封面并确认裁切。' }
+  const id = crypto.randomUUID()
+  const name = asset.path.split(/[\\/]/).pop()
+  const mime = mimeFromPath(asset.path)
+  const extension = name.slice(name.lastIndexOf('.')).toLowerCase()
+  if (cover ? !mime.startsWith('image/') : extension !== '.mp4') throw Error('文件类型与控件不匹配。')
+  const command = { id, slot: cover?.slot || 'video', ratio: cover?.ratio || '', userInitiated, accountVerified, mime, extension }
+  const invoke = async (func, ...args) => (await chrome.scripting.executeScript({ target, func, args }))[0]?.result
+  const send = async data => {
+    signal?.throwIfAborted()
+    const result = await invoke(inspectCreatorPage, site, { ...command, ...data })
+    if (!result || result.error) throw Error(result?.error || '无法确认文件传输状态。')
+    return result
+  }
   try {
-    const file = asset.path.split(/[\\/]/).pop()
-    const mime = mimeFromPath(asset.path)
-    const begin = await send({ type: 'begin', site, kind, name: file, mime })
-    if (begin.alreadySelected) return { alreadySelected: true, fileName: begin.fileName }
-    if (begin.skipped) return { skipped: true, reason: begin.reason }
+    const begin = await send({ phase: 'begin' })
+    if (!begin.ready) return begin
 
     const response = await fetch(url, { signal })
     if (!response.ok) throw new Error(kind === 'cover' ? '无法读取本地封面。' : '无法读取本地成片。')
@@ -278,28 +436,35 @@ export async function uploadCreatorFile(tabId, site, asset, url, { kind = 'video
     if (!blob.size || blob.size > limit) {
       throw new Error('文件为空或超出大小限制，请使用发布页的文件选择按钮。')
     }
+    if (cover && (cover.ratio || cover.slot !== 'cover')) {
+      const bitmap = await createImageBitmap(blob)
+      const [w, h] = cover.ratio.split(':').map(Number)
+      const fits = cover.ratio ? bitmap.width * h === bitmap.height * w :
+        cover.slot === 'portrait' ? bitmap.width < bitmap.height : bitmap.width > bitmap.height
+      bitmap.close()
+      if (!fits) return { skipped: true, reason: '封面尺寸不符，请手动裁切。' }
+    }
     const stride = 1024 * 1024
     for (let offset = 0; offset < blob.size; offset += stride) {
       if (signal?.aborted) throw new Error('已取消自动填写。')
       const slice = await blob.slice(offset, offset + stride).arrayBuffer()
-      await send({ type: 'chunk', data: base64(new Uint8Array(slice)) })
+      if (!await invoke(transferChunk, id, base64(new Uint8Array(slice)))) throw Error('文件传输已中断。')
       onProgress?.(Math.min(100, Math.floor((offset + slice.byteLength) / blob.size * 100)))
     }
-    await send({ type: 'finish', size: blob.size })
-    return { ok: true }
-  } finally { port.disconnect() }
+    return await send({ phase: 'finish', size: blob.size, name })
+  } finally { await invoke(transferChunk, id, null).catch(() => {}) }
 }
 
-export async function uploadCreatorVideo(tabId, site, asset, url, onProgress, signal) {
-  return uploadCreatorFile(tabId, site, asset, url, { kind: 'video', onProgress, signal })
+export async function uploadCreatorVideo(tabId, site, asset, url, onProgress, signal, options = {}) {
+  return uploadCreatorFile(tabId, site, asset, url, { ...options, kind: 'video', onProgress, signal })
 }
 
 export function pickCoverAsset(assets, site) {
   const images = assets.filter(asset => /\.(png|jpe?g|webp)$/i.test(asset.path))
   if (!images.length) return null
   const pref = site.coverPreference || '3:4'
-  return images.find(asset => asset.title.includes(pref))
-    ?? images.find(asset => (pref === '3:4' ? /3x4|竖/i : /16x9|4x3|横/i).test(asset.path))
+  return images.find(asset => coverInfo(asset).ratio === pref)
+    ?? images.find(asset => coverInfo(asset).slot === (['3:4', '9:16'].includes(pref) ? 'portrait' : 'landscape'))
     ?? images[0]
 }
 
@@ -322,36 +487,59 @@ async function waitForTabLoaded(tabId, signal) {
   }
 }
 
-export async function autoPreparePublish({ tabId, site, draft, origin, includeTopics = true, tryCover = true, signal, onStep }) {
+export async function checkBlankVideoPage(tabId, site, signal) {
+  let documentId
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted()
+    const state = await inspectTab(tabId, site, documentId)
+    if (!state.documentId) throw Error('无法读取当前发布页，请重新打开发布页。')
+    documentId = state.documentId
+    if (state.loginRequired) throw Error(`请先登录${site.name}，再打开视频上传页。`)
+    if (!state.onUploadPath) throw Error(`请进入${site.name}的新建视频上传页。`)
+    if (state.uploadProblem) throw Error(state.uploadProblem)
+    if (state.hasVideoSelected) throw Error('页面已有素材、文案或正在上传，请核对原页，未重复上传。')
+    if (state.hasVideoInput) return documentId
+    if (site.id !== 'xhs' || attempt >= 16) throw Error(`未找到${site.name}的视频上传框，请确认上传区域已加载。`)
+    await sleep(300, signal)
+  }
+}
+
+export async function autoPreparePublish(options) {
+  const { tabId, site, draft, origin, includeTopics = true, tryCover = true, signal, onStep, userInitiated = false, accountVerified = false } = options
+  requireVerifiedClick(site, options)
   const report = (step, state, text) => onStep?.({ step, state, text })
   const warnings = []
 
   report('video', 'active', '正在检查发布页状态…')
   await waitForTabLoaded(tabId, signal)
 
-  const inspect = async () => {
-    const res = await chrome.scripting.executeScript({ target: { tabId }, func: inspectCreatorPage, args: [site] })
-    return res[0]?.result
-  }
-
-  let state = await inspect()
-  if (!state || state.loginRequired || !state.onOrigin) {
+  const state = await inspectTab(tabId, site, options.documentId)
+  const { documentId } = state
+  const verified = { userInitiated, accountVerified, documentId }
+  if (state.onOrigin && state.onUploadPath === false) throw Error(`请先打开 ${site.name} 的视频编辑页。`)
+  if (state.loginRequired || !state.onOrigin) {
     report('video', 'error', `请先在左侧登录 ${site.name}，完成后再点「一键自动填好」。`)
     throw new Error(`当前停在登录页或非 ${site.name} 域名，请先扫码登录后重试。`)
   }
 
+  if (site.id === 'xhs' && (state.uploadProblem || state.hasVideoSelected || !state.hasVideoInput)) {
+    throw Error(state.uploadProblem || (state.hasVideoSelected ? '小红书已有素材或文案，未重复上传。' : '未找到小红书的视频上传框。'))
+  }
   // Step 1: Upload video if present and not yet uploaded
   const video = draft.assets.find(asset => /\.mp4$/i.test(asset.path))
+  if (site.id === 'wechat' && (!documentId || !state.onUploadPath || !state.hasVideoInput || state.hasVideoSelected || !video ||
+    (draft.contentType && draft.contentType !== 'video'))) throw Error('请核实公众号账号，打开空白视频编辑页，已有视频请手动核对。')
   if (video) {
     if (state.hasVideoSelected || (state.hasTitle && state.hasBody && !state.hasVideoInput)) {
       report('video', 'done', '发布页已就绪（跳过重复上传成片）')
     } else if (state.hasVideoInput) {
       report('video', 'active', '正在上传成片 0%…')
       const up = await uploadCreatorFile(tabId, site, video, `${origin}${video.href}`, {
-        kind: 'video',
+        ...verified, kind: 'video',
         signal,
         onProgress: pct => report('video', 'active', `正在传递成片 ${pct}%…`),
       })
+      if ((site.id === 'wechat' || site.id === 'xhs') && !up.ok) throw Error('视频选择状态已变化，请手动核对。')
       report('video', 'done', up.alreadySelected ? '成片已在上传队列中' : '成片已交给发布页上传')
     } else {
       report('video', 'warn', '未检测到视频上传框，请确认当前在上传页或手动选片')
@@ -368,9 +556,9 @@ export async function autoPreparePublish({ tabId, site, draft, origin, includeTo
   for (let attempt = 0; attempt < 35; attempt++) {
     if (signal?.aborted) throw new Error('已取消自动填写。')
     const exec = await chrome.scripting.executeScript({
-      target: { tabId },
+      target: documentId ? { tabId, documentIds: [documentId] } : { tabId },
       func: fillCreatorPage,
-      args: [site, draft.materials, { includeTopics }],
+      args: [site, draft.materials, { includeTopics, userInitiated, accountVerified }],
     })
     fillResult = exec[0]?.result
     if (fillResult?.ok) break
@@ -395,15 +583,24 @@ export async function autoPreparePublish({ tabId, site, draft, origin, includeTo
   const cover = pickCoverAsset(draft.assets, site)
   if (tryCover && cover) {
     report('cover', 'active', '正在检查独立封面上传控件…')
-    const covRes = await uploadCreatorFile(tabId, site, cover, `${origin}${cover.href}`, { kind: 'cover', signal }).catch(err => ({ skipped: true, reason: err.message }))
-    if (covRes.ok) {
-      report('cover', 'done', `已传入「${cover.title}」，请在页面核对裁切与 AI 声明`)
-    } else if (covRes.alreadySelected) {
-      report('cover', 'done', '页面已有封面，请核对构图与 AI 声明')
-    } else {
-      report('cover', 'warn', `封面需在页面手动点选（可复制下方「${cover.title}」路径），并核对 AI 声明`)
-      warnings.push('封面与 AI 声明请在平台页面确认')
+    const { coverSlots = [], coverNeedsReview } = await inspectTab(tabId, site, documentId)
+    let manual = coverNeedsReview || !coverSlots.length
+    for (const target of coverSlots) {
+      if (target.selected) continue
+      const images = draft.assets.filter(asset => /\.(png|jpe?g|webp)$/i.test(asset.path) && matchesCover(asset, target))
+      const image = pickCoverAsset(images, site)
+      if (!image) { manual = true; continue }
+      const result = await uploadCreatorFile(tabId, site, image, `${origin}${image.href}`, {
+        ...verified, kind: 'cover', slot: target.slot, signal,
+      }).catch(() => null)
+      signal?.throwIfAborted()
+      if (!result?.ok && !result?.alreadySelected) { manual = true; continue }
+      if ((await inspectTab(tabId, site, documentId)).coverNeedsReview) { manual = true; break }
     }
+    if (manual) {
+      warnings.push('封面与 AI 声明请在平台页面确认')
+      report('cover', 'warn', '请手动核对封面、裁切与 AI 声明')
+    } else report('cover', 'done', '封面已选，请核对构图与 AI 声明')
   } else {
     report('cover', 'warn', '请在平台核对封面、话题联想、合集与 AI 声明')
   }

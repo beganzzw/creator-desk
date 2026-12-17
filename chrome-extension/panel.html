@@ -19,22 +19,40 @@
         <div class="work-tags"><span id="platform"></span><span id="status"></span></div>
         <h1 id="title"></h1>
         <p id="account"></p>
+        <p id="timing" hidden></p>
       </header>
 
       <section id="auto-box" hidden>
         <div class="auto-head">
           <h2>自动准备</h2>
-          <label class="toggle"><input id="auto-start" type="checkbox"><span>打开即填</span></label>
+          <label class="toggle" id="auto-start-label"><input id="auto-start" type="checkbox"><span>打开即填</span></label>
         </div>
+        <label class="toggle" id="manual-account-label" hidden><input id="manual-account" type="checkbox"><span>已核对当前发布页、账号和作品</span></label>
         <div class="actions" id="page-actions">
           <button id="auto-fill-all" class="primary" type="button">一键自动填好</button>
+          <button id="schedule-only" type="button" hidden>仅设置定时</button>
           <button id="cancel-auto" type="button" hidden>停止</button>
           <button id="open-page" type="button">切回发布页</button>
         </div>
+        <details id="preferences" class="manual-tools">
+          <summary>发布设置</summary>
+          <form id="extra-form">
+            <b id="scope"></b>
+            <label>合集<input name="collection" maxlength="120"></label>
+            <label>分类或分区<input name="category" maxlength="80"></label>
+            <label>可见范围<input name="visibility" maxlength="60"></label>
+            <label>本次短标题<input name="shortTitle" maxlength="120"></label>
+            <label>本次 AI 声明<input name="declaration" maxlength="100"></label>
+            <div class="actions"><button type="button" id="remember">保存合集、分类和可见范围</button><button type="button" id="extra-only">仅补填设置</button></div>
+            <p id="extra-feedback" role="status" hidden></p>
+          </form>
+        </details>
         <ol class="steps" id="steps">
           <li data-step="video"><i class="dot"></i><div><b>1. 上传成片</b><span>待开始</span></div></li>
-          <li data-step="copy"><i class="dot"></i><div><b>2. 填写标题、正文与话题</b><span>待开始</span></div></li>
+          <li data-step="copy"><i class="dot"></i><div><b>填写标题、正文与话题</b><span>待开始</span></div></li>
           <li data-step="cover"><i class="dot"></i><div><b>3. 封面与平台声明</b><span>待核对</span></div></li>
+          <li data-step="extra" hidden><i class="dot"></i><div><b>发布设置</b><span></span></div></li>
+          <li data-step="schedule" hidden><i class="dot"></i><div><b>平台定时</b><span></span></div></li>
           <li data-step="confirm"><i class="dot"></i><div><b>4. 你确认并点击平台「发布」</b><span></span></div></li>
         </ol>
         <details class="manual-tools">
@@ -57,6 +75,26 @@
 
       <p id="feedback" role="status" aria-live="polite" hidden></p>
 
+      <section id="receipt">
+        <div class="auto-head"><h2 id="receipt-heading">后台回执核对</h2><button type="button" id="read-result">重新读取平台结果</button></div>
+        <p id="read-feedback" role="status" hidden></p>
+        <p id="watch-feedback" role="status" aria-live="polite" hidden></p>
+        <details class="manual-tools">
+          <summary>手动登记</summary>
+          <form id="receipt-form">
+            <label>状态<select name="status" required><option value="">未选择</option><option id="queue-option" value="queued">已提交待审核</option><option id="booked-option" value="booked" hidden disabled>已预约（手动登记）</option><option id="live-option" value="published">已发布</option></select></label>
+            <label hidden>预约时间（北京时间）<input name="scheduledAt" type="datetime-local" readonly disabled></label>
+            <label>平台显示时间（北京时间）<input name="submittedAt" type="datetime-local" required></label>
+            <label>作品链接<input name="url" type="url" maxlength="2000"></label>
+            <label>平台作品 ID<input name="reportedWorkId" maxlength="128" autocomplete="off"></label>
+            <input type="hidden" name="account">
+            <div id="receipt-account-root"></div>
+            <button type="submit" class="btn btn-primary">保存回执</button>
+            <p id="receipt-feedback" role="status" aria-live="polite" hidden></p>
+          </form>
+        </details>
+      </section>
+
       <section>
         <h2>发布文案</h2>
         <div id="copy-fields"></div>
@@ -67,21 +105,7 @@
         <div id="assets"></div>
       </section>
 
-      <section id="receipt">
-        <h2>后台回执核对</h2>
-        <p id="watch-feedback" role="status" aria-live="polite" hidden></p>
-        <details class="manual-tools">
-          <summary>手动补录（可选）</summary>
-          <form id="receipt-form">
-            <label>状态<select name="status" required><option value="">未选择</option><option value="queued">已提交待审核</option><option id="live-option" value="published">已发布</option></select></label>
-            <label>平台显示时间（北京时间）<input name="submittedAt" type="datetime-local" required></label>
-            <label>作品链接<input name="url" type="url" maxlength="2000"></label>
-            <label>发布账号<input name="account" maxlength="100"></label>
-            <button type="submit" class="primary">保存回执</button>
-            <p id="receipt-feedback" role="status" aria-live="polite" hidden></p>
-          </form>
-        </details>
-      </section>
+
     </div>
   </main>
 </body>

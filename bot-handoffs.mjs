@@ -152,7 +152,7 @@ export function createBotHandoffs(db, transaction, now = Date.now) {
         if (expectedRevision !== current.profileRevision) return conflict('职责配置已更新，请刷新后再保存。')
         const checked = botProfile(input)
         if (checked.error) return checked
-        if (id === 'pi-local' && checked.value.resultType !== 'text') return { errorStatus: 400, error: 'Pi 发布 Bot 交付发布页面和交接记录。' }
+        if (id === 'pi-local' && checked.value.resultType !== 'text') return { errorStatus: 400, error: '发布 Bot 交付发布页面和交接记录。' }
         if (id === 'local-quality' && checked.value.resultType !== 'media-quality') return { errorStatus: 400, error: '素材质检 Bot 须交付质检报告。' }
         if (id === 'local-repair' && checked.value.resultType !== 'media-repair') return { errorStatus: 400, error: '修复 Bot 须交付修复报告。' }
         writeProfile.run(id, JSON.stringify(checked.value), current.profileRevision + 1)
@@ -191,6 +191,16 @@ export function createBotHandoffs(db, transaction, now = Date.now) {
         insert.run(id, requestId, workId, botId, bot?.name || botName, platform, instructions,
           JSON.stringify(snapshot), botId ? 'queued' : 'manual', at, at)
         return { handoff: hydrate(get.get(id)) }
+      })
+    },
+    // Return IDs only after leases are revoked, so callers can safely abort their local workers.
+    cancelLocal(botId, reason = '用户停止 Bot，本次任务已取消。') {
+      if (!builtIn(botId)) return []
+      return transaction(() => {
+        const ids = db.prepare("SELECT id FROM bot_handoffs WHERE bot_id = ? AND status = 'running' ORDER BY rowid").all(botId).map(row => row.id)
+        db.prepare(`UPDATE bot_handoffs SET status = 'cancelled', result = ?, lease_hash = NULL,
+          lease_until = NULL, updated_at = ? WHERE bot_id = ? AND status = 'running'`).run(reason, timestamp(), botId)
+        return ids
       })
     },
     update(id, status, result) {

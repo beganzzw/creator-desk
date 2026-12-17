@@ -41,6 +41,45 @@ function observations(accounts, date, baseline) {
   }))
 }
 
+const periods = [1, 7, 30]
+
+function comparison(entry, today, period) {
+  const end = entry.days.get(today)
+  if (!end) return null
+  const tolerance = period === 7 ? 1 : period === 30 ? 3 : 0
+  const target = dayOffset(today, -period)
+  let start = entry.days.get(target)
+  // Prefer the earlier observation on an equal-distance tie.
+  for (let n = 1; !start && n <= tolerance; n++) {
+    start = entry.days.get(dayOffset(target, -n)) ?? entry.days.get(dayOffset(target, n))
+  }
+  if (!start) return null
+  return { platform: entry.platform, account: entry.account, start, end, value: end.total - start.total,
+    approximate: Boolean(start.approximate || end.approximate || start.date !== target) }
+}
+
+// A chart segment can carry a prior reading for one maximum smart collection interval.
+// Never add it to real observations, the latest total or change calculations.
+function trendDays(accounts, today) {
+  const prior = new Map()
+  const first = dayOffset(today, -29)
+  for (const entry of accounts) {
+    for (const point of entry.days.values()) {
+      if (point.date < first && (!prior.has(entry) || point.date > prior.get(entry).date)) prior.set(entry, point)
+    }
+  }
+  return Array.from({ length: 30 }, (_, i) => {
+    const date = dayOffset(first, i), limit = dayOffset(date, -14)
+    const actual = observations(accounts, date)
+    const carried = aggregate(accounts.flatMap(entry => {
+      if (entry.days.has(date)) { prior.set(entry, entry.days.get(date)); return [] }
+      const end = prior.get(entry)
+      return end && end.date >= limit ? [{ platform: entry.platform, account: entry.account, end, value: end.total, approximate: end.approximate }] : []
+    }))
+    return { date, ...actual, carried }
+  })
+}
+
 export function followerReport(snapshots, today, aliases) {
   const byAccount = new Map()
   for (const snap of snapshots ?? []) {
@@ -59,11 +98,15 @@ export function followerReport(snapshots, today, aliases) {
     byAccount.set(key, entry)
   }
   const accounts = [...byAccount.values()]
-  const gains = [1, 7, 30].map(n => observations(accounts, today, dayOffset(today, -n)))
-  const trend = Array.from({ length: 30 }, (_, i) => {
-    const date = dayOffset(today, i - 29)
-    return { date, ...observations(accounts, date) }
-  })
+  for (const entry of accounts) {
+    entry.comparisons = periods.map(period => comparison(entry, today, period))
+    const first = [...entry.days.values()].reduce((a,b) => a.date < b.date ? a : b)
+    const last = entry.latest
+    if (first.date !== last.date) entry.recorded = { start:first, end:last, value:last.total - first.total,
+      approximate:Boolean(first.approximate || last.approximate) }
+  }
+  const gains = periods.map((_, i) => aggregate(accounts.map(entry => entry.comparisons[i]).filter(Boolean)))
+  const trend = trendDays(accounts, today)
   return { accounts, latest: observations(accounts), gains, trend }
 }
 
@@ -155,11 +198,8 @@ function workSnapshotsMap(snapshots) {
 }
 
 function accountDelta(entry, today, offset) {
-  if (!entry) return null
-  const end = entry.days.get(today)
-  const start = entry.days.get(dayOffset(today, -offset))
-  if (!end || !start) return null
-  return { value: end.total - start.total, approximate: Boolean(end.approximate || start.approximate) }
+  const row = entry && comparison(entry, today, offset)
+  return row ? { value: row.value, approximate: row.approximate } : null
 }
 
 export function accountOverview(catalog, today, report, options = {}) {

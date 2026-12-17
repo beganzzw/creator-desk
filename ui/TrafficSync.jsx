@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { Action, SelectControl } from './FormControls'
+import { basePlatform } from '../content-key.mjs'
 import { Logo, useDesk } from './shared'
 
+const strategies = [['smart', '智能采集'], ['full', '全量采集'], ['off', '关闭自动采集']]
 const endpoint = '/api/traffic-sync'
-const sweepPlatforms = ['bilibili', 'douyin', 'xhs']
+const sweepPlatforms = ['bilibili', 'douyin', 'xhs', 'douyin__image_set', 'xhs__image_set']
 const statusNames = { idle: '就绪', queued: '排队中', running: '采集中', awaiting_login: '待登录', done: '已完成', partial: '部分完成', failed: '失败', skipped: '已跳过', cancelled: '已取消' }
 const modeNames = { works: '已发作品', account: '账号清单', followers: '账号粉丝' }
 const isActive = status => status === 'running' || status === 'awaiting_login'
@@ -30,7 +33,7 @@ export function metricChange(row, previous, name) {
   return `较上次 ${value > before ? '+' : '−'}${number.format(Math.abs(value - before))}${suffix === '%' ? ' 个百分点' : suffix}`
 }
 
-function useTrafficSync(request, refresh) {
+export function useTrafficSync(request, refresh) {
   const [state, setState] = useState(null)
   const [pending, setPending] = useState(false)
   const [readError, setReadError] = useState('')
@@ -55,8 +58,8 @@ function useTrafficSync(request, refresh) {
       const status = next.batch?.status ?? next.status
       const revision = JSON.stringify([next.version, next.batch?.id, status, next.task?.id, next.status])
       const finishedRound = next.lastAutomaticBatch?.id
-      if ((finishedRound && finishedRound !== version.current?.finishedRound) ||
-          (['done', 'partial', 'failed', 'cancelled'].includes(status) && version.current?.revision !== revision)) void refresh({ quiet: true })
+      if (version.current && ((finishedRound && finishedRound !== version.current.finishedRound) ||
+          (['done', 'partial', 'failed', 'cancelled', 'awaiting_login'].includes(status) && version.current.revision !== revision))) void refresh?.({ quiet: true })
       version.current = { revision, finishedRound }
       delay = isActive(status) || isActive(next.status) ? 2000 : 15000
       return next
@@ -74,9 +77,10 @@ function useTrafficSync(request, refresh) {
   }, [request, refresh])
 
   useEffect(() => {
+    if (!request) return
     void update()
     return () => { clearTimeout(timer.current); active.current?.controller.abort(); active.current = null }
-  }, [update])
+  }, [update, request])
   return { state, pending, error: readError || actionError, readError, update }
 }
 
@@ -259,7 +263,7 @@ function ReportTotals({ entries }) {
 function BatchStatus({ batch, eligible, disabled, update, version, title, history = false }) {
   const { when } = useDesk()
   const entries = batch.entries ?? []
-  const platforms = new Set(entries.map(entry => entry.platform))
+  const platforms = new Set(entries.map(entry => basePlatform(entry.platform)))
   const counts = new Map()
   for (const entry of entries) counts.set(entry.status, (counts.get(entry.status) ?? 0) + 1)
   const ended = entries.filter(entry => ['done', 'partial', 'failed', 'skipped', 'cancelled'].includes(entry.status)).length
@@ -274,7 +278,7 @@ function BatchStatus({ batch, eligible, disabled, update, version, title, histor
   } else if (batch.status === 'awaiting_login' && counts.has('awaiting_login')) {
     headline = `${counts.get('awaiting_login')} 项待登录`
   }
-  const heading = `${title ?? (batch.automatic ? '自动采集' : '手动采集')} · ${headline}`
+  const heading = `${title ?? (batch.startup ? '启动采集' : batch.automatic ? '自动采集' : '手动采集')} · ${headline}`
   const stages = entries.filter(entry => entry.status === 'running' || entry.status === 'queued')
   const results = entries.filter(entry => entry.status === 'done' || entry.status === 'partial')
   const folded = entries.filter(entry => entry.status === 'skipped' || entry.status === 'cancelled')
@@ -291,17 +295,20 @@ function BatchStatus({ batch, eligible, disabled, update, version, title, histor
           <progress value={ended} max={entries.length} aria-label={`已结束 ${ended} / ${entries.length} 项`} />
         </div>}
       </div>
-      <ReportTotals entries={entries} />
+      <div className="traffic-options"><ReportTotals entries={entries} /></div>
+      {!history && entries.filter(e => e.status === 'running' || e.report?.followerError).map(e => <div key={e.id} className="capture-notice">
+        <Logo id={e.platform} small />{e.account} · {e.status === 'running' ? '采集中' : reasonText(e.report.followerError)}
+      </div>)}
       <TaskSummary entries={entries} eligible={eligible} batchId={batch.id} version={version} update={update} disabled={disabled || batch.status === 'running'} />
-      {stages.length > 0 && <section className="traffic-stage" aria-label="进行中的采集">
+      {stages.length > 0 && <section className="traffic-stage traffic-options" aria-label="进行中的采集">
         <div className="traffic-section-heading"><h3>进行中 <span>{stages.length}</span></h3></div>
         {stages.map(entry => <TaskResult key={entry.id} entry={entry} eligible={eligible} />)}
       </section>}
-      {results.length > 0 && <section className="traffic-results" aria-label="采集结果">
+      {results.length > 0 && <section className="traffic-results traffic-options" aria-label="采集结果">
         <div className="traffic-section-heading"><h3>采集结果 <span>{results.length}</span></h3></div>
         {results.map(entry => <TaskResult key={entry.id} entry={entry} eligible={eligible} />)}
       </section>}
-      {folded.length > 0 && <details className="traffic-folded"><summary>{[
+      {folded.length > 0 && <details className="traffic-folded traffic-options"><summary>{[
         counts.has('skipped') && `已跳过 ${counts.get('skipped')} 项`, counts.has('cancelled') && `已取消 ${counts.get('cancelled')} 项`,
       ].filter(Boolean).join(' · ')}</summary>
         {folded.map(entry => <TaskResult key={entry.id} entry={entry} eligible={eligible} />)}
@@ -311,31 +318,64 @@ function BatchStatus({ batch, eligible, disabled, update, version, title, histor
   </Container>
 }
 
+function CaptureButton({ sync, compact = false, onCollection }) {
+  const { state, update, pending, readError } = sync
+  const status = state?.batch?.status ?? state?.status
+  const entries = state?.batch?.entries ?? []
+  const finished = entries.filter(e => !['queued', 'running', 'awaiting_login'].includes(e.status)).length
+  if (compact && status === 'awaiting_login') return <a className="link-more" href="#overview?collection=1" onClick={onCollection}>处理登录</a>
+  const progress = entries.length ? ` ${finished}/${entries.length}` : '…'
+  return <Action className={compact ? 'text-button' : 'btn btn-primary'} disabled={!state || !!readError || pending || isActive(status)}
+    onClick={() => void update({ action: 'start', scope: 'all', mode: 'works' })}>
+    {status === 'running' ? `采集中${progress}` : status === 'awaiting_login' ? '待登录' : '立即全量采集'}
+  </Action>
+}
+
+export function OverviewCapture({ sync, onCollection }) {
+  return <><CaptureButton sync={sync} compact onCollection={onCollection} />
+    {sync.error && <span className="traffic-error" role="alert">{sync.error}</span>}</>
+}
+
+function Cadence({ rows }) {
+  const { platform, when } = useDesk()
+  function timing(at, days) {
+    return <td>{at && <time>{when(at).slice(0, 16)}</time>}
+      {days > 0 && <div className="work-sub">{days === 1 ? '每天' : `每 ${days} 天`}</div>}
+      {!at && !(days > 0) && '—'}</td>
+  }
+  return <div className="traffic-options table-wrap traffic-cadence">
+    <table aria-label="智能采集计划（北京时间）"><thead><tr><th>账号</th><th>下次采集作品</th><th>下次采集粉丝</th></tr></thead>
+      <tbody>{rows.map(row => <tr key={`${row.platform}/${row.account}`}>
+        <td>{platform(row.platform)?.name ?? row.platform} · {row.account}
+          {row.needsLogin ? <div className="traffic-outcome" data-status="awaiting_login">待登录</div> : row.boosted && <div className="work-sub">已提频</div>}</td>
+        {timing(row.nextWorkAt, row.workDays)}{timing(row.nextFollowerAt, row.followerDays)}
+      </tr>)}</tbody>
+    </table>
+  </div>
+}
+
 function CaptureForm({ disabled, update }) {
   const { platform } = useDesk()
-  const [mode, setMode] = useState('works')
   const [rows, setRows] = useState([])
   const nextKey = useRef(0)
-  const accounts = mode === 'account' ? rows.map(row => ({ platform: row.platform, account: row.account.trim() })) : []
+  const accounts = rows.map(row => ({ platform: row.platform, account: row.account.trim() }))
   const incomplete = accounts.some(row => !row.platform || !row.account)
   function change(id, patch) {
     setRows(current => current.map(row => row.id === id ? { ...row, ...patch } : row))
   }
   async function start() {
-    const targets = [...new Map(accounts.map(row => [JSON.stringify(row), row])).values()]
-    const result = await update({ action: 'start', scope: 'all', mode, ...(targets.length ? { accounts: targets } : {}) })
+    const targets = [...new Map(accounts.map(row => [JSON.stringify([row.platform, row.account]), row])).values()]
+    const result = await update({ action: 'start', scope: 'all', mode: 'account', ...(targets.length ? { accounts: targets } : {}) })
     if (result && targets.length) setRows([])
   }
-  return <>
+  return <details className="traffic-options"><summary>账号清单</summary>
     <div className="traffic-controls">
-      <div className="filter-pills traffic-options" role="group" aria-label="采集范围">{['works', 'account'].map(id =>
-        <button type="button" key={id} className={`filter-pill${mode === id ? ' on' : ''}`} aria-pressed={mode === id} disabled={disabled} onClick={() => setMode(id)}>{modeNames[id]}</button>)}</div>
-      <button type="button" className="btn btn-primary" disabled={disabled || incomplete} onClick={start}>全平台采集{modeNames[mode]}</button>
+      <Action className="btn btn-pill" disabled={disabled || incomplete} onClick={start}>全平台采集账号清单</Action>
     </div>
-    {mode === 'account' && <div className="traffic-registration">
+    <div className="traffic-registration">
       {rows.map(row => <div className="traffic-fields" key={row.id}>
         <label>新账号平台<select className="filter-select" value={row.platform} disabled={disabled} onChange={e => change(row.id, { platform: e.target.value })}>
-          <option value="">选择平台</option>{sweepPlatforms.map(id => <option key={id} value={id}>{platform(id)?.name ?? id}</option>)}
+          <option value="">选择平台</option>{sweepPlatforms.filter(id => platform(id)).map(id => <option key={id} value={id}>{platform(id)?.name ?? id}</option>)}
         </select></label>
         <label>账号名称<input className="filter-input" maxLength={128} value={row.account} disabled={disabled} onChange={e => change(row.id, { account: e.target.value })} /></label>
         <button type="button" className="text-button" disabled={disabled} onClick={() => setRows(current => current.filter(item => item.id !== row.id))}>移除</button>
@@ -344,25 +384,39 @@ function CaptureForm({ disabled, update }) {
         const row = { id: nextKey.current++, platform: '', account: '' }
         setRows(current => [...current, row])
       }}>添加首次盘点的账号</button>
-    </div>}
-  </>
+    </div>
+  </details>
 }
 
-export default function TrafficSync({ request, refresh }) {
-  const { state, pending, error, readError, update } = useTrafficSync(request, refresh)
+export default function TrafficSync({ request, refresh, sync: shared, collectionRef, initiallyOpen = false }) {
+  const [open, setOpen] = useState(initiallyOpen)
+  const panel = useRef(null)
+  React.useImperativeHandle(collectionRef, () => ({ open() {
+    setOpen(true)
+    panel.current?.scrollIntoView({ block: 'start' })
+  } }), [])
+  const local = useTrafficSync(shared ? null : request, refresh)
+  const sync = shared ?? local
+  const { state, pending, error, readError, update } = sync
   const { batch, task, eligible = [], accounts = [], waitingBatch, waitingTask, lastAutomaticBatch } = state ?? {}
-  const { when } = useDesk()
-  const nextAt = state?.autoTrack && [...(state.schedule ?? []), ...accounts.map(row => row.schedule)]
-    .map(row => row?.nextAt).filter(Boolean).sort()[0]
+  const strategy = state?.strategy ?? 'smart'
   const disabled = !state || pending || !!readError
   const busy = isActive(batch?.status) || isActive(state?.status)
   const legacy = task && !batch && { ...task, status: state.status, login: state.login, message: state.message }
-  return <section className="panel traffic-sync" aria-labelledby="traffic-heading">
-    <div className="traffic-heading"><h2 id="traffic-heading">流量采集</h2>
-      <label className="traffic-auto"><input type="checkbox" role="switch" checked={state?.autoTrack ?? false} disabled={disabled}
-        onChange={e => void update({ action: 'settings', autoTrack: e.target.checked })} />全平台自动采集到期项</label></div>
+  return <section ref={panel} className="panel review-tools traffic-sync" data-expanded={open} aria-labelledby="traffic-heading">
+    <div className="traffic-heading"><h2 id="traffic-heading">账号与作品数据</h2>
+      <div className="capture-actions">
+        <Action aria-expanded={open} aria-controls="review-collection" onClick={() => setOpen(!open)}>{open ? '收起采集工具' : '展开采集工具'}</Action>
+        <CaptureButton sync={sync} />
+      </div>
+    </div>
+    <div id="review-collection" className="traffic-options capture-settings">
+      <SelectControl label="采集策略" choices={strategies} value={strategy} disabled={disabled}
+        onValueChange={strategy => void update({ action: 'settings', strategy })} />
+      {strategy === 'smart' && state?.cadence?.length > 0 && <span className="work-sub">北京时间</span>}
+    </div>
+    {strategy === 'smart' && state?.cadence?.length > 0 && <Cadence rows={state.cadence} />}
     <CaptureForm disabled={disabled || busy} update={update} />
-    {nextAt && <p className="work-sub traffic-options">下次到期 {when(nextAt)}</p>}
     {batch && <BatchStatus key={batch.id} batch={batch} eligible={eligible} version={state.version} disabled={disabled || state.status === 'running'} update={update} />}
     {!batch && <div className="traffic-status" role="status"><strong>{state ? statusNames[state.status] ?? state.status : '读取状态中…'}</strong>
       {task ? <span>{modeNames[task.mode]} · {task.account}</span> : <span>{new Set(eligible.map(row => row.workId)).size} 件已发作品 · {accounts.length} 个已盘点账号</span>}

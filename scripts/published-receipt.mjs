@@ -70,9 +70,10 @@ export function parseTaskEvidence(task, id = task?.id) {
   if (!/^task-[\da-f]+$/i.test(id || '') || task?.id !== id || !Object.hasOwn(entries, task?.platform) || task.status !== 'awaiting_user') return unavailable('task_unverified')
   let binding
   try { binding = receiptBinding(task) } catch { return unavailable('binding_unverified') }
+  const surveyLookup = binding && task.mode==='prepare' && task.result?.lookupOrigin && task.result?.backgroundCheck?.outcome==='published' && task.result.backgroundCheck.candidateId && !task.materialChanged
   const recoveringReceipt = task.mode === 'prepare' && task.result?.receiptRecovery === true && task.result?.manualPublished === true
   const title = normalizeTitle(task.result?.preparedMaterials?.title ??
-    (recoveringReceipt ? task.result?.receiptMaterials?.title : task.mode === 'receipt' ? task.details?.materials?.title : undefined))
+    (recoveringReceipt ? task.result?.receiptMaterials?.title : task.mode === 'receipt' || surveyLookup ? task.details?.materials?.title : undefined))
   if (!title) return unavailable('title_missing')
   const names = new Set()
   const channel = task.details?.channel
@@ -97,9 +98,9 @@ export function parseTaskEvidence(task, id = task?.id) {
   if (!binding && names.size > 1) return { outcome: 'account_mismatch' }
   if (!binding && !names.size) return unavailable('account_unverified')
   const manualPublished = task.result?.manualPublished === true
-  const handoff = parseBeijingTime(task.result?.handedOffAt)
+  const handoff = parseBeijingTime(task.result?.handedOffAt || ((surveyLookup || binding && task.result?.schedule?.source==='platform_management') && task.createdAt?.slice(0,19).replace(' ','T')))
   if (!handoff && !manualPublished) return unavailable('handoff_unverified')
-  return { context: { id, platform: task.platform, title, expectedAccount: [...names][0],
+  return { context: { id, ...(task.details?.requiresVideoProof && { requiresVideoProof:true }), platform: task.platform, title, expectedAccount: [...names][0],
     handedOffAt: handoff?.time || '', mode: task.mode, manualPublished, ...(binding && { binding }) } }
 }
 
@@ -160,6 +161,7 @@ export function decidePublishedReceipt(context, view, now = Date.now()) {
   if (matches.length > 1) return { outcome: 'ambiguous' }
   if (!matches.length) return context.platform === 'xhs' && view.verifiedEmpty === true ? { outcome: 'not_found' } : unavailable('recent_list_only')
   const [row] = matches
+  if (context.requiresVideoProof && row.video !== true) return unavailable('video_type_unverified')
   const status = typeof row.status === 'string' ? row.status.trim() : ''
   if (/草稿|draft/i.test(status)) return { outcome: 'draft' }
   if (/定时|待发表|待发布|scheduled/i.test(status)) return { outcome: 'scheduled' }
@@ -191,7 +193,7 @@ export function decidePublishedReceipt(context, view, now = Date.now()) {
   const scope = context.manualPublished === true ? '手动已发核对' : '按交还时间核对'
   const displayTime = time.time.slice(0, time.precision === 60_000 ? 16 : 19).replace('T', ' ')
   const evidence = `${source}：账号 ${account}${context.binding ? `（${view.identity.nativeId}）` : context.platform === 'xhs' ? `（${view.identity.id}）` : ''}，当前已加载列表唯一标题完全匹配，作品 ID ${nativeId}，平台时间 ${displayTime}（北京时间）；${scope}，未遍历历史分页。`
-  return { receipt: { status: 'published', account, submittedAt: time.time.slice(0, 16), nativeId, ...(url && { url }), evidence,
+  return { receipt: { ...(context.requiresVideoProof && {contentType:'video'}), status: 'published', account, submittedAt: time.time.slice(0, 16), nativeId, ...(url && { url }), evidence,
     ...(context.binding && { accountIdentity: receiptAccountIdentity(context.binding, view.identity) }) } }
 }
 
@@ -244,11 +246,11 @@ export async function inspectPublishedList({ platform, selectPublished = false }
     let unreadable = false
     for (const card of cards) {
       const titles = shown(card, '.note-card__title'), times = shown(card, '.note-card__time')
-      let nativeId
-      try { nativeId = JSON.parse(card.getAttribute('data-impression')).noteTarget.value.noteId } catch { /* Decision withholds invalid IDs. */ }
+      let nativeId, video
+      try { const note=JSON.parse(card.getAttribute('data-impression')).noteTarget.value; nativeId=note.noteId; video=note.noteType==='video' } catch { /* Decision withholds invalid IDs. */ }
       if (titles.length !== 1 || !text(titles[0])) unreadable = true
       rows.push({ title: titles.length === 1 ? text(titles[0]) : '', time: times.length === 1 ? text(times[0]) : '',
-        nativeId: typeof nativeId === 'string' ? nativeId : '',
+        ...(video && {video:true}), nativeId: typeof nativeId === 'string' ? nativeId : '',
         status: shown(card, '[class*="note-card__tag"],.note-card__row--tags-placeholder,.note-card__row--time').map(text).join(' ') })
     }
     const lists = shown(document, '.notes-container .d-tabs-pane .content')
@@ -287,7 +289,7 @@ export async function inspectPublishedList({ platform, selectPublished = false }
         const link = titles.length === 1 && new URL(titles[0].href)
         if (link && link.origin === origin && !link.username && !link.password && /^\/s\/[\w-]{1,128}$/.test(link.pathname) && !link.search && !link.hash) url = link.href
       } catch { /* A public URL is optional; never fabricate one. */ }
-      rows.push({ title: spans.length === 1 ? text(spans[0]) : '', url,
+      rows.push({ ...(row.querySelector?.('video, .weui-desktop-mass-video') && {video:true}), title: spans.length === 1 ? text(spans[0]) : '', url,
         status: row.matches('.weui-desktop-mass-media_del') ? '已删除' : status, timeLinks })
     }
   }

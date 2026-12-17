@@ -1,3 +1,5 @@
+@import url('./form-controls.css');
+
 :root {
   color-scheme: light;
   --bg: #f5f5f7;
@@ -12,6 +14,8 @@
   --good: #1f9d4c;
   --good-bg: #e7f6ec;
   --info-bg: #e6f0fc;
+  --info: #0071e3;
+  --shadow-h: 0 10px 24px rgba(0,0,0,.1);
   --warn: #c76a00;
   --warn-bg: #fff1dc;
   --crit: #d70015;
@@ -220,3 +224,6 @@ input:not([type="checkbox"]), select {
 }
 input:not([type="checkbox"]):focus, select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(0, 113, 227, .12); }
 form button { justify-self: start; margin-top: 2px; }
+
+.receipt-account-controls { display: grid; gap: 8px; }
+.receipt-account-controls .form-error { margin: 0; }

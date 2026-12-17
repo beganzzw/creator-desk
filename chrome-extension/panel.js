@@ -1,15 +1,21 @@
+import { publishingTools } from './publishing-tools.js'
+import { activeEditor, editorSite, reserveEditor, runEditor } from './manual.js'
 import {
   adaptable,
   allowCreatorPage,
   autoPreparePublish,
+  checkBlankVideoPage,
   fillCreatorPage,
   hasCreatorPermission,
+  inspectCreatorPage,
   pickCoverAsset,
   uploadCreatorFile,
   uploadCreatorVideo,
 } from './creator-page.js'
-import { deskRequest, fetchDraft, registerPublishWatch, slot } from './desk-api.js'
+import { deskRequest, fetchDraft, registerPublishWatch, watchSkipped, slot } from './desk-api.js'
+import { mountReceiptAccount, receiptAccountChoices } from './receipt-account.js'
 
+const written = draft => ['image_set','article'].includes(draft.contentType)
 const find = id => document.getElementById(id)
 const receipt = find('receipt-form')
 const live = new Set(['published', 'listed'])
@@ -21,6 +27,18 @@ let loading = 0
 let pendingAction = false
 let actionFinished = Promise.resolve()
 let abortController = null
+let accountRequest = 0
+let accountsReady = false
+let receiptSaving = false
+let receiptAccountState = { choices: [], disabled: true, loading: true, error: '' }
+const receiptAccountUI = mountReceiptAccount(find('receipt-account-root'), {
+  onValueChange(value) { receipt.elements.account.value = value; tools.accountChanged(); syncReceiptSave() },
+  onRefresh() { void loadReceiptAccounts() },
+})
+const tools = publishingTools({
+  context: () => ({ task: current, draft, ready: accountsReady, choices: receiptAccountState.choices, busy: pendingAction || receiptSaving }),
+  feedback, setStep, updateReceipt() { receiptMode(); syncReceiptSave() },
+})
 const uploaded = new Set()
 const uploadKey = task => `${task.tabId}/${task.workId}/${task.platform}`
 
@@ -45,6 +63,7 @@ function resetSteps() {
   setStep('copy', '', '待开始')
   setStep('cover', '', '待核对')
   setStep('confirm', '', '')
+  setStep('schedule', '', draft.scheduledAt?.replace('T', ' ') || '')
 }
 
 function element(tag, text, className) {
@@ -114,13 +133,24 @@ function assetRows() {
 
 function syncButtons() {
   const site = adaptable[draft.platform.id]
-  const canPrepare = Boolean(site && !draft.blocked)
+  const manual = current.method === 'manual'
+  const canPrepare = Boolean((site || written(draft)) && !draft.blocked)
+  if (!canPrepare && manual) feedback('feedback', '当前平台视频需在平台手动上传并设置时间。', 'error')
+  const needsCheck = manual || draft.platform.id === 'wechat'
+  const locked = pendingAction || receiptSaving || (needsCheck && !find('manual-account').checked)
+  find('extra-only').disabled = locked
+  syncReceiptSave()
+  find('manual-account-label').hidden = !needsCheck
+  find('auto-start-label').hidden = needsCheck
+  find('schedule-only').hidden = !draft.scheduledAt
+  find('schedule-only').disabled = locked
+  find('auto-box').querySelector('details:not(#preferences)').hidden = needsCheck
   const video = draft.assets.find(asset => /\.mp4$/i.test(asset.path))
   const cover = site ? pickCoverAsset(draft.assets, site) : null
 
   find('auto-box').hidden = !canPrepare
   find('fallback-actions').hidden = canPrepare || Boolean(draft.blocked)
-  find('auto-fill-all').disabled = pendingAction
+  find('auto-fill-all').disabled = locked
   find('auto-fill-all').textContent = pendingAction ? '正在自动填好…' : '一键自动填好'
   find('cancel-auto').hidden = !pendingAction
 
@@ -135,18 +165,61 @@ function syncButtons() {
   find('upload-cover').disabled = pendingAction
 }
 
+function syncReceiptSave() {
+  receiptAccountUI.update({ ...receiptAccountState, value: receipt.elements.account.value, saving: receiptSaving || pendingAction })
+  receipt.querySelector('[type="submit"]').disabled = pendingAction || receiptSaving || !accountsReady || !receipt.elements.account.value || !current
+}
+
+async function loadReceiptAccounts() {
+  if (!current || !draft) return
+  const target = { ...current }
+  const seq = ++accountRequest
+  const chosen = receipt.elements.account.value
+  const same = () => seq === accountRequest && current && current.workId === target.workId &&
+    current.platform === target.platform && current.origin === target.origin && current.tabId === target.tabId
+  accountsReady = false
+  receiptAccountState = { ...receiptAccountState, disabled: true, loading: true, error: '' }
+  syncReceiptSave()
+  try {
+    const data = await deskRequest(target.origin, '/api/accounts', undefined, AbortSignal.timeout(15000))
+    if (!same()) return
+    if (!Array.isArray(data.accounts)) throw new Error('工作台未返回有效账号列表。')
+    const { choices, selected } = receiptAccountChoices(data, draft.platform.id, draft.channel)
+    receipt.elements.account.value = choices.includes(chosen) ? chosen : selected
+    receiptAccountState = { choices, disabled: !choices.length, loading: false, error: choices.length ? '' : '当前平台没有可选账号。' }
+    accountsReady = true
+    tools.accountChanged()
+  } catch (error) {
+    if (!same()) return
+    receipt.elements.account.value = ''
+    receiptAccountState = { choices: [], disabled: true, loading: false, error: error.message }
+  } finally { if (same()) syncReceiptSave() }
+}
+
 function render() {
   find('empty').hidden = true
   find('draft').hidden = false
   const { work, platform, channel } = draft
   find('title').textContent = work.title
+  const manual = current.method === 'manual'
+  const timed = Boolean(draft.scheduledAt)
+  find('manual-account').checked = false
   find('platform').textContent = platform.name
+  find('timing').hidden = !timed
+  find('timing').textContent = timed ? `北京时间 ${draft.scheduledAt.replace('T',' ')}` : ''
+  document.querySelector('[data-step=video] b').textContent = written(draft) ? `原图 · ${draft.images.length} 张` : '上传成片'
+  document.querySelector('[data-step=cover] b').textContent = written(draft) ? '平台声明' : '封面与平台声明'
+  document.querySelector('[data-step=confirm] b').textContent = timed ? '人工确认预约' : '人工确认发布'
+  document.querySelector('[data-step=schedule]').hidden = !timed
+  find('receipt-heading').textContent = manual || draft.watchEnabled === false || watchSkipped(current.watch) ? '平台结果' : '后台回执核对'
+  find('booked-option').hidden = find('booked-option').disabled = !timed
   find('status').textContent = channel.statusLabel
-  find('account').textContent = [channel.account, channel.note].filter(Boolean).join(' · ')
+  find('account').textContent = [channel.account || channel.configuredAccount, channel.note].filter(Boolean).join(' · ')
   find('copy-fields').replaceChildren(...materialRows())
   find('assets').replaceChildren(...assetRows())
   resetSteps()
   syncButtons()
+  receipt.querySelector('[type=submit]').textContent = manual ? '保存手动登记' : '保存回执'
   const isLive = live.has(channel.status)
   find('receipt').hidden = isLive || channel.status === 'skipped'
   if (draft.blocked) feedback('feedback', draft.blocked, 'error')
@@ -154,7 +227,12 @@ function render() {
   option.value = platform.id === 'stickers' ? 'listed' : 'published'
   option.textContent = platform.id === 'stickers' ? '已上架' : '已发布'
   receipt.reset()
-  receipt.elements.account.value = channel.account ?? ''
+  receipt.elements.account.value = ''
+  tools.reset()
+  receiptMode()
+  accountsReady = false
+  receiptAccountState = { choices: [], disabled: true, loading: true, error: '' }
+  syncReceiptSave()
   receipt.elements.url.value = channel.url ?? ''
 }
 
@@ -168,7 +246,7 @@ async function switchToTargetTab() {
 }
 
 async function runAction(action, starting) {
-  if (pendingAction || draft.blocked) return
+  if (pendingAction || receiptSaving || draft.blocked) return
   pendingAction = true
   let finish
   actionFinished = new Promise(resolve => { finish = resolve })
@@ -177,7 +255,7 @@ async function runAction(action, starting) {
   const task = current
   feedback('feedback', starting)
   try {
-    const latest = await fetchDraft(task.origin, task.workId, task.platform)
+    const latest = await fetchDraft(task.origin, task.workId, task.platform, task)
     if (latest.blocked) throw new Error(latest.blocked)
     if (latest.materialKey !== task.materialKey) throw new Error('发布素材已变更，请从工作台重新打开发布页。')
     if (current !== task || abortController.signal.aborted) return
@@ -192,10 +270,59 @@ async function runAction(action, starting) {
   }
 }
 
+async function prepareManual(scheduleOnly) {
+  if (!find('manual-account').checked || pendingAction || receiptSaving) return
+  const selected = current
+  const site = editorSite(draft)
+  // Request optional origin access during the trusted side-panel click.
+  const granted = allowCreatorPage(site).catch(error => error)
+  await runAction(async (task, details, signal) => {
+    const denied = await granted
+    if (denied) throw denied
+    if (task !== selected || signal.aborted) return
+    const tabId = await activeEditor(task, site)
+    const report = text => { if (current === task) feedback('feedback', text) }
+    if (!scheduleOnly) resetSteps()
+    if (written(details)) {
+      await runEditor(task, details, tabId, signal, report, scheduleOnly)
+      if (!scheduleOnly) {
+        setStep('video','done',`${details.images.length} 张已核对`)
+        setStep('copy','done','已回读')
+      }
+    } else {
+      if (!scheduleOnly) {
+        const videoSite = adaptable[details.platform.id]
+        const documentId = await checkBlankVideoPage(tabId, videoSite, signal)
+        if (await activeEditor(task, site) !== tabId) throw Error('发布页已切换，未上传。')
+        signal.throwIfAborted()
+        await reserveEditor(task, tabId)
+        const result = await autoPreparePublish({ tabId, site:videoSite, draft:details,
+          origin:task.origin, includeTopics:true, tryCover:true, signal, documentId,
+          userInitiated:true, accountVerified:find('manual-account').checked,
+          onStep:({step,state,text}) => { if (current === task && step !== 'confirm') setStep(step,state,text) } })
+        if (!result.ok || result.warnings.some(w => w.includes('视频'))) throw Error('视频上传状态未确认。')
+        uploaded.add(`${uploadKey(task)}/${tabId}`)
+      }
+      if (!uploaded.has(`${uploadKey(task)}/${tabId}`)) throw Error('本次尚未核对视频和文案。')
+      await runEditor(task, details, tabId, signal, report, true)
+    }
+    if (current !== task || signal.aborted) return
+    await tools.rememberEditor(task, tabId)
+    if (!scheduleOnly) await tools.supplement(task, details, tabId, signal)
+    if (details.scheduledAt) setStep('schedule','done',details.scheduledAt.replace('T',' ') + ' 已回读')
+    setStep('confirm','ready','待确认')
+    report('')
+  }, '正在核对发布页…')
+}
+
 async function runAutoFill({ fromAutoStart = false } = {}) {
+  if (current?.method === 'manual') return fromAutoStart ? undefined : prepareManual(false)
   const site = adaptable[draft?.platform?.id]
   if (!site || draft.blocked) return
   const selection = current
+  const wechat = site.id === 'wechat'
+  if (wechat && (fromAutoStart || !find('manual-account').checked)) return
+  const permission = !fromAutoStart && allowCreatorPage(site).catch(error => error)
   if (fromAutoStart && !await hasCreatorPermission(site)) {
     feedback('feedback', `首次在${site.name}自动填写需授予页面权限，请点击「一键自动填好」。`)
     return
@@ -204,15 +331,26 @@ async function runAutoFill({ fromAutoStart = false } = {}) {
   await runAction(async (task, details, signal) => {
     resetSteps()
     if (!fromAutoStart) {
-      await allowCreatorPage(site)
+      const denied = await permission
+      if (denied) throw denied
       if (current !== task) return
-      await switchToTargetTab()
+      if (!wechat) await switchToTargetTab()
     }
     if (signal.aborted) return
     const prepared = current
+    let documentId
+    const tabId = wechat ? await activeEditor(prepared,site) : prepared.tabId
+    if (wechat) {
+      const [frame] = await chrome.scripting.executeScript({target:{tabId},func:inspectCreatorPage,args:[site]})
+      documentId = frame?.documentId
+      const page = frame?.result
+      if (!documentId || !page?.onUploadPath || page.loginRequired || !page.hasVideoInput || page.hasVideoSelected) throw Error('请进入本次公众号的空白视频编辑页，核对已有素材。')
+      signal.throwIfAborted()
+      await reserveEditor(prepared, tabId)
+    }
     const result = await autoPreparePublish({
-      tabId: prepared.tabId,
-      site,
+      tabId,
+      site, documentId, fromAutoStart, userInitiated:!fromAutoStart, accountVerified:find('manual-account').checked,
       draft: details,
       origin: task.origin,
       includeTopics: find('opt-topics').checked,
@@ -223,24 +361,29 @@ async function runAutoFill({ fromAutoStart = false } = {}) {
       },
     })
     uploaded.add(uploadKey(prepared))
+    await tools.rememberEditor(prepared, tabId)
+    await tools.supplement(prepared, details, tabId, signal)
     if (current === task) {
       const msg = result.warnings.length
-        ? `文案与成片已准备好（${result.warnings.join('；')}）。请核对后在左侧点击「发布」。`
-        : '全部准备完成并回读一致！请核对封面与声明后，在左侧点击「发布」。'
+        ? `${result.warnings.join('；')}`
+        : '请核对封面、发布设置和声明。'
       feedback('feedback', msg, 'good')
     }
   }, `正在自动准备 ${site.name} 发布页…`)
 }
 
 function showWatch(watch) {
+  if (watchSkipped(watch)) watch = null
   feedback('watch-feedback', watch ? `上次登记：${watch.message}` : '', watch?.watching ? '' : 'error')
 }
 
 async function resumeWatch(selection, details, seq) {
+  if (selection.method === 'manual') return
   if (selection.watch || details.blocked) {
     showWatch(details.blocked ? null : selection.watch)
     return
   }
+  if (details.watchEnabled === false) return
   // A pre-1.2 selection has no watch result. Remember its one attempt across panel opens.
   const key = `publish-watch:${JSON.stringify([windowId, selection.tabId, selection.origin, selection.workId, selection.platform])}`
   try {
@@ -276,23 +419,29 @@ async function load(selection) {
   if (!selection) {
     abortController?.abort()
     current = draft = null
+    accountRequest++
+    accountsReady = false
+    syncReceiptSave()
     find('draft').hidden = true
     find('empty').textContent = '暂无发布任务。'
     find('empty').hidden = false
     return
   }
-  if (current?.tabId === selection.tabId && current.workId === selection.workId && current.platform === selection.platform && current.origin === selection.origin && draft) {
+  if (!pendingAction && current?.tabId === selection.tabId && current.startedAt === selection.startedAt && current.workId === selection.workId && current.platform === selection.platform && current.origin === selection.origin && current.materialKey === selection.materialKey && draft) {
     current = selection
     if (selection.watch) showWatch(selection.watch)
     syncButtons()
     return
   }
   abortController?.abort()
+  accountRequest++
+  accountsReady = false
+  syncReceiptSave()
   find('draft').hidden = true
   find('empty').hidden = false
   find('empty').textContent = '正在读取发布素材…'
   try {
-    const details = await fetchDraft(selection.origin, selection.workId, selection.platform)
+    const details = await fetchDraft(selection.origin, selection.workId, selection.platform, selection)
     if (seq !== loading) return
     current = selection
     draft = details
@@ -300,6 +449,7 @@ async function load(selection) {
     feedback('receipt-feedback', '')
     feedback('watch-feedback', '')
     render()
+    void loadReceiptAccounts()
     void resumeWatch(selection, details, seq)
 
     await actionFinished
@@ -316,6 +466,18 @@ async function load(selection) {
 
 find('open-page').addEventListener('click', switchToTargetTab)
 find('open-page-fallback').addEventListener('click', switchToTargetTab)
+find('manual-account').addEventListener('change', syncButtons)
+find('extra-only').addEventListener('click', () => {
+  const site = editorSite(draft)
+  const granted = allowCreatorPage(site).catch(error => error)
+  runAction(async (task, details, signal) => {
+    const denied = await granted
+    if (denied) throw denied
+    await tools.supplement(task, details, await activeEditor(task, site), signal, true)
+    if (task === current) feedback('feedback', '')
+  }, '正在核对发布设置…')
+})
+find('schedule-only').addEventListener('click', () => prepareManual(true))
 find('auto-fill-all').addEventListener('click', () => runAutoFill({ fromAutoStart: false }))
 find('cancel-auto').addEventListener('click', () => abortController?.abort())
 
@@ -366,23 +528,79 @@ find('upload-cover').addEventListener('click', () => runAction(async (task, deta
   }
 }, '正在传递封面…'))
 
+function receiptMode() {
+  const at = draft.scheduledAt || tools.detected?.scheduledAt || ''
+  find('booked-option').hidden = find('booked-option').disabled = !at
+  const booked = receipt.elements.status.value === 'booked'
+  receipt.elements.scheduledAt.value = booked ? at : ''
+  receipt.elements.scheduledAt.closest('label').hidden = !booked
+  receipt.querySelector('[type=submit]').textContent = booked || current.method === 'manual' ? '保存手动登记' : '保存回执'
+  for (const name of ['submittedAt','url']) {
+    const field = receipt.elements[name]
+    field.disabled = booked
+    field.closest('label').hidden = booked
+  }
+}
+async function bookingDraft(task, original, fields) {
+  const observed = tools.detected
+  const at = observed?.scheduledAt
+  const source = task.method === 'manual' ? original.sourceMaterialKey : original.materialKey
+  const matches = () => task === current && draft === original && accountsReady && tools.detected === observed &&
+    receipt.elements.status.value === 'booked' && receipt.elements.scheduledAt.value === at &&
+    receipt.elements.account.value === observed.account && receipt.elements.reportedWorkId.value === observed.platformWorkId &&
+    Date.parse(at + ':00+08:00') > Date.now()
+  const wxTimer = original.platform.id === 'wechat' && ['video','image_set'].includes(original.contentType || 'video') && observed?.platformWorkId === ''
+  if (!source || original.blocked || (!wxTimer && original.platform.id !== 'xhs') || original.work.id !== task.workId ||
+      task.materialKey !== original.materialKey || task.scheduledAt || observed?.status !== 'booked' ||
+      fields.account !== observed.account || (fields.reportedWorkId || '') !== observed.platformWorkId || !matches()) {
+    throw Error('预约信息与平台结果不一致，请重新核对。')
+  }
+  const next = await fetchDraft(task.origin, task.workId, task.platform, {method:'manual', scheduledAt:at, materialKey:source})
+  if (!matches() || next.method !== 'manual' || next.blocked || next.work?.id !== task.workId || next.channelId !== task.platform ||
+      next.platform?.id !== original.platform.id || next.contentType !== (original.contentType || 'video') ||
+      next.materials?.title !== original.materials.title || next.scheduledAt !== at || next.sourceMaterialKey !== source ||
+      !next.materialKey || next.materialKey === source || !next.channel ||
+      ['account','configuredAccount'].some(k => next.channel[k] !== original.channel[k])) {
+    throw Error('作品、账号、预约时间或素材已变化，未保存。')
+  }
+  return next
+}
+
+receipt.elements.status.addEventListener('change', receiptMode)
 receipt.addEventListener('submit', async event => {
   event.preventDefault()
+  if (pendingAction || receiptSaving || !accountsReady || !receipt.elements.account.value || !current) return
   const task = current
-  const button = receipt.querySelector('[type="submit"]')
-  button.disabled = true
+  receiptSaving = true
+  syncButtons()
   feedback('receipt-feedback', '')
   try {
     const fields = Object.fromEntries(new FormData(receipt))
-    const result = await deskRequest(task.origin, '/api/publish-receipt', { ...fields, workId: task.workId, platform: task.platform })
+    if (!fields.reportedWorkId) delete fields.reportedWorkId
+    const converted = fields.status === 'booked' && !draft.scheduledAt
+    const manual = converted || task.method === 'manual'
+    const binding = converted ? await bookingDraft(task, draft, fields) : task
+    const result = await deskRequest(task.origin, manual ? '/api/publish-manual' : '/api/publish-receipt', {
+      ...fields, workId:task.workId, platform:task.platform,
+      ...(!manual && task.materialKey && {draftKey:task.materialKey}),
+      ...(manual && { contentType:binding.contentType || draft.contentType, scheduledAt:binding.scheduledAt, materialKey:binding.materialKey }),
+    })
     if (task.workbenchTabId != null) chrome.tabs.sendMessage(task.workbenchTabId, { type: 'receiptSaved' }).catch(() => {})
     if (task !== current) return
+    if (manual) {
+      draft = { ...draft, blocked:'该渠道已有提交记录。' }
+      find('receipt').hidden = find('auto-box').hidden = true
+      find('status').textContent = ({ booked:'已预约', queued:'待审核', published:'已发布' })[result.status] + '（手动登记）'
+      feedback('feedback','')
+      return
+    }
     draft = result
     render()
+    if (!find('receipt').hidden) void loadReceiptAccounts()
     feedback('feedback', `${result.channel.statusLabel}已写回工作台。`, 'good')
   } catch (error) {
     if (task === current) feedback('receipt-feedback', error.message, 'error')
-  } finally { button.disabled = false }
+  } finally { receiptSaving = false; if (draft && !find('receipt').hidden) syncButtons() }
 })
 
 const prefs = await chrome.storage.local.get(AUTO_PREF_KEY).catch(() => ({}))

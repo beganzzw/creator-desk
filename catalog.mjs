@@ -7,6 +7,7 @@ import { discoverVlogs, discoverInvestigations, discoverColab } from './series-d
 import { workspace as root } from './runtime-paths.mjs'
 import { scanStickerAlbums } from './sticker-catalog.mjs'
 import { scanDeliveryFolders } from './delivery-catalog.mjs'
+import { contentPlatforms, missingContent, scanContentFolders } from './content-catalog.mjs'
 
 export { root }
 export const platforms = [
@@ -20,6 +21,8 @@ export const platforms = [
   { id: 'youtube', name: 'YouTube', mark: 'Y', color: '#b32935', center: 'https://studio.youtube.com/' },
   { id: 'zhihu', name: '知乎', mark: '知', color: '#205db4', center: 'https://www.zhihu.com/creator' },
 ]
+export const catalogPlatforms = [...platforms, ...contentPlatforms(platforms)]
+const byId = new Map(catalogPlatforms.map(platform => [platform.id, platform]))
 export const publishingPages = {
   douyin: 'https://creator.douyin.com/creator-micro/content/upload',
   xhs: 'https://creator.xiaohongshu.com/publish/publish?source=official&target=video',
@@ -32,6 +35,7 @@ export const publishingPages = {
   zhihu: 'https://www.zhihu.com/upload-video',
 }
 export const blockedPublish = {
+  booked: '已手动登记平台预约，请先核对平台状态。',
   uploaded: '已确认上传，平台审核和上架状态待核实。',
   queued: '作品已提交，正在等平台审核。',
   review: '作品已在平台审核中。',
@@ -40,7 +44,7 @@ export const blockedPublish = {
   listed: '这件作品在当前平台已有上架记录。',
   skipped: '这件作品已标记为跳过这个平台。',
 }
-export const states = { uploaded: '已上传 · 待核实', prepared: '已备稿', planned: '已排期', queued: '待审核', review: '审核中', approved: '审核通过 · 待上架', published: '已发布', listed: '已上架', pending: '待准备', skipped: '本期跳过' }
+export const states = { uploaded: '已上传 · 待核实', prepared: '已备稿', planned: '已排期', booked: '已预约（手动登记）', queued: '待审核', review: '审核中', approved: '审核通过 · 待上架', published: '已发布', listed: '已上架', pending: '待准备', skipped: '本期跳过' }
 export const liveStates = ['published', 'listed']
 const date = '(\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2})'
 // Resolve private catalog settings from the selected workspace, including for an installed CLI.
@@ -84,10 +88,12 @@ function parseColumn(text, label) {
 
 function normalizeStatus(status = '', platform) {
   if (platform === 'stickers' && /^(?:待上架|审核通过(?:\s*[·，,、]\s*(?:待上架|未上架))?)$/.test(status)) return 'approved'
+  if (platform === 'wechat' && Object.hasOwn(states, status)) return status
   if (/未上传|未发布|未发表|未提交/.test(status)) return 'pending'
   if (/已发布|已发表|发布成功/.test(status)) return 'published'
   if (/待审核/.test(status)) return 'queued'
   if (/审核/.test(status)) return 'review'
+  if (platform === 'wechat' && /已提交|已上传/.test(status)) return 'uploaded'
   if (/未上架/.test(status)) return 'pending'
   if (/已上架/.test(status)) return 'listed'
   if (/定时|排期/.test(status)) return 'planned'
@@ -178,20 +184,34 @@ export function loadCatalog(overrides, manualWorks = [], applyStickerSources) {
   if (colab) discoverColab({ root, directories, read, link, save }, colab)
 
   scanDeliveryFolders({ root, directories, read, link, save, platforms }, dedicated)
+  scanContentFolders({ root, directories, link, save, works }, dedicated)
   for (const work of manualWorks) save(work)
   applyStickerSources?.(works, overrides)
   for (const plan of overrides) {
-    if (!works.has(plan.workId) || !platforms.some(platform => platform.id === plan.platform)) continue
+    const platform = byId.get(plan.platform)
     const work = works.get(plan.workId)
-    const channel = work.channels[plan.platform] ?? {}
+    if (!work || !platform) continue
+    // A bare ready marker must not manufacture a video on an image-only delivery.
+    if (!platform.contentType && platform.id !== 'stickers' && plan.status === 'prepared' && !work.video &&
+        !work.channels[plan.platform] && Object.values(work.channels).some(c => c.contentType) &&
+        !plan.account && !plan.receiptEvidence && !plan.note && !plan.scheduledAt && !plan.url) continue
+    const channel = work.channels[plan.platform] ?? (platform.contentType ? missingContent(platform.contentType) : {})
     const edits = { ...plan }
-    if (edits.account) edits.account = canonicalAccount(plan.platform, edits.account)
+    if (platform.contentType) {
+      delete edits.contentType
+      // A receipt key describes the submitted version, never the current files.
+      if (plan.materialKey) edits.submittedMaterialKey = plan.materialKey
+      for (const field of ['materialKey', 'images', 'assetErrors', 'title', 'body', 'copyText', 'copyFile']) delete edits[field]
+      if (channel.assetErrors?.length && edits.status === 'prepared') delete edits.status
+    } else if (edits.contentType && edits.contentType !== 'video') delete edits.contentType
+    if (edits.account) edits.account = canonicalAccount(platform.basePlatform ?? plan.platform, edits.account)
     if (!edits.account) delete edits.account
     if (!edits.url) delete edits.url
     if (!edits.note) delete edits.note
     if (liveStates.includes(channel.status) || (channel.stickerSync && plan.status === channel.stickerSync.planStatus)) delete edits.status
-    work.channels[plan.platform] = { ...channel, ...edits, local: true, sourceStatus: channel.status }
+    const merged = { ...channel, ...edits, local: true, sourceStatus: channel.status }
+    work.channels[plan.platform] = merged
   }
 
-  return { assets, data: { platforms, states, works: [...works.values()], snapshots: [...snapshots.values()] } }
+  return { assets, projectMappings: settings.projectMappings, data: { platforms: catalogPlatforms, states, works: [...works.values()], snapshots: [...snapshots.values()] } }
 }

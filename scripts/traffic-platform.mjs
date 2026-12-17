@@ -13,7 +13,7 @@
  * Other results {status:'awaiting_login',taskSpaceId,pageLabel}, {status:'login_required'}, {status:'error',reason}.
  * Never infer zeros, dates or removals from missing rows/metrics. Unsupported platform: error unsupported_platform.
  * WeChat /s/<slug> and /s?__biz=...&mid=...&idx=... are public article URLs in distinct namespaces.
- * This reader exports the canonical URL and id:null for those rows. Never compare a slug with a message ID.
+ * WeChat native IDs use appmsg_id:item_idx. A public slug is never treated as a message ID.
  * Verification: live creator work lists on Channels and MP, empty uploads/Shorts/live on YouTube,
  * unattended logged-out Kuaishou/Zhihu. Isolated populated-row fixtures cover the latter three.
  * Protocol fixtures exercise delegated-space resume/replay, ambiguous titles, explicit reader skips,
@@ -51,6 +51,7 @@ async function jobInput() {
   if (!job || !Object.hasOwn(platforms, job.platform)) fail('unsupported_platform')
   if (!['works','account','followers'].includes(job.mode) || typeof job.interactive !== 'boolean' || !safeText(job.account,128) || !job.account.trim() ||
       /[\r\n]/.test(job.account) || !Array.isArray(job.works) || job.works.length > 20000 || (job.mode === 'works' && !job.works.length)) fail('invalid_job')
+  if (job.contentType != null && !['video','image_set','article'].includes(job.contentType)) fail('invalid_job')
   if (job.mode === 'account' && !domestic.has(job.platform)) fail('unsupported_account_mode')
   const ids = new Set()
   for (const w of job.works) {
@@ -106,7 +107,7 @@ function publicLink(platform, raw) {
 function sanitizeRow(r,platform) {
   if (!r || !safeText(r.title,20000) || !normalized(r.title)) fail('unreadable_row')
   const url = publicLink(platform,r.url), id = r.id ?? null
-  if (id !== null && (typeof id !== 'string' || !/^[\w-]{1,256}$/.test(id))) fail('unreadable_id')
+  if (id !== null && (typeof id !== 'string' || (!/^[\w-]{1,256}$/.test(id) && !(platform === 'wechat' && /^[1-9]\d{0,19}:[1-9]\d{0,2}$/.test(id))))) fail('unreadable_id')
   const metrics = {}, rowUnits = {}
   for (const [k,v] of Object.entries(r.metrics || {})) {
     if (!Object.hasOwn(units,k)) continue
@@ -115,7 +116,7 @@ function sanitizeRow(r,platform) {
   }
   const detailSources = { xhs: '小红书创作服务平台 · 笔记管理 + 笔记数据详情', zhihu: '知乎创作中心 · 想法作品分析 · 数据总览' }
   const source = r.source && r.source === detailSources[platform] ? r.source : platforms[platform][1]
-  const row = {id,title:normalized(r.title),...(url && {url}),metrics,units:rowUnits,source}
+  const row = {id,...(r.contentType && {contentType:r.contentType}),title:normalized(r.title),...(url && {url}),metrics,units:rowUnits,source}
   if (Array.isArray(r.metricGroups)) {
     row.metricGroups = r.metricGroups.flatMap(group => {
       if (!safeText(group?.source, 160) || !safeText(group.window, 160)) return []
@@ -135,7 +136,7 @@ function sanitizeRow(r,platform) {
   return row
 }
 
-function candidates(work, rows, platform, complete) {
+function candidates(work, rows, platform, complete, contentType) {
   const url = publicLink(platform,work.url)
   if (work.url && !url) return []
   if (work.id && url && platform !== 'wechat') {
@@ -154,6 +155,7 @@ function candidates(work, rows, platform, complete) {
   if (!complete) return []
   const title = normalized(work.platformTitle || work.title), signature = work.body?.replace(/\s/gu,'').slice(0,36)
   return rows.filter(r => {
+    if (contentType && !r.contentType && ['xhs','wechat','douyin'].includes(platform)) return false
     if (work.id && r.id && work.id !== r.id) return false
     if (url && r.url && url !== r.url) {
       // MP can expose a short and a parameterized link for the same article.
@@ -190,7 +192,7 @@ async function boundIdentity(page, platform, binding) {
 
 async function run() {
   const job = await jobInput(), {platform,mode,works,account,interactive,taskSpaceId,accountBinding} = job
-  const scope = [platform,mode,account,works.map(w=>[w.workId,w.id,w.title,w.platformTitle,w.body,w.url])]
+  const scope = [platform,...(job.contentType ? [job.contentType] : []),mode,account,works.map(w=>[w.workId,w.id,w.title,w.platformTitle,w.body,w.url])]
   if (accountBinding) scope.push(accountBinding)
   const binding = createHash('sha256').update(JSON.stringify(scope)).digest('hex').slice(0,24)
   const prefix = `工作台流量 ${platform} ${binding} `
@@ -249,15 +251,20 @@ async function run() {
       }
     }
     if (mode === 'followers') reply = { account: readerAccount, accountId: follower.accountId, rows: [], complete: true }
-    else if (domestic.has(platform)) reply = await (await import('./traffic-domestic.mjs')).readDomestic(page,{platform,mode,works,account:readerAccount})
+    else if (job.contentType && job.contentType !== 'video' && !['douyin','xhs','wechat'].includes(platform)) fail('unsupported_platform')
+    else if (domestic.has(platform)) reply = await (await import('./traffic-domestic.mjs')).readDomestic(page,{platform,mode,works,account:readerAccount,contentType:job.contentType})
     else if (platform==='stickers') reply = await (await import('./sticker-albums.mjs')).readStickerTraffic(page,{account:readerAccount})
     else reply = await (await import('./traffic-other.mjs')).readOther(page,{platform,account:readerAccount,works})
     if (reply.account !== readerAccount || (accountBinding && reply.accountId != null && reply.accountId !== accountBinding.nativeId)) fail('account_mismatch')
     if (!Array.isArray(reply.rows) || typeof reply.complete !== 'boolean') fail('unverified_result')
-    const all = reply.rows.map(r=>sanitizeRow(r,platform)), skipped=[], selected=new Set()
+    // These adapters verify a video-specific tab or route. Mixed feeds must supply row evidence.
+    const videoList = ['youtube','channels','kuaishou','zhihu'].includes(platform)
+    const all = reply.rows.filter(r => !job.contentType || r.contentType == null || r.contentType === job.contentType)
+      .map(r => sanitizeRow(videoList && job.contentType ? { ...r, contentType: 'video' } : r, platform))
+    const skipped=[], selected=new Set()
     const nativeSkips = new Map((reply.skipped || []).map(s=>[s.workId,safeReason(s.reason)]))
     if (mode==='works') {
-      const proposals = works.map(w=>nativeSkips.has(w.workId) ? [] : candidates(w,all,platform,reply.complete)), uses = new Map()
+      const proposals = works.map(w=>nativeSkips.has(w.workId) ? [] : candidates(w,all,platform,reply.complete,job.contentType)), uses = new Map()
       for (const matches of proposals) for (const r of matches) uses.set(r,(uses.get(r)||0)+1)
       for (const [i,matches] of proposals.entries()) {
         const r = matches[0]
@@ -275,7 +282,7 @@ async function run() {
       followerError = 'account_changed'
     }
     await verifyAfter()
-    return {status:'ok',platform,platformName:platforms[platform][0],account,...(reply.accountId && {accountId:reply.accountId}),...identityFields(),complete:reply.complete,
+    return {status:'ok',platform,...(job.contentType && { contentType: job.contentType }),platformName:platforms[platform][0],account,...(reply.accountId && {accountId:reply.accountId}),...identityFields(),complete:reply.complete,
       ...(follower && { follower }), ...(followerError && { followerError }),
       rows:mode==='account'?all:[...selected],skipped,...(reply.reason && {reason:safeReason(reply.reason)})}
   } catch(e) {

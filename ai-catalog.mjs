@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { scanContentChannels } from './content-catalog.mjs'
 import { inspectMaterial } from './work-edition-assets.mjs'
 import { readdirSync, statSync } from 'node:fs'
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -104,11 +105,13 @@ export function scanAiDeliveries({ root, directories, read, link, normalizeStatu
       if (fallback?.subfolder) materials = join(dir, fallback.subfolder)
       video = soleEpisodeVideo(root, materials, episode, config.videoPrefix)
     }
-    if (!receipt && !video) continue
+    const content = scanContentChannels(root, dir, link)
+    if (!receipt && !video && !Object.keys(content).length) continue
+    if (!receipt && !video && manifest) materials = pack
     reviewing ||= /审看|待确认|草稿|未定稿/.test(basename(video ?? ''))
     const copyFile = join(materials, '发布.md')
     const markdown = read(copyFile)
-    const channels = publicCopy(markdown)
+    const channels = video || receipt ? publicCopy(markdown) : {}
     const activeManifest = materials === pack ? manifest : null
     for (const [platform, text] of [['xhs', activeManifest?.xhsBody], ['channels', activeManifest?.channelsBody]]) {
       if (text) channels[platform] = { status: 'prepared', copyText: text }
@@ -132,11 +135,13 @@ export function scanAiDeliveries({ root, directories, read, link, normalizeStatu
       const platform = platforms.get(name)
       if (!platform || !entry) continue
       const evidence = [entry.receiptFile, ...(entry.receipts ?? []), ...(entry.evidence ?? []), entry.receipt]
-      channels[platform] = { ...channels[platform], status: normalizeStatus(entry.status), account: entry.account, url: entry.publicUrl,
+      channels[platform] = { ...channels[platform], status: normalizeStatus(entry.status, platform), account: entry.account, url: entry.publicUrl,
         publishedAt: normalizedTime(entry.platformTime ?? entry.publishedAtDisplay), note: entry.label ?? entry.aiDeclaration ?? '', body: entry.body,
         evidence: [...new Set(evidence)].map(file => link(deliveryPath(root, pack, file), file)).filter(Boolean) }
     }
-    const title = receipt?.title || activeManifest?.title || ((materials === dir && review) || markdown).match(/^#[ \t]+(?:第\s*\d+\s*期\s*·\s*)?(.+)$/m)?.[1]?.trim() || match[2]
+    if (!video) delete channels.wechat
+    Object.assign(channels, content)
+    const title = receipt?.title || activeManifest?.title || ((materials === dir && review) || markdown).match(/^#[ \t]+(?:第\s*\d+\s*期\s*·\s*)?(.+)$/m)?.[1]?.trim() || Object.values(content).find(channel => channel.title)?.title || match[2]
     const source = receipt ? link(receiptFile, '原始发布记录') : materials === dir && review ? link(reviewFile, '审看说明') : null
     works.push({ id, episode, title, topic: match[2], deliveryStage: reviewing ? 'review' : undefined, channels, ...coverLinks(root, materials, link),
       video: link(video, reviewing ? '审看版视频（待定稿）' : '视频成片'), source, copy: link(copyFile, '分平台发布文案') })

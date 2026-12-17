@@ -5,6 +5,28 @@ const unavailable = { outcome: 'unavailable' }
 const scanBudgetMs = 55_000
 const maxListPages = 3
 
+// A standalone user link selects a candidate only. Studio must still prove ownership,
+// title, visibility and publication time. Never navigate to an arbitrary input URL.
+export function youtubeReplyId(text) {
+  if (typeof text !== 'string' || !/^https:\/\/[^\s]+$/.test(text)) return ''
+  const url = URL.parse(text)
+  if (!url || url.username || url.password || url.port || url.hash || /[？。！]/.test(text) || text.endsWith('?')) return ''
+  let id
+  if (url.hostname === 'youtu.be') id = url.pathname.slice(1)
+  else if (['www.youtube.com', 'youtube.com', 'm.youtube.com'].includes(url.hostname)) {
+    if (url.pathname === '/watch' && url.searchParams.getAll('v').length === 1) id = url.searchParams.get('v')
+    else id = url.pathname.match(/^\/shorts\/([\w-]{11})\/?$/)?.[1]
+  }
+  return /^[\w-]{11}$/.test(id || '') ? id : ''
+}
+
+export function youtubeCandidate(result) {
+  if (result?.receiptVideoId) return result.receiptVideoId
+  const ids = new Set((Array.isArray(result?.log) ? result.log : []).map(line =>
+    !line?.readonly && line?.text?.startsWith?.('人工回复：') && youtubeReplyId(line.text.slice(5).trim())).filter(Boolean))
+  return ids.size > 1 ? 'conflict' : [...ids][0]
+}
+
 export function parseYoutubeTask(task, id = task?.id) {
   if (!/^task-[\da-f]+$/i.test(id || '') || task?.id !== id || task.platform !== 'youtube' || task.status !== 'awaiting_user') return unavailable
   const materials = task.result?.preparedMaterials ?? task.result?.receiptMaterials ?? task.details?.materials
@@ -14,13 +36,17 @@ export function parseYoutubeTask(task, id = task?.id) {
   const channel = task.details?.channel
   const expectedAccounts = accountBinding ? [] : [task.result?.expectedAccount, channel?.account,
     task.mode === 'receipt' ? channel?.configuredAccount?.trim() : ''].filter(Boolean)
+  const candidate = youtubeCandidate(task.result)
+  if (candidate && !/^[\w-]{11}$/.test(candidate)) return { outcome: 'ambiguous' }
+  if (candidate && task.result?.checkpoint?.videoId && candidate !== task.result.checkpoint.videoId) return { outcome: 'video_mismatch' }
+  if (candidate && !accountBinding && !task.result?.botBinding && !expectedAccounts.length) return { outcome: 'account_mismatch' }
   const binding = task.result?.botBinding
   const videoId = task.result?.checkpoint?.videoId
   if (binding && (!/^UC[\w-]{22}$/.test(binding.channelId) || !/^[\w-]{11}$/.test(videoId))) return unavailable
   if (accountBinding && binding && binding.channelId !== accountBinding.nativeId) return { outcome: 'account_mismatch' }
   if (binding && task.result?.checkpoint?.channelId && task.result.checkpoint.channelId !== binding.channelId) return { outcome: 'account_mismatch' }
   return { context: { id, title: materials.title, expectedAccounts, channelId: accountBinding?.nativeId || binding?.channelId,
-    videoId: binding ? videoId : undefined, accountBinding } }
+    videoId: binding ? videoId : undefined, ...(candidate && { candidate }), accountBinding } }
 }
 
 async function readTask(params, fetchTask) {
@@ -35,6 +61,7 @@ async function readTask(params, fetchTask) {
 
 // Serialized into Page.evaluate. Every listing action is bound to its current channel and rows.
 export function inspectStudio({ studio, path, title, expectedAccounts, channelId, videoId, advance, after }) {
+  const normalize = value => typeof value === 'string' ? value.trim().replace(/\s+/gu, ' ') : ''
   const route = location.pathname.replace(/\/$/, '')
   if (/^\/sorry(?:\/|$)/.test(route)) return { outcome: 'unavailable' }
   if (location.origin === 'https://accounts.google.com') return { outcome: 'login' }
@@ -51,17 +78,19 @@ export function inspectStudio({ studio, path, title, expectedAccounts, channelId
   }
   if (!path) {
     const rootChannelId = route.match(/^\/channel\/(UC[\w-]{22})(?:\/dashboard)?$/)?.[1]
-    return rootChannelId ? { channelId: rootChannelId, ...(channelId && { account: accountName() }) } : null
+    return rootChannelId ? { channelId: rootChannelId, ...((channelId || expectedAccounts) && { account: accountName() }) } : null
   }
   if (route !== path) return null
 
   if (videoId) {
     const hosts = shown(document, 'ytcp-video-metadata-editor, ytcp-video-info')
     const videos = hosts.map(node => node.video).filter(video => video?.videoId)
+    if (title && videos.some(video => video.videoId === videoId && video.channelId === channelId &&
+        video.title && normalize(video.title) !== normalize(title))) return { outcome: 'video_mismatch' }
     if (!videos.length || videos.some(video => video.videoId !== videoId ||
         (video.channelId && video.channelId !== channelId) ||
-        (title && video.title != null && video.title !== title))) return null
-    const matching = videos.filter(video => video.channelId === channelId && (!title || video.title === title))
+        (title && video.title != null && normalize(video.title) !== normalize(title)))) return null
+    const matching = videos.filter(video => video.channelId === channelId && (!title || normalize(video.title) === normalize(title)))
     if (!matching.length) return null
     const values = field => new Set(matching.map(video => video[field]).filter(value => value != null && value !== ''))
     const privacy = values('privacy'), draft = values('isDraft'), seconds = values('timePublishedSeconds')
@@ -98,7 +127,7 @@ export function inspectStudio({ studio, path, title, expectedAccounts, channelId
       if (id) ids.add(id)
     }
     entries.push([rowTitle, ...ids])
-    if (rowTitle !== title) continue
+    if (normalize(rowTitle) !== normalize(title)) continue
     if (ids.size !== 1) return null
     const label = text(row.querySelector('.tablecell-visibility'))
     const hint = /^(?:Draft|草稿)$/i.test(label) ? 'draft'
@@ -158,11 +187,15 @@ async function browse(page, task, deadline) {
   }
 
   await goto('/')
-  const root = await observe({ channelId: task.channelId }, sample => sample &&
-    (!task.channelId || sample.channelId !== task.channelId || sample.account))
+  const root = await observe({ channelId: task.channelId, expectedAccounts: task.candidate ? task.expectedAccounts : undefined }, sample => sample &&
+    ((!task.channelId && !task.candidate) || (task.channelId && sample.channelId !== task.channelId) || sample.account))
   if (!root || root.outcome) return root ?? unavailable
   if (task.channelId && root.channelId !== task.channelId) return { outcome: 'account_mismatch' }
   if (task.videoId) return readDetail(task.videoId, root.account)
+  if (task.candidate) {
+    if (task.expectedAccounts.some(name => name !== root.account)) return { outcome: 'account_mismatch' }
+    return readDetail(task.candidate, root.account, task.title)
+  }
   let account
   const matches = new Map()
   for (const tab of ['upload', 'short']) {
@@ -216,7 +249,7 @@ async function browse(page, task, deadline) {
       if (!publishedAt) return { outcome: 'no_time' }
       const links = detail.links.map(link => publicLink(link, videoId)).filter(Boolean)
       const url = links.find(link => link.includes('/shorts/')) || links[0]
-      const match = title ? '标题完全匹配' : '与上传时登记的草稿 ID 一致'
+      const match = title ? '标题与任务一致（合并连续空白）' : '与上传时登记的草稿 ID 一致'
       const evidence = `YouTube Studio 作品详情：频道 ${account}（${root.channelId}），作品 ID ${videoId} ${match}，公开，平台发布时间 ${publishedAt.replace('T', ' ')}（北京时间）。`
       const identity = { nativeType: 'youtube.channel', nativeId: root.channelId }
       const failure = checkReceiptIdentity(task.accountBinding, identity)

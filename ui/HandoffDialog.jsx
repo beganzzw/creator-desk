@@ -55,28 +55,36 @@ function useDialogList(request, path, key) {
   return { items, setItems, loading, error, reload }
 }
 
-export function useWrite() {
-  const pending = useRef(false)
-  const [busy, setBusy] = useState(false)
-  const [target, setTarget] = useState(null)
-  const [failure, setFailure] = useState(null)
+// Existing callers serialize all writes; concurrent callers lock only the supplied scope (or target).
+export function useWrite({ concurrent = false } = {}) {
+  const pending = useRef(new Map())
+  const [writes, setWrites] = useState(new Map())
+  const [failures, setFailures] = useState(new Map())
 
-  async function run(target, write) {
-    if (pending.current) return
-    pending.current = true
-    setBusy(true)
-    setTarget(target)
-    setFailure(null)
+  async function run(target, write, { scope = target } = {}) {
+    const key = concurrent ? scope : 'all'
+    if (pending.current.has(key)) return
+    pending.current.set(key, target)
+    setWrites(new Map(pending.current))
+    setFailures(current => {
+      const next = concurrent ? new Map(current) : new Map()
+      next.delete(target)
+      return next
+    })
     try { await write() }
-    catch (error) { setFailure({ target, message: error.message }) }
+    catch (error) { setFailures(current => new Map(current).set(target, error.message)) }
     finally {
-      pending.current = false
-      setBusy(false)
-      setTarget(null)
+      pending.current.delete(key)
+      setWrites(new Map(pending.current))
     }
   }
 
-  return { busy, target, run, errorFor: target => failure?.target === target ? failure.message : '' }
+  return {
+    busy: writes.size > 0, target: [...writes.values()].at(-1) ?? null, run,
+    busyFor: scope => writes.has(concurrent ? scope : 'all'),
+    isPending: target => [...writes.values()].includes(target),
+    errorFor: target => failures.get(target) ?? '',
+  }
 }
 
 function CopyButton({ label, text }) {
@@ -418,7 +426,30 @@ function BotProfileEditor({ bot, busy, error, close, save }) {
   </Modal>
 }
 
+const concurrencyChoices = Array.from({ length: 8 }, (_, i) => [String(i + 1), String(i + 1)])
+function publishLimit(value) {
+  return Number.isInteger(value) && value >= 1 && value <= 8 ? value : 3
+}
+
 function BotRegistry({ bots, piBot, setPiBot, request, close, back = false }) {
+  const { catalog } = useDesk()
+  const [limit, setLimit] = useState(() => publishLimit(catalog.publishConcurrency))
+  const [readingLimit, setReadingLimit] = useState(Boolean(piBot))
+  const [limitError, setLimitError] = useState('')
+  const piId = piBot?.id
+  useEffect(() => {
+    if (!piId) return
+    const controller = new AbortController()
+    setReadingLimit(true)
+    request('/api/catalog', undefined, controller.signal).then(latest => {
+      if (!controller.signal.aborted) setLimit(publishLimit(latest.publishConcurrency))
+    }).catch(error => {
+      if (!controller.signal.aborted) setLimitError(error.message)
+    }).finally(() => {
+      if (!controller.signal.aborted) setReadingLimit(false)
+    })
+    return () => controller.abort()
+  }, [piId, request, catalog.publishConcurrency])
   const write = useWrite()
   const [name, setName] = useState('')
   const [registration, setRegistration] = useState(null)
@@ -457,10 +488,24 @@ function BotRegistry({ bots, piBot, setPiBot, request, close, back = false }) {
     })
   }
 
+  function changeLimit({ publishConcurrency }) {
+    const next = Number(publishConcurrency)
+    if (disabled || readingLimit || next === limit) return
+    setLimitError('')
+    void write.run('concurrency', async () => {
+      const data = await request('/api/agent/concurrency', { limit: next, previous: limit })
+      const saved = data.catalog?.publishConcurrency ?? data.limit
+      if (publishLimit(saved) !== saved) throw new Error('未取得最大并行任务数。')
+      setLimit(saved)
+    })
+  }
+
   function reload() {
     bots.reload()
     if (piBot) void write.run('registry', async () => {
       const catalog = await request('/api/catalog')
+      setLimit(publishLimit(catalog.publishConcurrency))
+      setLimitError('')
       const latest = catalog.agentBots?.find(bot => bot.id === 'pi-local')
       if (latest) setPiBot(latest)
     })
@@ -488,7 +533,7 @@ function BotRegistry({ bots, piBot, setPiBot, request, close, back = false }) {
       <section className="wide edition-section" aria-labelledby="registered-bots-title">
         <div className="edition-section-head">
           <h3 id="registered-bots-title">已注册 Bot</h3>
-          <Action disabled={disabled} onClick={reload}>刷新列表</Action>
+          <Action disabled={disabled || readingLimit} onClick={reload}>刷新列表</Action>
         </div>
         <FormError message={bots.error || write.errorFor('registry')} />
         {bots.loading && <p className="work-sub" role="status">正在读取 Bot 列表…</p>}
@@ -505,6 +550,11 @@ function BotRegistry({ bots, piBot, setPiBot, request, close, back = false }) {
             {bot.enabled && !bot.builtIn && bot.id !== 'pi-local' && <Action disabled={disabled} aria-label={`撤销 ${bot.name}`} onClick={() => revoke(bot.id)}>撤销</Action>}
           </div>
           {bot.profile?.purpose && <p className="handoff-bot-purpose">{bot.profile.purpose}</p>}
+          {bot.id === 'pi-local' && <>
+            <label>最大并行任务数<FilterSelect name="publishConcurrency" label="最大并行任务数" choices={concurrencyChoices}
+              filter={{ publishConcurrency: String(limit) }} setFilter={changeLimit} menuClassName="handoff-select-menu" disabled={disabled || readingLimit} /></label>
+            <FormError message={limitError || write.errorFor('concurrency')} />
+          </>}
           {bot.profile && <ProfileSnapshot profile={{ ...bot.profile, revision: bot.profileRevision }} snapshot={false} />}
           <FormError message={write.errorFor(bot.id)} />
         </article>)}

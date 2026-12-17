@@ -144,7 +144,18 @@ function readList({ platform, origin, path, after, expectedNumber }) {
             metrics[label] = Object.hasOwn(metrics, label) ? null : text(item.querySelector('.weui-desktop-mass-media__data__inner'))
           }
         }
-        rows.push({ title: text(titleNode.querySelector(':scope > span:first-child') || titleNode), url:titleNode.href, metrics })
+        const ids = new Set()
+        for (const anchor of nodes(row, 'a[href*="appmsg_id="]')) {
+          const link = new URL(anchor.href)
+          if (link.origin !== origin || link.pathname !== '/cgi-bin/mpunderline' || link.username || link.password) continue
+          const msg = link.searchParams.getAll('appmsg_id'), index = link.searchParams.getAll('item_idx')
+          if (msg.length === 1 && index.length === 1 && /^[1-9]\d{0,19}$/.test(msg[0]) && /^[1-9]\d{0,2}$/.test(index[0])) ids.add(`${msg[0]}:${index[0]}`)
+          else ids.add('')
+        }
+        if (ids.size > 1 || ids.has('')) { unreadable = true; continue }
+        const type = row.dataset?.contentType
+        rows.push({ ...(ids.size && { id: [...ids][0] }), ...(['video','image_set','article'].includes(type) && { contentType: type }),
+          title: text(titleNode.querySelector(':scope > span:first-child') || titleNode), url:titleNode.href, metrics })
       }
     }
     if (!rows.length && !/暂无发表记录/.test(document.body.innerText)) return null

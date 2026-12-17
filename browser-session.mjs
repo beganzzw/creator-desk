@@ -2,10 +2,8 @@
 // launchBrowserSession returns the owned ChildProcess immediately. The runner owns
 // cancellation and must reject callbacks for a revoked slot/token, including late exits.
 import childProcess from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
-import { normalizeIdentity, safeSessionReason, sessionReasons } from './scripts/browser-account-session.mjs'
+import { egoExecutable as binary } from './browser-profile.mjs'
+import { isAccountAction, validAccountRequest, normalizeIdentity, safeSessionReason, sessionReasons } from './scripts/browser-account-session.mjs'
 
 const marker = 'BROWSER_ACCOUNT_JSON='
 const allowedReasons = new Set(sessionReasons)
@@ -22,12 +20,6 @@ const record = value => value !== null && typeof value === 'object' && !Array.is
 const failure = (input, reason) => input?.action === 'profiles' ? { profiles: [], error: reason } :
   { status: 'error', profileId: validText(input?.profileId) ? input.profileId : '', reason }
 
-function binary() {
-  if (process.env.CREATOR_DESK_EGO_BROWSER) return process.env.CREATOR_DESK_EGO_BROWSER
-  if (process.platform !== 'win32') return 'ego-browser'
-  const active = join(homedir(), '.local/share/ego/active_version_dir/ego-browser.exe')
-  return existsSync(active) ? active : 'ego-browser.exe'
-}
 function processReason(error) {
   if (error?.code === 'ENOENT') return 'reader_unavailable'
   if (error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return 'unverified_result'
@@ -48,6 +40,8 @@ function verifiedResult(input, value) {
       (value.status !== 'error' && !validText(value.profileId))) return null
   const hasSpace = value.taskSpaceId !== undefined || value.pageLabel !== undefined
   if (hasSpace && (!validSpace(value.taskSpaceId) || !validPage(value.pageLabel))) return null
+  if (input.action === 'check' && (hasSpace || value.status === 'awaiting_login')) return null
+  if (input.action === 'login' && (value.status === 'ok' || (value.status === 'error' && hasSpace))) return null
   if (value.reason !== undefined && !allowedReasons.has(value.reason)) return null
   const hasRecovered = value.recoveredVideoId !== undefined, hasRequested = value.requestedVideoId !== undefined
   if (hasRecovered || hasRequested) {
@@ -102,11 +96,12 @@ export function launchBrowserSession(input, callback) {
   if (!record(input) || typeof callback !== 'function') throw new Error('invalid_input')
   let job, encoded
   try {
+    if (isAccountAction(input.action) && !validAccountRequest(input)) throw new Error()
     // Snapshot input so mutation after launch cannot change response verification.
     encoded = Buffer.from(JSON.stringify({ ...input, action: input.action ?? 'inspect' }), 'utf8').toString('base64url')
     if (encoded.length > 16384) throw new Error()
     job = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'))
-    if (!['profiles', 'inspect', 'prepare', 'space'].includes(job.action) ||
+    if ((isAccountAction(job.action) ? !validAccountRequest(job) : !['profiles', 'inspect', 'prepare', 'space'].includes(job.action)) ||
         (job.recoverKnownVideo !== undefined && typeof job.recoverKnownVideo !== 'boolean') ||
         (job.recoverKnownVideo === true && !recoveryRequest(job))) throw new Error()
   } catch { throw new Error('invalid_input') }

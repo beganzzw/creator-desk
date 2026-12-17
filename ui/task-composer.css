@@ -1,0 +1,133 @@
+.chat-desk .agent-tool-detail {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--t1);
+}
+.agent-reply.task-composer {
+  min-width: 0;
+  padding: 10px clamp(8px, 1.4vw, 18px) 12px;
+  border-top: 0;
+  container-type: inline-size;
+}
+.task-composer .form-error { margin: 0 0 6px; overflow-wrap: anywhere; }
+.task-restart {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: var(--info-bg);
+  color: var(--t2);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.task-restart-description { flex: 1 1 18em; }
+.task-restart strong { color: var(--t1); }
+.task-composer .task-restart .filter-select-trigger {
+  min-width: 0;
+  max-width: 100%;
+  background: var(--card);
+  border-color: var(--line);
+}
+.task-composer .agent-reply-box {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 18px;
+  background: var(--card);
+  box-shadow: 0 2px 8px rgb(25 53 89 / 5%);
+}
+.task-composer .agent-reply-box:focus-within { border-color: var(--accent); }
+.task-composer textarea {
+  box-sizing: border-box;
+  padding: 2px 4px;
+  min-height: 3.4em;
+  max-height: 10em;
+  field-sizing: content;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--t1);
+}
+.bot-mention-picker {
+  position: fixed;
+  z-index: 1000;
+  box-sizing: border-box;
+  width: 216px;
+  padding: 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--card);
+  box-shadow: 0 6px 24px rgb(25 53 89 / 14%);
+}
+.bot-mention-option {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--t1);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+.bot-mention-option:is(:hover, [aria-selected=true]) { background: var(--info-bg); color: var(--accent); }
+.task-composer-items, .task-composer-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.task-composer-items { flex-wrap: wrap; }
+.task-composer-items .btn { max-width: 100%; }
+.task-composer-items .btn span { overflow: hidden; text-overflow: ellipsis; }
+.task-composer .filter-select-trigger {
+  flex: none;
+  height: 32px;
+  padding: 0 7px;
+  gap: 4px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--t2);
+}
+.task-composer .task-composer-delegation .filter-select-trigger {
+  max-width: 100%;
+  border-color: var(--line);
+}
+.task-composer .filter-select-trigger:hover:enabled,
+.task-composer .filter-select-trigger[data-state=open],
+.task-composer .task-composer-plus[aria-expanded=true] {
+  background: var(--info-bg);
+  color: var(--accent);
+}
+.task-composer .task-composer-model { flex: 0 1 auto; min-width: 0; }
+.task-composer .task-composer-plus, .task-composer .agent-send {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 50%;
+}
+.task-composer .task-composer-plus { font-size: 22px; font-weight: 400; color: var(--t2); }
+.task-composer .agent-send { margin-left: auto; }
+.task-composer .agent-send:disabled { background: var(--line); color: var(--t3); opacity: 1; }
+@container (max-width: 420px) {
+  .task-composer .agent-reply-box { padding: 8px; }
+  .task-composer-bar { gap: 2px; }
+  .task-composer .filter-select-trigger { font-size: 12px; padding: 0 3px; gap: 2px; }
+  .task-composer textarea { font-size: 16px; }
+}
+@container (max-width: 280px) {
+  .task-composer-bar { flex-wrap: wrap; }
+  .task-composer .task-composer-model { flex: 1 1 65%; }
+}

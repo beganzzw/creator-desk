@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { basePlatform } from '../content-key.mjs'
+import { planPhaseChoices } from '../chrome-extension/publication-state.mjs'
+import { canSyncPublication, basePlatform } from '../content-key.mjs'
 import { platformStateChoices, useDesk, workPlatforms } from './shared'
 import { Cancel, DialogHeader, FormError, Modal, useDialogSave } from './DialogParts'
-import { AccountSelect } from './FormControls'
+import { AccountSelect, Action } from './FormControls'
 import { receiptAccountChoices } from './account-options.mjs'
 
 export function WorkDialog(props) {
@@ -30,7 +31,23 @@ export function WorkDialog(props) {
   </Modal>
 }
 
-function PlanFields({ channel, platformId, accounts, task }) {
+const phaseNames = {not_uploaded:'未上传',uploading:'上传中',uploaded:'已上传',failed:'上传失败',
+  not_submitted:'未送审',reviewing:'审核中',approved:'审核通过'}
+
+function PlanPhases({channel, status}) {
+  const phases = planPhaseChoices(status)
+  return Object.entries(phases).map(([name, options]) => {
+    const value = channel.status === status && options.includes(channel[name]) ? channel[name] : ''
+    return <label key={name}>{name === 'uploadStatus' ? '上传状态' : '审核状态'}
+      <select name={name} defaultValue={value}>
+        <option value="">未确认</option>
+        {options.map(option => <option key={option} value={option}>{phaseNames[option]}</option>)}
+      </select>
+    </label>
+  })
+}
+
+function PlanFields({ channel, platformId, accounts, task, addAccount, adding, busy }) {
   const { live, catalog } = useDesk()
   const original = channel.local ? channel.sourceStatus : channel.status
   const choices = live.has(original) ? [[original, catalog.states[original]]] : platformStateChoices(catalog.states, platformId)
@@ -39,6 +56,7 @@ function PlanFields({ channel, platformId, accounts, task }) {
   const schedule = snapshot?.result.schedule
   const savedAccount = snapshot?.result.accountBinding?.account || snapshot?.result.expectedAccount || schedule?.account || channel.account || channel.configuredAccount || ''
   const [account, selectAccount] = useState(savedAccount)
+  const [newAccount, setNewAccount] = useState('')
   const base = basePlatform(platformId)
   const { choices: savedChoices } = receiptAccountChoices(accounts, base, channel)
   const { choices: currentChoices, selected: selectedAccount } = receiptAccountChoices(accounts, base, { account })
@@ -52,10 +70,25 @@ function PlanFields({ channel, platformId, accounts, task }) {
       {choices.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
     </select></label>
     <label>{status === 'booked' ? '平台预约时间' : '计划时间'}（北京时间）<input type="datetime-local" name="scheduledAt" required={['planned','booked'].includes(status)} value={planned} onChange={event => setPlanned(event.target.value)} /></label>
+    {canSyncPublication(platformId) && !task && !channel.verified && !channel.publicationSync && !channel.imageTaskId &&
+      !live.has(original) && status !== 'skipped' && <PlanPhases key={status} channel={channel} status={status} />}
     <label id="published-field" hidden={!live.has(status)}>实际发布时间（北京时间）<input type="datetime-local" name="publishedAt" value={actual} onChange={event => setActual(event.target.value)} /></label>
     {future && choices.some(([id]) => id === 'booked') && <div className="wide">实际发布时间不能在未来。<button type="button" className="text-button" onClick={() => { setPlanned(actual); setStatus('booked'); setActual('') }}>改为登记预约</button></div>}
-    <label className="wide">平台账号<AccountSelect name="account" choices={accountChoices} value={selectedAccount} onValueChange={selectAccount} /></label>
-    {platformId === 'xhs' && (!channel.contentType || channel.contentType === 'video') &&
+    <div className="wide plan-account">
+      <label>平台账号<AccountSelect name="account" choices={accountChoices} value={selectedAccount} onValueChange={selectAccount} disabled={adding} /></label>
+      <Action className="btn btn-pill" disabled={busy || adding} aria-expanded={addAccount.open}
+        onClick={() => { setNewAccount(''); addAccount.toggle() }}>{addAccount.open ? '取消新增' : '新增账号'}</Action>
+    </div>
+    {addAccount.open && <div className="wide plan-account plan-account-new">
+      <label>新账号名称<input autoFocus maxLength={128} autoComplete="off" value={newAccount} disabled={adding}
+        onChange={event => setNewAccount(event.target.value)} onKeyDown={event => {
+          if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+            event.preventDefault(); void addAccount.save(newAccount, selectAccount)
+          }
+        }} /></label>
+      <Action className="btn btn-primary" disabled={!newAccount.trim() || adding} onClick={() => addAccount.save(newAccount,selectAccount)}>添加并选用</Action>
+    </div>}
+    {canSyncPublication(platformId) &&
       <label className="wide">平台实际标题<input name="platformTitle" autoComplete="off" defaultValue={channel.platformTitle ?? ''} /></label>}
     <label className="wide">作品链接<input type="url" name="url" maxLength={2000} defaultValue={channel.url ?? ''} /></label>
     <label className="wide">备注<textarea name="note" maxLength={1000} rows={3} defaultValue={channel.note ?? ''} /></label>
@@ -80,8 +113,13 @@ export function PlanDialog({ dialog, ...props }) {
   const [accounts, setAccounts] = useState({ accounts: [], aliases: [] })
   const [accountError, setAccountError] = useState('')
   const { request } = props
+  const [open,setOpen] = useState(false)
+  const [adding,setAdding] = useState(false)
+  const accountRead = useRef(null)
+  const writing = useRef(false)
   useEffect(() => {
     const controller = new AbortController()
+    accountRead.current = controller
     request('/api/accounts', undefined, controller.signal).then(result => {
       if (!controller.signal.aborted) setAccounts(result)
     }).catch(() => {
@@ -91,8 +129,29 @@ export function PlanDialog({ dialog, ...props }) {
   }, [request])
   const form = useRef(null)
   const { error, setError, busy, save } = useDialogSave(props)
+  const addAccount = {
+    open,
+    toggle() { setOpen(!open); setError('') },
+    async save(value, selectAccount) {
+      if (!value.trim() || writing.current || busy) return
+      writing.current = true
+      setAdding(true); setError('')
+      try {
+        const result = await request('/api/accounts',{action:'add',platform:basePlatform(platformId),account:value.trim()})
+        if (!result.canonical || !result.accounts) throw Error('未取得账号记录')
+        accountRead.current?.abort()
+        setAccounts(result.accounts); setAccountError(''); selectAccount(result.canonical); setOpen(false)
+        await props.refresh({ saved:result.catalog })
+      } catch (e) { setError(e.message) }
+      finally { writing.current=false; setAdding(false) }
+    },
+  }
   function submit(remove) {
+    if (open || writing.current) return
     const data = Object.fromEntries(new FormData(form.current))
+    for (const key of ['uploadStatus','reviewStatus']) {
+      if (!data[key] && !(channel.status === data.status && channel[key])) delete data[key]
+    }
     if (!live.has(data.status)) delete data.publishedAt
     if (data.takeover) data.takeover = JSON.parse(data.takeover)
     if (remove) data.remove = true
@@ -105,19 +164,19 @@ export function PlanDialog({ dialog, ...props }) {
     <form id="plan-form" ref={form} onSubmit={event => { event.preventDefault(); submit(false) }}>
       <DialogHeader id="plan" titleId="plan-title" title="登记计划与回执" closeLabel="关闭登记窗口" />
       <div className="dialog-body fields">
-        <label className="wide">作品<select name="workId" required value={workId} onChange={event => { selectWork(event.target.value); setError('') }}>
+        <label className="wide">作品<select name="workId" required disabled={adding} value={workId} onChange={event => { setOpen(false); selectWork(event.target.value); setError('') }}>
           {works.map(work => <option key={work.id} value={work.id}>{work.series}｜{work.title}</option>)}
         </select></label>
-        <label>平台<select name="platform" required value={platformId} onChange={event => { selectPlatform(event.target.value); setError('') }}>
+        <label>平台<select name="platform" required disabled={adding} value={platformId} onChange={event => { setOpen(false); selectPlatform(event.target.value); setError('') }}>
           {platforms.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select></label>
-        <PlanFields key={JSON.stringify([workId, platformId])} channel={channel} platformId={platformId} accounts={accounts} task={task} />
+        <PlanFields key={JSON.stringify([workId, platformId])} channel={channel} platformId={platformId} accounts={accounts} task={task} addAccount={addAccount} adding={adding} busy={busy} />
         <FormError message={accountError} />
         <FormError id="plan-error" message={error} />
       </div>
       <footer className="dialog-footer">
-        <button type="button" id="remove-plan" className="btn btn-danger-subtle" hidden={!channel.local || Boolean(task)} disabled={busy} onClick={() => submit(true)}>撤销本地登记</button>
-        <Cancel id="plan" /><button type="submit" className="btn btn-primary" disabled={busy}>{task ? '接管并保存' : '保存记录'}</button>
+        <button type="button" id="remove-plan" className="btn btn-danger-subtle" hidden={!channel.local || Boolean(task)} disabled={busy || open || adding} onClick={() => submit(true)}>撤销本地登记</button>
+        <Cancel id="plan" /><button type="submit" className="btn btn-primary" disabled={busy || open || adding}>{task ? '接管并保存' : '保存记录'}</button>
       </footer>
     </form>
   </Modal>

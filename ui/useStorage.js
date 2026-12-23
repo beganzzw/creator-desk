@@ -30,7 +30,7 @@ export function useStorageRead(request, path, revision, shouldPoll) {
 const scanning = data => data.scan?.status === 'running'
 const running = job => job.status === 'running'
 
-export default function useStorage(request) {
+export default function useStorage(request, refreshCatalog) {
   const [revision, update] = useState(0)
   const refresh = () => update(value => value + 1)
   const [target, setTarget] = useState(null)
@@ -59,8 +59,10 @@ export default function useStorage(request) {
   }, [projects.data, projects.loading])
 
   useEffect(() => {
-    if (job?.kind === 'cleanup' && !running(job)) refresh()
-  }, [job])
+    if (job?.kind !== 'cleanup' || running(job)) return
+    refresh()
+    if (job.items.some(item => item.category === 'purge')) void refreshCatalog()
+  }, [job, refreshCatalog])
 
   async function submit(action, body) {
     if (lock.current) return
@@ -75,11 +77,11 @@ export default function useStorage(request) {
       } else {
         setCancelling('')
         setHistoryOpen(false)
-        if (action === 'scan') {
+        if (action === 'scan' || action === 'cancel-duplicate-quality') {
           setTarget(null)
           refresh()
         } else {
-          setTarget({ id: result.jobId, localPreview: action === 'preview' })
+          setTarget({ id: result.jobId, localPreview: action === 'preview', category: body.category, projectId: body.projectIds?.[0] })
         }
       }
     } catch (reason) {

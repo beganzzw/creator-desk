@@ -10,10 +10,50 @@ chrome.runtime.onInstalled.addListener(setAction)
 chrome.runtime.onStartup.addListener(setAction)
 chrome.windows.onRemoved.addListener(windowId => chrome.storage.session.remove(slot(windowId)))
 
+// Read only the manifest in Chrome's own extension directory. Never fetch executable code.
+let checking = false
+async function checkLocalVersion() {
+  if (checking || activeWindows.size) return
+  checking = true
+  try {
+    const current = chrome.runtime.getManifest()
+    const response = await fetch(chrome.runtime.getURL('manifest.json'), {cache:'no-store'})
+    if (!response.ok) return
+    const next = await response.json()
+    if (next.key !== current.key || next.name !== current.name || !/^\d+(?:\.\d+){0,3}$/.test(next.version)) return
+    const parts = current.version.split('.').map(Number)
+    const delta = next.version.split('.').map((part,i) => Number(part) - (parts[i] || 0))
+    if (!(delta.find(n => n !== 0) > 0)) return
+    const records = await chrome.storage.session.get(null)
+    const tabs = await chrome.tabs.query({})
+    const open = new Set(tabs.map(tab => tab.id))
+    if (Object.entries(records).some(([key,value]) => key.startsWith('publish:') && open.has(value.tabId) ||
+        /^(manager:)?receipt-tab:/.test(key) && open.has(value))) return
+    const panels = await chrome.runtime.getContexts({documentUrls:[chrome.runtime.getURL('panel.html')]})
+    if (!panels.length && !activeWindows.size) chrome.runtime.reload()
+  } catch (error) { console.warn('暂未完成本地版本检查', error.message) }
+  finally { checking = false }
+}
+
+// Reload invalidates content scripts in existing tabs. Restore the bridge without refreshing the page.
+chrome.runtime.onInstalled.addListener(async ({reason}) => {
+  if (reason !== 'update') return
+  const tabs = await chrome.tabs.query({url:[...desks].map(origin => origin + '/*')})
+  for (const tab of tabs) {
+    if (!tab.url || !desks.has(new URL(tab.url).origin) || new URL(tab.url).pathname !== '/') continue
+    await chrome.scripting.executeScript({target:{tabId:tab.id},files:['workbench.js']}).catch(() => {})
+  }
+})
+
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
-  if (message?.type !== 'startPublish' || !sender.tab || !sender.url) return
+  if (!sender.tab || !sender.url) return
   const senderUrl = new URL(sender.url)
   if (!desks.has(senderUrl.origin) || senderUrl.pathname !== '/' || sender.frameId !== 0) return
+  if (message?.type === 'checkLocalVersion') {
+    checkLocalVersion().then(() => reply(true))
+    return true
+  }
+  if (message?.type !== 'startPublish') return
   const { windowId } = sender.tab
   if (activeWindows.has(windowId)) {
     reply({ ok: false, error: '正在打开上一个发布任务。' })

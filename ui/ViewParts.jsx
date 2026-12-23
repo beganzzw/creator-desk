@@ -57,12 +57,13 @@ export function StickerSyncControl({ stickerSync, preserveEditingFocus }) {
   const { job, pending, readError, actionError, run, reload } = stickerSync ?? {}
   const { checkedAt, login, status, readOnly } = stickerSyncSummary(stickerSync)
   const meta = readError || actionError || (login || job?.status === 'running' || job?.status === 'failed' ? status : checkedAt ? `最近核对 ${checkedAt}` : '')
-  return <div className="sticker-sync-control">
-    {meta && <span className={readError || actionError || job?.status === 'failed' ? 'form-error' : 'work-sub'} role={readError || actionError ? 'alert' : 'status'}>{meta}</span>}
+  const failed = readError || actionError || job?.status === 'failed'
+  return <div className="sticker-sync-control" role="group" aria-label="微信表情核对">
     <Action className="btn btn-pill" disabled={pending || (!job && !readError)} onMouseDown={preserveEditingFocus}
       onClick={() => readOnly ? reload() : run(login ? 'resume' : 'start')}>
-      {readOnly ? '查看同步状态' : login ? '登录后继续同步' : '同步平台状态'}
+      {readOnly ? '查看微信表情核对状态' : login ? '登录后继续微信表情核对' : '微信表情核对'}
     </Action>
+    {meta && <span className={failed ? 'form-error' : 'work-sub'} role={failed ? 'alert' : 'status'}>{meta}</span>}
   </div>
 }
 

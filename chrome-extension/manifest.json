@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "洞察发布助手",
-  "version": "1.4.6",
+  "version": "1.5.5",
   "description": "从洞察准备视频、图文、文章及平台定时，最终由你在平台确认提交。",
   "minimum_chrome_version": "116",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2D90JanVLUAlUWxtj3ilFrYzeNQDAXKfUgtkp8OVQDyfyJeXHdwUQRknqmwF73tWD/CSi1iZPzZ2u65TUF5D+DUCBNsFaUly+reuxiZ9Q45V2zFZ4SxaOKDiP+8g9E8ET/+SeQa2cau4K6K4kcDPWF0tM1/oeAnfXcmRzQD9cpPHqECte91Bd9iJw8isST4DCEd8AcF56yABxrDFPpl/hoe/2HiVfR3lDB3qluKXZMUQj3LUrX0GzIT6g5Bq8qgt+GE29Pv7k05aqOCxJHguBHkvxbGQODYUa4e7MWCGO2xYmWD7Jv1PV+E4Wk9So7ZVskShnITVhX2ZXgRlu25qDQIDAQAB",
@@ -32,7 +32,24 @@
     "service_worker": "worker.js",
     "type": "module"
   },
-  "action": {},
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "64": "icons/icon-64.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "19": "icons/icon-19.png",
+      "24": "icons/icon-24.png",
+      "32": "icons/icon-32.png",
+      "38": "icons/icon-38.png",
+      "48": "icons/icon-48.png",
+      "64": "icons/icon-64.png"
+    }
+  },
   "side_panel": {
     "default_path": "panel.html"
   },

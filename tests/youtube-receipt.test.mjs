@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { runInNewContext } from 'node:vm'
 import test from 'node:test'
-import { parseYoutubeTask, runYoutubeReceipt } from '../scripts/youtube-receipt.mjs'
+import { parseYoutubeTask, runYoutubeReceipt, youtubeReplyId } from '../scripts/youtube-receipt.mjs'
 
 const id = 'task-a1b2', channelId = 'UC' + '1'.repeat(22), otherChannel = 'UC' + '2'.repeat(22), videoId = 'AbCdEfGhIjK'
 const profileId = 'profile-youtube', title = '合成频道回执作品'
@@ -37,7 +37,7 @@ function fixture(options = {}) {
       }
       if (location.pathname.startsWith('/video/')) {
         selectors['ytcp-video-metadata-editor, ytcp-video-info'] = [element('', {}, { video: {
-          videoId, channelId: options.detailChannelId || options.channelId || channelId, title,
+          videoId, channelId: options.detailChannelId || options.channelId || channelId, title: options.detailTitle || title,
           privacy: options.privacy || 'VIDEO_PRIVACY_PUBLIC', timePublishedSeconds: options.noTime ? undefined : 1796867688, isDraft: options.draft === true,
         } })]
         selectors['a[href*="youtu"], #video-url'] = [element('', {}, { localName: 'a', href: `https://www.youtube.com/watch?v=${videoId}` })]
@@ -166,4 +166,24 @@ test('taskless import is silent; task-bearing URL emits YOUTUBE_RECEIPT_JSON', a
   const output = await exec(process.execPath, ['--input-type=module', '-e', `globalThis.fetch=async()=>({ok:true,json:async()=>({task:{status:'done'}})});globalThis.taskSpace=()=>{throw Error('must not open')};await import(${JSON.stringify(file.href)})`])
   assert.equal(output.stdout.trim().split(/\r?\n/).length, 1)
   assert.match(output.stdout, /^YOUTUBE_RECEIPT_JSON=/)
+})
+
+test('standalone YouTube links identify candidates, never arbitrary hosts or questions', () => {
+  for (const link of [`https://youtu.be/${videoId}?si=x`, `https://www.youtube.com/shorts/${videoId}`, `https://youtube.com/watch?v=${videoId}`]) assert.equal(youtubeReplyId(link), videoId)
+  for (const link of [`https://youtube.com.fake.invalid/shorts/${videoId}`, `https://youtube.com/shorts/${videoId}？`, `https://youtu.be/${videoId}?`, `https://youtube.com/watch?v=${videoId}&v=${videoId}`, `不要核对 https://youtu.be/${videoId}`]) assert.equal(youtubeReplyId(link), '')
+})
+test('historical task uses its human link after follow-up messages, checking account and title including spacing', async () => {
+  const t = task(); t.result = { expectedAccount: '合成账号', preparedMaterials: {title: '测试 #a #b', body: '测试'}, log: [
+    {text: `人工回复：https://www.youtube.com/shorts/${videoId}`}, {text: '人工回复：你进行核对啊'} ] }; t.details = {}
+  const options = {task:t, name:'合成账号', detailTitle:'测试 #a  #b'}
+  const f = fixture(options)
+  assert.equal((await f.run()).receipt.videoId, videoId)
+  assert.equal(f.state.visits.length, 2)
+  assert.equal((await fixture({...options,name:'另一个账号'}).run()).outcome, 'account_mismatch')
+  assert.equal((await fixture({...options,detailTitle:'别的作品'}).run()).outcome, 'video_mismatch')
+  assert.equal((await fixture({...options,privacy:'VIDEO_PRIVACY_PRIVATE'}).run()).outcome, 'private')
+  t.result.log.push({text: '人工回复：https://youtu.be/12345678901'})
+  assert.equal(parseYoutubeTask(t).outcome, 'ambiguous')
+  const bound = task(); bound.result.receiptVideoId = '12345678901'
+  assert.equal(parseYoutubeTask(bound).outcome, 'video_mismatch')
 })

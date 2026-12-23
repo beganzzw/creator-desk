@@ -87,6 +87,82 @@ function readImages(root, folder, files, link) {
   })
 }
 
+// Article covers are display assets. Never add them to the ordered upload list.
+const generalCovers = [
+  ['cover_16x9', '横版封面 16:9'], ['封面', '通用封面'], ['cover', '通用封面'],
+  ['cover_4x3', '横版封面 4:3'], ['封面-4x3', '横版封面 4:3'],
+  ['cover_3x4', '竖版封面 3:4'], ['封面-3x4', '竖版封面 3:4'],
+]
+const wechatCovers = ['封面_900x383', 'cover_900x383', 'cover_235x100'].map(name => [name, '公众号首图 2.35:1'])
+const coverNames = new Map([...wechatCovers, ...generalCovers])
+const coverStem = name => /^(.+)\.(?:png|jpe?g|webp)$/i.exec(name)?.[1].toLowerCase()
+function coversOnly(folder) {
+  const files = readdirSync(safePath(folder, true))
+  return files.length > 0 && files.every(name => coverNames.has(coverStem(name)))
+}
+function coverReader(root, link) {
+  const cache = new Map()
+  return (folder, errors) => {
+    if (!cache.has(folder)) {
+      const items = [], problems = []
+      try {
+        if (exists(folder)) for (const name of readdirSync(safePath(folder, true)).sort()) {
+          const stem = coverStem(name)
+          if (!coverNames.has(stem)) continue
+          try {
+            const [{ href, width, height, sha256 }] = readImages(root, folder, [name], link)
+            items.push({ href, name, title: coverNames.get(stem), width, height, sha256, stem })
+          } catch { problems.push(`封面 ${name} 路径不安全或无法解码。`) }
+        }
+      } catch { problems.push(`封面目录 ${basename(folder)} 路径不安全或不可用。`) }
+      cache.set(folder, { items, problems })
+    }
+    const { items, problems } = cache.get(folder)
+    errors.push(...problems)
+    return items
+  }
+}
+
+function articleCovers(root, delivery, channels, link) {
+  const read = coverReader(root, link)
+  const base = join(delivery, '文章')
+  for (const id of types.article.ids) {
+    const channel = channels[key(id, 'article')]
+    if (!channel) continue
+    const own = names[id].map(name => join(delivery, `${name}文章`))
+    if (id === 'wechat') own.unshift(join(delivery, '公众号图文'), join(delivery, '微信公众号图文'))
+    own.push(...aliases(id).map(name => join(base, name)))
+    const priority = (id === 'wechat' ? [...wechatCovers, ...generalCovers] : [...generalCovers, ...wechatCovers]).map(([stem]) => stem)
+    const folders = [...own, join(base, '共享'), join(base, '通用'), base, delivery]
+    const errors = []
+    const candidates = folders.flatMap(folder => [...read(folder, errors)].sort((a,b) => priority.indexOf(a.stem) - priority.indexOf(b.stem)))
+    channel.covers = candidates.map(({ stem, ...cover }) => cover)
+    channel.cover = channel.covers[0] ?? null
+    if (errors.length) {
+      channel.assetErrors.push(...new Set(errors))
+      channel.status = 'pending'
+      channel.materialKey = ''
+    }
+  }
+}
+
+export function fillContentCover(work, root, link, delivery) {
+  if (work.video || work.cover) return
+  const channels = Object.values(work.channels ?? {})
+  const articles = channels.filter(c => c.contentType === 'article')
+  const gallery = channels.find(c => c.contentType === 'image_set' && c.images?.[0]?.order === 1)
+  if (!articles.length && !gallery) return
+  let covers = articles.flatMap(c => c.covers ?? [])
+  if (!articles.length && delivery) {
+    const errors = []
+    covers = coverReader(root, link)(delivery, errors).map(({ stem, ...cover }) => cover)
+    if (errors.length) work.coverErrors = errors
+  }
+  const unique = [...new Map(covers.map(c => [c.href, c])).values()]
+  work.cover = unique.shift() ?? (!articles.length && gallery ? { href: gallery.images[0].href, title: '图组首图' } : null)
+  work.covers = unique
+}
+
 function originals(dir) {
   const folder = one(variants(dir, ['独立原图', '原图', '图片', '六张图', '共享原图']))
   const path = folder ? safePath(folder, true) : dir
@@ -150,10 +226,12 @@ function scanVariant(root, base, id, type, link, dedicated = false, skipShared =
     safePath(base, true)
     const own = dedicated ? base : one(variants(base, aliases(id)))
     if (own) safePath(own, true)
-    const shared = !dedicated && one(variants(base, ['共享', '通用']))
+    const sharedDirs = dedicated ? [] : variants(base, ['共享', '通用'])
+    const shared = one(type === 'article' ? sharedDirs.filter(dir => !coversOnly(dir)) : sharedDirs)
     const files = type === 'article' ? ['文章.md', '图文.md', '正文.md', '发布.md'] : ['发布.md', '文案.md', '图文.md', '发布文案.md']
     const flat = dedicated ? [] : variants(base, aliases(id).flatMap(name => [`${name}.md`, `${name}发布文案.md`, `${name}.txt`]))
     const specific = one([...flat, ...(own ? variants(own, files) : [])])
+    if (type === 'article' && own && coversOnly(own) && (dedicated || skipShared)) return null
     if (skipShared && !own && !specific) return null
     const copy = specific || (shared && one(variants(safePath(shared, true), files))) || one(variants(base, files))
     let text
@@ -210,6 +288,7 @@ export function scanContentChannels(root, dir, link) {
       for (const base of common) add(id, type, scanVariant(root, base, id, type, link, false, hasDedicated))
     }
   }
+  articleCovers(root, delivery, channels, link)
   return channels
 }
 
@@ -224,8 +303,10 @@ export function scanContentFolders({ root, directories, link, save, works }, ded
       if (!Object.keys(channels).length) continue
       const id = `delivery-${digest(`${series}/${title}`).slice(0, 20)}`
       const work = works.get(id)
+      const target = work ?? { id, series, title, video: null, channels }
       if (work) Object.assign(work.channels, channels)
-      else save({ id, series, title, video: null, channels })
+      fillContentCover(target, root, link, resolve(root, dir))
+      if (!work) save(target)
     }
   }
 }

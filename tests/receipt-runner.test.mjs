@@ -34,7 +34,7 @@ async function until(check) {
   }
 }
 
-test('Pi outcomes survive a closing code fence and following explanation without storing raw output', async () => {
+test('the assistant answer is kept for the session while secrets are hidden', async () => {
   const f = fixture()
   try {
     f.insert(); f.runner.start()
@@ -48,6 +48,10 @@ test('Pi outcomes survive a closing code fence and following explanation without
     assert.equal(saved.receiptChecks.at(-1).reader, 'pi')
     assert.ok(!JSON.stringify(saved).includes('private-fixture-cookie'))
     assert.ok(!JSON.stringify(saved).includes(token))
+    assert.equal(saved.agentReplies.length, 1)
+    assert.equal(saved.agentReplies[0].phase, 'receipt')
+    assert.match(saved.agentReplies[0].text, /这次未找到唯一作品/)
+    assert.doesNotMatch(saved.agentReplies[0].text, /DESK_RECEIPT_OUTCOME/)
   } finally { f.close() }
 })
 
@@ -82,7 +86,7 @@ test('a cancelled native read cannot write a receipt or diagnostic after the nex
 
 test('native recovery timeouts free the slot and reject late receipts after another task starts', async () => {
   let callback, commits = 0
-  const f = fixture({ receiptTimeoutMs: 30,
+  const f = fixture({ concurrency:1, receiptTimeoutMs: 30,
     readPublished(_task, _address, done) { callback = done; return { kill() { setImmediate(() => done(null)) } } },
     commitReceipt() { commits++ },
   })
@@ -104,5 +108,33 @@ test('native recovery timeouts free the slot and reject late receipts after anot
     assert.equal(saved.receiptChecks.at(-1).outcome, 'timeout')
     assert.equal(saved.receiptChecks.at(-1).reader, 'native-wechat')
     assert.match(saved.message, /核对超时/)
+  } finally { f.close() }
+})
+
+
+test('legacy Douyin receipt uses the native reader and pauses automatic checks for a missing target', async () => {
+  let calls = 0
+  const f = fixture({
+    readDouyin(_task, _address, done) {
+      calls++
+      setImmediate(() => done({ outcome: 'unavailable', reason: 'target_account_missing' }))
+      return { kill() {} }
+    },
+    commitReceipt() { assert.fail('missing target must not write a receipt') },
+  })
+  try {
+    f.insert('task-abc', 'douyin')
+    f.runner.start()
+    await until(() => f.result().receiptNextCheckAt === -1)
+    assert.equal(f.result().receiptChecks.at(-1).reader, 'native-douyin')
+    assert.equal(f.result().receiptChecks.at(-1).reason, 'target_account_missing')
+    assert.match(f.result().message, /缺少可核实的目标账号/)
+    f.runner.schedule()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(calls, 1)
+    assert.equal(f.children.length, 0)
+    f.db.prepare("UPDATE agent_tasks SET result_json=json_set(result_json,'$.receiptImmediate',1,'$.receiptNextCheckAt',0) WHERE id='task-abc'").run()
+    f.runner.schedule()
+    await until(() => calls === 2 && f.result().receiptNextCheckAt === -1)
   } finally { f.close() }
 })

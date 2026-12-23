@@ -2,6 +2,43 @@ import { createHash } from 'node:crypto'
 import { readdirSync } from 'node:fs'
 import { basename, join } from 'node:path'
 
+// Opt in per work. Only fixed local names are allowed, never paths from the manifest.
+function videoVariants(root, locations, read, link, platforms) {
+  const known = new Set(platforms.map(platform => platform.id))
+  for (const location of locations) {
+    const files = readdirSync(join(root, location), { withFileTypes: true }).filter(file => file.isFile())
+    if (!files.some(file => file.name === '平台画幅.json')) continue
+    let mapping
+    try { mapping = JSON.parse(read(join(location, '平台画幅.json'))) } catch { mapping = null }
+    if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping) ||
+        Object.keys(mapping).some(id => !known.has(id))) {
+      return () => ({ assetErrors: ['平台画幅.json 格式错误或含未注册的平台。'] })
+    }
+    return id => {
+      const aspect = mapping[id]
+      if (!['16:9', '9:16'].includes(aspect)) return { assetErrors: [`平台画幅.json 缺少 ${id} 的有效画幅。`] }
+      const filename = aspect === '16:9' ? '成片.mp4' : '成片_9x16.mp4'
+      const video = files.some(file => file.name === filename) && link(join(location, filename), `视频成片 ${aspect}`)
+      return video ? { video } : { assetErrors: [`${id} 缺少指定成片 ${filename}。`] }
+    }
+  }
+  return () => ({})
+}
+
+// Keep the folder as the stable identity and media lookup key even after a rename.
+function deliveryTitle(read, dir, id, series) {
+  const raw = read(join(dir, '交付版本.json'))
+  if (raw) {
+    let plan
+    try { plan = JSON.parse(raw) } catch { return basename(dir) }
+    if (plan?.workId === id && plan.series === series && typeof plan.title === 'string') {
+      const title = plan.title.trim()
+      if (title && title.length <= 150 && !/[\r\n]/.test(title)) return title
+    }
+  }
+  return basename(dir)
+}
+
 // Shared delivery convention for series that do not have a dedicated importer.
 export function scanDeliveryFolders({ root, directories, read, link, save, platforms }, dedicated = []) {
   const excludedSeries = new Set(['自媒体工作台', ...dedicated])
@@ -24,18 +61,20 @@ export function scanDeliveryFolders({ root, directories, read, link, save, platf
       if (!video) continue
       const asset = (filename, label) => locations.map(location => link(join(location, filename), label)).find(Boolean)
       const channels = {}
+      const variant = videoVariants(root, locations, read, link, platforms)
       for (const platform of platforms) {
         const filenames = [platform.name + '发布文案.md', platform.name + '.txt']
         const paths = locations.flatMap(location => filenames.map(name => join(location, name)))
         for (const path of paths) {
           const copyText = read(path).trim()
           if (!copyText) continue
-          channels[platform.id] = { status: 'prepared', copyText, copyFile: link(path, '平台文案') }
+          channels[platform.id] = { status: 'prepared', copyText, copyFile: link(path, '平台文案'), ...variant(platform.id) }
           break
         }
       }
       const key = createHash('sha256').update(`${series}/${title}`).digest('hex').slice(0, 20)
-      save({ id: `delivery-${key}`, series, title, video, channels, copy: asset('发布.md', '发布文案'),
+      const id = `delivery-${key}`
+      save({ id, series, title: deliveryTitle(read, dir, id, series), video, channels, copy: asset('发布.md', '发布文案'),
         cover: asset('cover_16x9.png', '横版封面') ?? asset('封面.png', '封面'),
         covers: [asset('cover_3x4.png', '竖版封面 3:4'), asset('cover_4x3.png', '横版封面 4:3')].filter(Boolean) })
     }

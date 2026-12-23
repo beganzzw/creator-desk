@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import tempfile
 import sys
 import time
 from contextlib import ExitStack
@@ -29,6 +31,22 @@ def relative(value):
         require(part and not part.endswith(('.', ' ')) and not os.path.isreserved(part)
                 and not re.search(r'[<>:"|?*\x00-\x1f]', part), '工程路径不规范')
     return '/'.join(parts)
+
+
+def purge_layout(project, removal):
+    parts = project.split('/')
+    require(removal.get('roots') == [project] and not removal.get('keep') and
+            not any(p.startswith('.') or p.casefold() in {'自媒体工作台', 'node_modules', '_old'} for p in parts),
+            '禁止删除该作品目录')
+    match = re.fullmatch(r'Google Colab Studio/([0-9]+)-[^/]+', project)
+    if match:
+        key = 'colab-' + match[1].zfill(2)
+    else:
+        require(len(parts) == 3 and parts[1] == '交付' and parts[2] not in
+                {'策划', '历史版本', '素材', '参考', '模板', '预览'}, '未授权的作品目录')
+        key = 'delivery-' + hashlib.sha256((parts[0] + '/' + parts[2]).encode()).hexdigest()[:20]
+    require(removal.get('workId') == key, '目录与作品编号不一致')
+    return [project], [], {}
 
 
 def layout(project, removal):
@@ -166,11 +184,17 @@ def remove_empty(path, pin, stamp):
         handle.Close()
 
 
-def execute(stack, root, relative_path, removal, remaining, remove, send):
+def execute(stack, root, relative_path, removal, remaining, remove, send, purge=False):
     require(isinstance(root, str) and re.fullmatch(r'[A-Za-z]:[\\/].+', root), '内容根目录无效')
     base = Path(root[0].upper() + ':/' + relative(root[3:].rstrip('/\\')))
     project = relative(relative_path)
-    roots, keep, expected = layout(project, removal)
+    if purge:
+        require(removal.get('purge') is True and not removal.get('archiveOnly'), '缺少作品删除授权')
+        if remove:
+            require(remaining and remaining.get('category') == 'purge', '彻底删除作品需单独预检')
+        roots, keep, expected = purge_layout(project, removal)
+    else:
+        roots, keep, expected = layout(project, removal)
     require(win32file.GetDriveType(base.anchor) == 3 and win32api.GetVolumeInformation(base.anchor)[4] == 'NTFS',
             '仅支持本机 NTFS 工程')
     pins, stamps, watches = {}, {}, {}
@@ -186,7 +210,26 @@ def execute(stack, root, relative_path, removal, remaining, remove, send):
         pins[path] = ctx
         stamps[path] = (identity(handle), basic(handle).created)
 
-    def walk(folder, tree, preserve, staged=False):
+    archive = []
+    evidence_root = Path('work/正式交付')
+
+    def evidence(path, tree, name):
+        suffix = path.relative_to(tree / evidence_root).as_posix()
+        with regular(str(path)) as (stream, meta):
+            sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+        target = keep[0] + '/工程核验归档/正式交付/' + suffix
+        if target in expected:
+            require(expected[target] == sha, '核验归档同名文件内容不同 ' + target)
+        elif sha not in expected.values():
+            known = (suffix in {'工作台更新前.json', '工作台更新后.json', '正式播放页回读.json'} or
+                     re.fullmatch(r'工作台核对/[^/]+\.(json|png)', suffix) or
+                     re.fullmatch(r'工作台核对/验证脚本/[^/]+\.mjs', suffix))
+            require(known and len(keep) == 1, '正式交付含未独立保存的文件 ' + name)
+            require(not os.path.lexists(base / target), '核验归档路径冲突 ' + target)
+            archive.append(dict(source=name, target=target, sha256=sha, bytes=meta['bytes']))
+        return sha
+
+    def walk(folder, tree, preserve, staged=False, proof=False):
         if not preserve:
             directories.append((folder, tree))
         with os.scandir(folder) as entries:
@@ -197,14 +240,20 @@ def execute(stack, root, relative_path, removal, remaining, remove, send):
             name = path.relative_to(base).as_posix()
             require(not re.search(r'(?:^|[.-])(?:wip|partial|crdownload|incomplete|running)$|\.(?:tmp|part)$', entry.name, re.I),
                     '发现未完成任务标记 ' + name)
+            if purge:
+                require(not re.search(r'发布记录|发布回执|平台回执|发布结果|已发布|已预约|receipt', entry.name, re.I),
+                        '发现可能的发布记录，保留作品 ' + name)
+                require(entry.name.casefold() not in {'.git', '.svn', '.hg', 'desktop.ini', 'node_modules'}, '发现受保护目录或文件 ' + name)
             if entry.is_dir(follow_symlinks=False):
                 staging = (project.startswith('ai知识大赏/白板/') and tree.parent.name == 'build'
                            and path.relative_to(tree).as_posix() == 'work/交付暂存')
-                require(preserve or staging or ('交付' not in entry.name and entry.name.casefold() != 'outputs'),
+                records = (project.startswith('ai知识大赏/白板/') and tree.parent.name == 'build'
+                           and path.relative_to(tree).as_posix() == evidence_root.as_posix())
+                require(preserve or staging or records or ('交付' not in entry.name and entry.name.casefold() != 'outputs'),
                         '禁止清理嵌套交付 ' + name)
                 pin(path)
                 watches[tree].folders.add(str(path.relative_to(tree)))
-                walk(path, tree, preserve, staged or staging)
+                walk(path, tree, preserve, staged or staging, proof or records)
             elif preserve:
                 stream, meta = stack.enter_context(regular(str(path)))
                 sha = hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -221,7 +270,15 @@ def execute(stack, root, relative_path, removal, remaining, remove, send):
                         suffix = path.relative_to(tree / 'work' / '交付暂存').as_posix()
                         require(report and any(k + '/发布包/' + suffix in expected for k in keep),
                                 '交付暂存含未独立交付的文件 ' + name)
-                files.append(candidate(path, name, remove))
+                if purge:
+                    with regular(str(path)) as (source, _):
+                        sha = hashlib.file_digest(source, 'sha256').hexdigest()
+                else:
+                    sha = evidence(path, tree, name) if proof else None
+                item = candidate(path, name, remove)
+                if sha:
+                    item['sha256'] = sha
+                files.append(item)
 
     pin(base)
     for name in keep + roots:
@@ -247,13 +304,54 @@ def execute(stack, root, relative_path, removal, remaining, remove, send):
     files.sort(key=lambda f: f['name'])
     binding = [str(base), project, roots, keep, [(str(p), stamp) for p, stamp in stamps.items()], retained]
     directory_id = hashlib.sha256(json.dumps(binding).encode()).hexdigest()
+    extra = {'category': 'purge'} if purge else {}
+    if any('sha256' in f for f in files):
+        source = [(str(folder), stamps[folder]) for folder, _ in directories]
+        extra['sourceId'] = hashlib.sha256(json.dumps(source).encode()).hexdigest()
     size = sum(f['bytes'] for f in files)
     if remaining is not None:
         require(remaining['directoryId'] == directory_id, '工程目录或交付文件变化')
         require(remaining['files'] == files, '工程剩余文件清单变化')
+    if purge:
+        require(files and not missing, '作品目录缺失或为空')
+    if removal.get('archiveOnly') is True:
+        require(not remove and archive and remaining and remaining.get('archive') == archive, '核验归档清单变化')
+        # No deletion in this worker. Pin each parent, create without replacement,
+        # then verify every copy again in a fresh delivery scan under the project lock.
+        for item in archive:
+            dest = base / item['target']
+            folder = base / keep[0]
+            for part in dest.parent.relative_to(folder).parts:
+                folder /= part
+                folder.mkdir(exist_ok=True)
+                pin(folder)
+            with regular(str(base / item['source'])) as (stream, _):
+                with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
+                    shutil.copyfileobj(stream, tmp)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                with regular(tmp.name) as (copy, _):
+                    require(hashlib.file_digest(copy, 'sha256').hexdigest() == item['sha256'], '核验归档复制失败 ' + item['source'])
+                os.rename(tmp.name, dest)  # NTFS rename fails if the destination already exists.
+        send(manifest=dict(archived=len(archive)))
+        return
     if remove:
+        require(not archive, '核验资料尚未归档，禁止删除')
         require(directories and remaining and remaining['bytes'] == size and remaining['reason'] == '', '工程清单无效')
-    send(manifest=dict(files=files, bytes=size, directoryId=directory_id, reason='' if directories else '无缓存'))
+    # For a complete work there is no fallback delivery. Hold all exclusive
+    # handles before allowing the first unlink, including the catalog inputs.
+    secured = {}
+    if remove and purge:
+        for file in files:
+            path = base / file['name']
+            ctx = stack.enter_context(ExitStack())
+            stream, meta = retry_open(file['name'], lambda: ctx.enter_context(regular(str(path), delete=True)), check)
+            meta.update(name=file['name'], sha256=hashlib.file_digest(stream, 'sha256').hexdigest())
+            require(meta == file, '作品文件发生变化 ' + file['name'])
+            secured[file['name']] = (ctx, stream, meta)
+        check()
+    send(manifest=dict(files=files, bytes=size, directoryId=directory_id, reason='' if directories else '无缓存',
+                       **extra, **({'archive': archive} if archive else {})))
     if not remove:
         return
     for i, file in enumerate(files):
@@ -268,9 +366,15 @@ def execute(stack, root, relative_path, removal, remaining, remove, send):
             check()
 
         with ExitStack() as opened:
-            stream, actual = retry_open(file['name'], lambda: opened.enter_context(regular(str(path), delete=True)), recheck)
+            if purge:
+                ctx, stream, actual = secured.pop(file['name'])
+                opened.callback(ctx.close)
+            else:
+                stream, actual = retry_open(file['name'], lambda: opened.enter_context(regular(str(path), delete=True)), recheck)
             check()
             actual['name'] = file['name']
+            if not purge and 'sha256' in file:
+                actual['sha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
             require(actual == file, '文件身份或内容变化 ' + file['name'])
             root_path = next(base / r for r in roots if file['name'].startswith(r + '/'))
             watches[root_path].pending.add(str(path.relative_to(root_path)))

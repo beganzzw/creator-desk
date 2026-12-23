@@ -154,11 +154,22 @@ export async function verifyDelivery({ root, row, catalog }) {
     for (const work of selected) {
       const label = work.title || work.id
       check(work.video, `${label} 缺少独立视频`)
-      const movie = key(reference(work.video, label))
+      const video = reference(work.video, label)
+      const movie = key(video)
       check(!movies.has(movie), `${label} 与其他版本共用成片，交付不独立`)
       movies.add(movie)
-      check(work.cover, `${label} 缺少封面`)
-      reference(work.cover, label)
+      if (work.cover) reference(work.cover, label)
+      else {
+        // Absence alone is not proof. Pin the exact historical export and publication.
+        const record = catalog.coverlessDeliveries?.[work.id]
+        const channel = work.channels?.[record?.platform]
+        check(work.cover == null && record?.video === video && /^[a-f0-9]{64}$/.test(record.sha256) &&
+          text(record.url) && channel?.status === 'published' && channel.url === record.url &&
+          Object.keys(work.channels).length === 1 && !work.covers?.length && !channel.cover && !channel.covers?.length &&
+          !Object.values(work.editions ?? {}).some(e => e.cover || e.covers?.length || e.paths?.cover) &&
+          !inspect(local(`${row.relativePath}/封面`), true), `${label} 缺少封面，未核实该交付版本无需独立封面`)
+        media.get(video).hashes.add(record.sha256)
+      }
       const channels = Object.entries(work.channels ?? {})
       check(channels.length, `${label} 缺少渠道状态`)
       for (const [edition, record] of Object.entries(work.editions ?? {})) {
@@ -221,7 +232,13 @@ export async function verifyDelivery({ root, row, catalog }) {
     const keepHashes = Object.fromEntries(hashes)
     const signature = createHash('sha256').update(JSON.stringify([roots, keep, selected, Object.fromEntries(bindings),
       Object.fromEntries(tree), keepHashes], canonical)).digest('hex')
-    return { signature, keepHashes }
+    const result = { signature, keepHashes }
+    if (roots.some(r => r.startsWith('ai知识大赏/白板/build/'))) {
+      // Appending evidence changes ancestor timestamps. Keep every other identity exact.
+      result.inventory = Object.fromEntries(tree)
+      result.references = createHash('sha256').update(JSON.stringify([selected, Object.fromEntries(bindings)], canonical)).digest('hex')
+    }
+    return result
   } catch (error) {
     throw new Error(`交付校验失败，${error.message}`, { cause: error })
   }

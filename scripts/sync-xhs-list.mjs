@@ -1,5 +1,6 @@
 // Server: await readXhsList({ accountBinding }) or readXhsList({ account, nativeId }).
 // Read both list filters. Missing rows never attest removal or failure.
+import { statusEvidence } from './sync-status-list.mjs'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -26,28 +27,32 @@ function validate(job) {
 // Read only card metadata. Never classify from the title, action buttons, metrics or the clock.
 export function parseXhsCard({ id, title, type, duration, time, tags = [] }) {
   const statusText = [...new Set([...tags, time].filter(Boolean))].join(' ')
-  const states = new Set()
   const labels = [...tags, time].filter(Boolean)
-  if (labels.includes('定时发布') && /^20\d\d[-年]/.test(time || '')) states.add('scheduled')
-  for (const label of labels) {
-    if (/^(?:审核未通过|未通过审核|笔记未通过审核|发布失败|定时发布失败|审核失败)(?:$|[\s：:])/.test(label)) states.add('failed')
-    else if (/^(?:定时发布已取消|已取消定时发布|预约已取消)$/.test(label)) states.add('cancelled')
-    else if (/^(?:审核中|正在审核|笔记审核中)(?:$|[\s：:])/.test(label)) states.add('reviewing')
-    else if (/^(?:定时发布(?:时间|于)?\s*[:：]?\s*20\d\d|将于\s*20\d\d.+发布$|20\d\d.+定时发布$|定时中$|待定时发布$)/.test(label)) states.add('scheduled')
-    else if (/^(?:已发布|发布于)(?:$|[\s：:]|\d)/.test(label)) states.add('published')
-  }
+  const evidence = statusEvidence(labels.map(label => {
+    if (/^(?:定时发布(?:时间|于)?\s*[:：]?\s*20\d\d|将于\s*20\d\d.+发布$|20\d\d.+定时发布$)/.test(label)) return 'scheduled'
+    if (/^(?:已发布|发布于)(?:$|[\s：:]|\d)/.test(label)) return 'published'
+    return label.replace(/^(审核未通过|审核不通过|未通过审核|笔记未通过审核|发布失败|定时发布失败|审核失败|审核中|正在审核|笔记审核中)[\s：:].*$/, '$1')
+  }))
   const contentType = type === 'video' ? 'video' : ['normal','image'].includes(type) ? 'image_set' : type === 'article' ? 'article' : null
   const validDuration = contentType === 'video' && typeof duration === 'string' && /^(?:\d+:[0-5]\d|\d{1,2}):[0-5]\d$/.test(duration)
-  const times = [...new Set(statusText.match(/20\d{2}(?:-\d\d-\d\d |年\d\d月\d\d日\s*)(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?/g))]
+  // A separately labelled submission time cannot replace or contradict the scheduled time.
+  const clockText = evidence?.status === 'scheduled'
+    ? labels.filter(label => !/^(提交时间|送审时间|提交审核时间|提交于|审核中[：:\s])/.test(label)).join(' ')
+    : statusText
+  const times = [...new Set(clockText.match(/20\d{2}(?:-\d\d-\d\d |年\d\d月\d\d日\s*)(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?/g))]
     .map(t => t.replace(/年|月/g, '-').replace(/日\s*/, ' '))
   const timeValue = times.length === 1 ? times[0] : null
   const date = timeValue && new Date(timeValue.replace(' ', 'T') + 'Z')
   const validTime = date && Number.isFinite(+date) && date.toISOString().replace('T', ' ').startsWith(timeValue)
+  const invalid = !evidence || /未发布|草稿|已删除|已撤回|已过期|仅自己可见|私密/.test(statusText) ||
+    evidence.status === 'scheduled' && (!validTime || /取消|撤回|撤销|未通过|失败|已公开/.test(statusText)) ||
+    evidence?.status !== 'failed' && /未通过|不通过|失败|审核被拒/.test(statusText) ||
+    evidence?.status !== 'cancelled' && /已取消/.test(statusText)
   return { id: typeof id === 'string' && /^[a-f\d]{24}$/i.test(id) ? id : null, title: title || null,
     contentType, duration: validDuration ? duration : null,
     durationSeconds: validDuration ? duration.split(':').reduce((n, v) => n * 60 + Number(v), 0) : null,
     time: validTime ? timeValue : null, timeText: time || null, statusText: statusText || null,
-    status: states.size === 1 && !/未发布|草稿|已删除/.test(statusText) ? [...states][0] : 'unknown' }
+    ...(!invalid && evidence), status: invalid ? 'unknown' : evidence.status || 'unknown' }
 }
 
 function readView({ url, name, published, action }) {
@@ -119,19 +124,37 @@ async function readTab(page, ctx, deadline) {
   }
 }
 
+const READ_PREFIX = '小红书笔记只读核对 '
+
+// Pages handed to the user for QR login stay in Ego until the next check resumes them.
+async function handedOffSpaces(runtime, profileId, prefix) {
+  const entries = await runtime.listTaskSpaces()
+  return (Array.isArray(entries) ? entries : []).filter(s => s && s.profileId === profileId && s.createdBy === 'agent' &&
+    typeof s.name === 'string' && s.name.startsWith(prefix) && ['agentDelegatedToUser', 'user'].includes(s.ownership))
+    .sort((a, b) => b.id - a.id)
+}
+
+async function resumeSpace(runtime, row) {
+  return row.ownership === 'agentDelegatedToUser' ? runtime.takeOverTaskSpace(row.id) : runtime.claimTaskSpace(row.id)
+}
+
 export async function collectXhsList(input, runtime = globalThis) {
   const job = validate(input)
   const { profiles } = await readProfiles(runtime)
   const selected = profiles?.filter(p => job.accountBinding ? p.id === job.accountBinding.profileId : p.isDefault)
   if (selected?.length !== 1) fail('profile_unavailable')
-  const profileId = selected[0].id, name = `小红书笔记只读核对 ${randomUUID()}`
-  const task = await runtime.taskSpace(name, { profileId })
+  const profileId = selected[0].id
+  // After the user scans the QR code on a handed-off page, a manual check resumes that same space.
+  const pending = job.interactive ? await handedOffSpaces(runtime, profileId, READ_PREFIX) : []
+  const resume = pending[0] && typeof runtime.takeOverTaskSpace === 'function' ? pending[0] : null
+  const name = resume ? resume.name : `${READ_PREFIX}${randomUUID()}`
+  const task = resume ? await resumeSpace(runtime, resume) : await runtime.taskSpace(name, { profileId })
   const checkSpace = async () => {
     const found = (await runtime.listTaskSpaces()).filter(s => s.id === task.spaceId)
     if (found.length !== 1 || found[0].name !== name || found[0].ownership !== 'agent') fail('browser_control_required')
     if (found[0].profileId !== profileId) fail('task_space_profile_mismatch')
   }
-  let controlled = true
+  let controlled = true, completed = false
   try {
     await checkSpace()
     const page = task.page('p1'), url = accountEntries.xhs
@@ -171,7 +194,7 @@ export async function collectXhsList(input, runtime = globalThis) {
         const other = confirmed.get(row.id)
         if (!other) continue
         if (!row.title || row.title !== other.title || (row.time && other.time && row.time !== other.time) ||
-          [row, other].some(r => !['unknown','published'].includes(r.status) || /未发布|草稿|已删除|未通过/.test(r.statusText || ''))) {
+          [row, other].some(r => !['unknown','published'].includes(r.status) || /未发布|草稿|已删除|未通过|不通过|失败|审核中|待审核|定时|预约|取消|撤回|私密|仅自己可见/.test(r.statusText || ''))) {
           row.status = 'unknown'
           continue
         }
@@ -185,6 +208,7 @@ export async function collectXhsList(input, runtime = globalThis) {
     const last = await verify()
     if (last.name !== first.name) fail('account_mismatch')
     await checkSpace()
+    completed = true
     return { identity: { nativeType: last.nativeType, nativeId: last.nativeId, profileId }, account: job.account,
       observedAccount: last.name, ...all }
   } catch (error) {
@@ -195,6 +219,17 @@ export async function collectXhsList(input, runtime = globalThis) {
       const owned = (await runtime.listTaskSpaces()).find(s => s.id === task.spaceId && s.name === name && s.ownership === 'agent')
       if (!owned) fail('browser_control_required')
       await task.finish({ keep: [] })
+      if (completed) {
+        // Close older login pages handed off for this profile once the account is readable again.
+        for (const extra of pending) {
+          if (extra.id === task.spaceId || typeof runtime.takeOverTaskSpace !== 'function') continue
+          try {
+            const current = (await runtime.listTaskSpaces()).find(s => s.id === extra.id && s.name === extra.name &&
+              s.profileId === profileId && s.createdBy === 'agent' && s.ownership === 'agentDelegatedToUser')
+            if (current) await (await resumeSpace(runtime, current)).finish({ keep: [] })
+          } catch { /* best effort */ }
+        }
+      }
     }
   }
 }

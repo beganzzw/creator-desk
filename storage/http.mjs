@@ -20,9 +20,14 @@ export async function storageRoute(service,req,res,path,query,input,response) {
     const body=await input(req,65536)
     if (!body || Array.isArray(body) || typeof body!=='object' || [...query].length) return send(400,{error:'存储请求无效。'})
     const fields=Object.keys(body).sort().join(',')
+    if (path==='cancel-duplicate-quality' && fields==='id,key,projectId') {
+      if (req.headers.origin!==`http://${req.headers.host}` || req.headers['sec-fetch-site']!=='same-origin') return send(403,{error:'请从本地工作台处理重复质检。'})
+      return send(202,service.cancelDuplicate(body.projectId,body.id,body.key))
+    }
     if (path==='scan' && !Object.keys(body).length) return send(202,service.scan())
     if (path==='preview' && fields==='category,projectIds') return send(202,service.preview(body.projectIds,body.category))
     if (path==='preview' && fields==='projectIds') return send(202,service.preview(body.projectIds))
+    if (path==='cleanup' && fields==='confirm,deleteWork,planId,title' && body.deleteWork===true && typeof body.title==='string') return send(202,service.cleanup(body.planId,body.confirm,false,body.title))
     if (path==='cleanup' && fields==='confirm,deleteProject,planId' && body.deleteProject===true) return send(202,service.cleanup(body.planId,body.confirm,true))
     if (path==='cleanup' && fields==='confirm,planId') return send(202,service.cleanup(body.planId,body.confirm))
     if (path==='cancel' && fields==='id') return send(200,service.cancel(body.id))

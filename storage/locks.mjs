@@ -62,7 +62,7 @@ async function open({ root, relativePath, cacheKind, removal, workIds = [] }, pr
     return released
   }
   try {
-    await request(JSON.stringify({ root, relativePath, cacheKind, roots:removal?.roots, workIds, probe }))
+    await request(JSON.stringify({ root, relativePath, cacheKind, roots:removal?.roots, purge:removal?.purge, workIds, probe }))
     return { check: async () => request('check'), assertHeld, release }
   } catch (error) {
     await stop()

@@ -18,3 +18,13 @@ export function migrateContentKeys(db) {
     db.exec('COMMIT')
   } catch (error) { db.exec('ROLLBACK'); throw error }
 }
+
+// Logical channels supported by the independent publication checker.
+export const publicationPlatforms = Object.freeze({
+  xhs:'小红书', wechat:'微信公众号', channels:'微信视频号', douyin:'抖音',
+  bilibili:'B站', youtube:'YouTube', zhihu:'知乎', kuaishou:'快手',
+})
+export function canSyncPublication(key) {
+  return typeof key==='string' && (Object.hasOwn(publicationPlatforms,key) ||
+    ['wechat__image_set','wechat__article','douyin__image_set','zhihu__article'].includes(key))
+}

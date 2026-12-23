@@ -306,6 +306,9 @@ test('invalid module parameters never contact arbitrary hosts; legacy tasks do n
     assert.deepEqual(f.state.gets, [])
   }
   const legacy = task(); delete legacy.result.accountBinding; legacy.result.expectedAccount = '当前昵称'
+  assert.equal(parseDouyinTask(legacy).reason, 'target_account_conflict')
+  delete legacy.details.channel.account
+  assert.equal(parseDouyinTask({ ...legacy, result: { ...legacy.result, expectedAccount: '' } }).reason, 'target_account_missing')
   const f = fixture({ task: legacy, profilesThrow: true })
   const started = performance.now(); t.mock.method(Date, 'now', () => now + Math.floor(performance.now() - started))
   assert.equal((await f.run()).outcome, 'published')

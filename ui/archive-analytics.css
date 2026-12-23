@@ -30,3 +30,27 @@
 }
 .archive-matrix thead tr > th:first-child { z-index: 3; }
 .archive-matrix tbody tr:last-child th { border-bottom: 0; }
+
+.analytics-overview {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, max(410px, 45%)), 1fr));
+  gap: var(--gap);
+  min-width: 0;
+}
+.analytics-overview > .insights { grid-column: auto; }
+.analytics-overview > .overview-metrics, .analytics-overview > .fan-empty { grid-column: 1 / -1; }
+.analytics-overview .fan-empty .ph { margin: 0; justify-content: space-between; }
+.analytics-overview:has(.fan-empty) > .insights { grid-column: 1 / -1; }
+.analytics-overview .om-metric:not(:has(.om-bar i)) .om-bars { height: 32px; }
+.analytics-overview .om-metric:not(:has(.om-bar i)) .om-ranking:has(ol:empty) h4 { display: none; }
+.analytics-overview .om-ranking ol:empty { display: none; }
+
+#analytics-collection {
+  inset: 0 0 0 auto;
+  transform: none;
+  max-width: min(920px, 100vw);
+  max-height: 100dvh;
+  border-radius: 0;
+}
+#analytics-collection .traffic-sync { box-shadow: none; border-radius: 0; }
+.filter-select-content.analytics-collection-menu { z-index: 52; }

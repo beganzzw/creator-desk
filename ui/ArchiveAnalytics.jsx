@@ -49,7 +49,13 @@ export function comparisonColumns(works, snapshots, live) {
 }
 
 function ComparisonTable({ columns }) {
-  const { platform, episodeLabel, when } = useDesk()
+  const { platform, episodeLabel, when, parseTime } = useDesk()
+  function elapsed({ snap, publishedAt }) {
+    const ms = parseTime(snap?.capturedAt) - parseTime(publishedAt)
+    if (!Number.isFinite(ms) || ms < 0) return '—'
+    const hours = Math.floor(ms / 3600000)
+    return hours >= 24 ? `${Math.floor(hours / 24)} 天 ${hours % 24} 小时` : hours ? `${hours} 小时` : '不足 1 小时'
+  }
   const metrics = [...new Set(columns.flatMap(column => [...column.values.keys()]))]
   return <div className="table-wrap archive-matrix" tabIndex={0} role="region" aria-label="作品对比数据">
     <table aria-label="作品平台指标对比">
@@ -61,9 +67,11 @@ function ComparisonTable({ columns }) {
         <tr><th scope="row">平台</th>{columns.map(({ key, base }) => <td key={key}>
           <span className="plat-cell"><Logo id={base} small />{platform(base)?.name ?? base}</span>
         </td>)}</tr>
+        <tr><th scope="row">账号</th>{columns.map(({ key, work, id, snap }) => <td key={key}>{snap?.account || work.channels[id]?.account || '—'}</td>)}</tr>
         <tr><th scope="row">内容类型</th>{columns.map(({ key, kind }) => <td key={key}>{kinds[kind]}</td>)}</tr>
         <tr><th scope="row">发布 / 上架时间</th>{columns.map(({ key, publishedAt }) => <td key={key}>{when(publishedAt)}</td>)}</tr>
         <tr><th scope="row">采集时间</th>{columns.map(({ key, snap }) => <td key={key}>{snap ? when(snap.capturedAt) : '待采集'}</td>)}</tr>
+        <tr><th scope="row">发布至采集时长</th>{columns.map(column => <td key={column.key}>{elapsed(column)}</td>)}</tr>
         {metrics.map(label => <tr key={label}><th scope="row">{label}</th>{columns.map(({ key, values, snap }) => {
           const value = values.get(label)
           return <td key={key}>{value?.text ?? '—'}

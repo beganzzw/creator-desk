@@ -275,3 +275,39 @@ test('待审核记录保留人工来源和报告编号，不能作为已发布�
   assert.equal(entry.publishedAt,undefined)
   assert.deepEqual(tasks(),before)
 })
+
+test('审核和上传观察与预约并存，不能伪造审核失败、提前公开或平台认证',async()=>{
+  const platform='wechat',body=payload(await draft(platform,{scheduledAt:future}))
+  for(const extra of [{reviewStatus:'failed'},{uploadStatus:'uploading'},{publicationStatus:'published'},{verified:true}]) await request(endpoint,{...body,...extra},400)
+  await request(endpoint,{...body,reviewStatus:'reviewing',uploadStatus:'uploaded'})
+  const saved=plan(platform)
+  assert.equal(saved.verified,false);assert.equal(saved.status,'booked');assert.equal(saved.reviewStatus,'reviewing');assert.equal(saved.uploadStatus,'uploaded')
+  const c=await (await fetch(origin+'/api/catalog')).json()
+  const channel=c.works.find(w=>w.id===workId).channels[platform]
+  assert.equal(channel.publicationStatus,'booked');assert.equal(channel.scheduledAt,future);assert.equal(channel.reviewStatus,'reviewing')
+})
+
+test('作品登记可独立保存上传和审核观察，拒绝矛盾的分项状态',async()=>{
+  const platform='wechat',address='/api/plans',base={workId,platform,account,status:'booked',scheduledAt:future}
+  await request(address,{...base,uploadStatus:'failed'},400,{origin})
+  await request(address,{...base,reviewStatus:'failed'},400,{origin})
+  const result=await request(address,{...base,uploadStatus:'uploaded',reviewStatus:'reviewing'},200,{origin})
+  const c=result.works.find(w=>w.id===workId).channels[platform]
+  assert.equal(c.uploadStatus,'uploaded');assert.equal(c.reviewStatus,'reviewing');assert.equal(c.publicationStatus,'booked');assert.equal(c.verified,false)
+  await request(address,{...base,reviewStatus:'approved'},200,{origin})
+  assert.equal(plan(platform).reviewStatus,'approved');assert.equal(plan(platform).uploadStatus,'uploaded')
+})
+
+test('抖音历史管理页回执按原时刻和原 ID 登记，不冒充已验证的原生回执', async () => {
+  const platform='douyin', reportedWorkId='7123456789012345692'
+  await request('/api/accounts',{action:'add',platform,account},200,{origin})
+  const d=await request('/api/publish?'+new URLSearchParams({workId,platform}))
+  const body={workId,platform,status:'published',account,submittedAt:past,reportedWorkId,url:'https://www.douyin.com/video/'+reportedWorkId,draftKey:d.materialKey}
+  await request('/api/publish-receipt',{...body,draftKey:'stale'},409)
+  await request('/api/publish-receipt',body)
+  const saved=plan(platform)
+  assert.equal(saved.publishedAt,past.replace('T',' '))
+  assert.equal(saved.reportedWorkId,reportedWorkId)
+  assert.notEqual(saved.verified,true)
+  assert.equal(saved.platformWorkId,undefined)
+})

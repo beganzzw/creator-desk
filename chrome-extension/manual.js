@@ -35,7 +35,9 @@ async function editorCommand(id, action, data) {
       parts.push(Uint8Array.from(atob(data.bytes), c => c.charCodeAt(0)))
       if (data.last) files.push(new File(parts.splice(0), draft.images[files.length].name, { type: data.type }))
     } else if (action === 'prepare') {
-      const result = await editor.prepare(draft, files, controller.signal)
+      const result = await editor.prepare(draft, files, controller.signal, count => {
+        chrome.runtime.sendMessage({ type:'editorProgress', id, count }).catch(() => {})
+      })
       if (!result?.ok || result.imageCount !== draft.images.length || draft.images.some((img,i) => result.orderedHashes?.[i] !== img.sha256)) throw Error('图片数量或顺序未确认。')
       globalThis.deskPreparedKey = draft.materialKey
     } else if (action === 'schedule') {
@@ -63,7 +65,7 @@ export async function reserveEditor(task, tabId) {
   })
 }
 
-export async function runEditor(task, details, tabId, signal, progress, scheduleOnly = false) {
+export async function runEditor(task, details, tabId, signal, progress, scheduleOnly = false, onImage) {
   const [frame] = await chrome.scripting.executeScript({ target:{ tabId }, files:['written-editor.js'] })
   if (!frame?.documentId) throw Error('无法确认编辑页。')
   const target = { tabId, documentIds: [frame.documentId] }
@@ -96,7 +98,13 @@ export async function runEditor(task, details, tabId, signal, progress, schedule
       if (await activeEditor(task, editorSite(details)) !== tabId) throw Error('编辑页已切换。')
       signal.throwIfAborted()
       await reserveEditor(task, tabId)
-      await invoke('prepare')
+      const report = (message, sender) => {
+        if (message?.type === 'editorProgress' && message.id === id && sender.tab?.id === tabId &&
+            sender.documentId === frame.documentId && !signal.aborted && Number.isInteger(message.count) &&
+            message.count > 0 && message.count <= images.length) onImage?.(message.count)
+      }
+      chrome.runtime.onMessage.addListener(report)
+      try { await invoke('prepare') } finally { chrome.runtime.onMessage.removeListener(report) }
     }
     if (scheduledAt) {
       progress('核对平台定时')

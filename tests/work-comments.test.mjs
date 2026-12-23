@@ -43,6 +43,136 @@ const bindingSnapshot = (extra = {}) => ({ version: 1, id: 'comment-account-B', 
   profileId: 'profile-B', profileName: 'Profile B', nativeType: 'douyin.uid', nativeId: '7123456789012345678',
   displayName: account, verifiedAt: '2026-06-10 12:00:00', revision: 1, ...extra })
 
+const due = (day, count, extra = {}) => ({ ...selection, account, publishedAt: '2026-06-01',
+  capturedAt: `2026-06-${String(day).padStart(2, '0')} 12:00:00`, count, ...extra })
+const boundFixture = t => fixture(t, { accountBinding: (_, name) => name === account ? bindingSnapshot() : null })
+
+test('refreshDue persists Beijing day claims, defers same-day changes and ignores stale or unchanged snapshots', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'work-comments-due-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const calls = []
+  async function refresh(input) {
+    const db = new DatabaseSync(join(dir, 'desk.sqlite'))
+    try {
+      const service = createWorkComments({ db, catalog: () => ({ works: [work()] }), accountBinding: () => bindingSnapshot(),
+        reader(job) { calls.push(job); return page([item(String(calls.length))]) } })
+      return await service.refreshDue(input)
+    } finally { db.close() }
+  }
+  assert.equal((await refresh(due(1, 0))).reason, 'zero')
+  assert.equal((await refresh(due(1, 1, { capturedAt: '2026-06-01T15:59:00Z' }))).status, 'ok')
+  assert.equal((await refresh(due(1, 2, { capturedAt: '2026-06-01 23:59:30.000' }))).reason, 'daily_limit')
+  assert.equal((await refresh(due(2, 2, { capturedAt: '2026-06-01T16:00:00Z' }))).status, 'ok')
+  assert.equal((await refresh(due(3, 2))).reason, 'unchanged')
+  assert.equal((await refresh(due(2, 9))).reason, 'stale')
+  assert.equal((await refresh(due(10, 0))).reason, 'zero')
+  assert.equal((await refresh(due(11, 2))).status, 'ok')
+  assert.equal(calls.length, 3)
+  assert.ok(calls.every(job => job.accountBinding.profileId === 'profile-B' && job.cursor === null && job.commentId === null))
+})
+
+test('refreshDue requires a verified target, account and valid snapshot, old notes start with a baseline', async t => {
+  const f = boundFixture(t), refresh = f.service.refreshDue
+  for (const patch of [{ account: '其他账号' }, { platform: 'xhs' }, { workId: 'missing' }, { count: -1 }, { count: '1' },
+    { count: null }, { count: 1.5 }, { capturedAt: '2026-02-31' }, { publishedAt: '2026-07-01' }]) {
+    assert.notEqual((await refresh(due(1, 2, patch))).status, 'ok')
+  }
+  assert.equal((await fixture(t).service.refreshDue(due(1, 1))).status, 'manual')
+  f.data.snapshots[0].accountIdentity = bindingSnapshot({ nativeId: '987' })
+  assert.equal((await refresh(due(1, 1))).status, 'manual')
+  const platform = 'douyin__image_set', note = url.replace('/video/', '/note/').replace(videoId, '12345')
+  f.data.works[0].channels[platform] = { ...channel(), url: note }
+  assert.equal((await refresh(due(12, 4, { platform }))).reason, 'baseline')
+  assert.equal((await refresh(due(13, 4, { platform }))).reason, 'unchanged')
+  assert.equal(f.calls.length, 0)
+  f.pages.push(page([item('note')]))
+  assert.equal((await refresh(due(14, 5, { platform }))).status, 'ok')
+  assert.equal(f.calls[0].url, note)
+  assert.equal((await f.service.request('GET', { ...selection, platform })).body.items[0].id, 'note')
+  assert.equal((await f.get()).status, 'idle')
+})
+
+test('automatic first page preserves older roots, loaded replies and both manual cursor positions', async t => {
+  const f = boundFixture(t)
+  f.pages.push(page([item('a', 2)], 'first'), page([item('b')], 'root'), page([item('r1')], 'thread'))
+  await f.post('refresh'); await f.post('more'); await f.post('replies', { commentId: 'a' })
+  f.pages.push(page([item('c'), item('a')], 'different'))
+  assert.equal((await f.service.refreshDue(due(2, 4))).status, 'ok')
+  const cached = await f.get()
+  assert.deepEqual(cached.items.map(i => i.id), ['c', 'a', 'b'])
+  assert.equal(cached.items[1].replies[0].id, 'r1')
+  for (const [index, response] of [page([]), Error('timeout'), page([{ id: 'broken' }])].entries()) {
+    f.pages.push(response)
+    assert.equal((await f.service.refreshDue(due(3 + index, 5 + index))).status, 'manual')
+    assert.deepEqual(await f.get(), cached)
+  }
+  f.pages.push(page([item('d')]), page([item('r2')]))
+  await f.post('more')
+  const full = await f.post('replies', { commentId: 'a' })
+  assert.deepEqual(f.calls.slice(-2).map(job => job.cursor), ['root', 'thread'])
+  assert.deepEqual(full.items[1].replies.map(i => i.id), ['r1', 'r2'])
+})
+
+test('automatic login failure pauses the UID across works and services until a successful manual read', async t => {
+  const f = boundFixture(t)
+  f.data.works.push(work('other', { ...channel(), url: url.replace(videoId, '123') }))
+  f.pages.push(Error('login_required'))
+  assert.equal((await f.service.refreshDue(due(1, 2))).reason, 'login_required')
+  const other = createWorkComments({ db: f.db, catalog: () => f.data, accountBinding: () => bindingSnapshot(),
+    reader() { f.calls.push('other'); return page([item('other')]) } })
+  const next = due(2, 3, { workId: 'other' })
+  assert.equal((await other.refreshDue(next)).reason, 'login_required')
+  f.pages.push(Error('请登录'), page([item('a')]))
+  assert.equal((await f.post('refresh')).status, 'error')
+  assert.equal((await other.refreshDue(next)).reason, 'login_required')
+  assert.equal((await f.post('refresh')).status, 'ok')
+  assert.equal((await other.refreshDue(next)).status, 'ok')
+  assert.equal(f.calls.length, 4)
+})
+
+test('automatic reads share the busy guard and discard results after identity changes', async t => {
+  const binding = bindingSnapshot(), f = fixture(t, { accountBinding: () => binding })
+  const gate = Promise.withResolvers()
+  f.pages.push(gate.promise)
+  const pending = f.service.refreshDue(due(1, 1))
+  assert.equal(f.service.active(), true)
+  assert.equal((await f.service.refreshDue(due(2, 2))).reason, 'busy')
+  assert.equal((await f.post('refresh')).status, 'busy')
+  binding.nativeId = '123456'
+  gate.resolve(page([item('wrong')]))
+  assert.equal((await pending).status, 'manual')
+  assert.equal((await f.get()).status, 'idle')
+  assert.equal(f.service.active(), false)
+})
+
+test('a concurrent service cannot repeat the automatic claim and its manual write wins over a late result', async t => {
+  const f = boundFixture(t), gate = Promise.withResolvers()
+  const other = createWorkComments({ db: f.db, catalog: () => f.data, accountBinding: () => bindingSnapshot(),
+    reader: () => page([item('manual')], 'next') })
+  f.pages.push(gate.promise)
+  const pending = f.service.refreshDue(due(1, 2))
+  assert.equal((await other.refreshDue(due(1, 2))).reason, 'stale')
+  assert.equal((await other.refreshDue(due(1, 3, { capturedAt: '2026-06-01 14:00' }))).reason, 'daily_limit')
+  const saved = await other.request('POST', { ...selection, action: 'refresh' })
+  gate.resolve(page([item('late')]))
+  assert.equal((await pending).reason, 'busy')
+  const view = await f.get()
+  assert.deepEqual(view.items, saved.body.items)
+  assert.equal(view.hasMore, true)
+})
+
+test('automatic reads leave a legacy manual cache untouched until its identity is verified manually', async t => {
+  let binding = null
+  const f = fixture(t, { accountBinding: () => binding })
+  f.pages.push(page([item('legacy')], 'manual-cursor'))
+  await f.post('refresh')
+  const before = await f.get()
+  binding = bindingSnapshot()
+  assert.equal((await f.service.refreshDue(due(1, 2))).reason, 'identity')
+  assert.equal(f.calls.length, 1)
+  assert.deepEqual(await f.get(), before)
+})
+
 // The entry module runs against synthetic SDK/Page methods, without an Ego process or network.
 function browserFixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'work-comment-profile-'))

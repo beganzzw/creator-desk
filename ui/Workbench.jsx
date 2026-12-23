@@ -1,19 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { isImageSet } from './PlatformMaterial'
 import { editionForPlatform } from '../work-editions.mjs'
-import { CatalogContext, todayBeijing } from './shared'
+import * as Menu from '@radix-ui/react-dropdown-menu'
+import { Modal, DialogHeader } from './DialogParts'
+import { PreferencesDialog } from './WorkSessions'
+import { Analytics } from './Analytics'
+import { DraftBoard } from './CreativeDrafts'
+import { AdvancedBots, CatalogContext, todayBeijing } from './shared'
 import Storage from './Storage'
 import Overview from './Overview'
 import useMessages from './useMessages'
 import useStickerSync from './useStickerSync'
 import { usePublicationSync } from './PublicationSync'
-import { Distribution, Archive, Calendar, AgentQueue } from './Views'
+import { Distribution, Archive, AgentQueue } from './Views'
 import Dialogs from './Dialogs'
 import { registerPublishWatch, watchSkipped, fetchDraft } from '../chrome-extension/desk-api'
 
-const views = { overview: '总览', distribution: '发布计划', calendar: '日历', archive: '作品档案', storage: '存储管理', agent: 'Bot' }
-const sections = { overview: Overview, distribution: Distribution, calendar: Calendar, archive: Archive, storage: Storage, agent: AgentQueue }
-const clockFormat = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+const views = { overview: '总览', archive: '作品', distribution: '发布', analytics: '数据分析' }
+const sections = { overview: Overview, distribution: Distribution, analytics: Analytics, archive: Archive, storage: Storage, drafts: DraftBoard, agent: AgentQueue }
 
 async function request(path, body, signal) {
   const res = await fetch(path, body === undefined ? { cache: 'no-store', signal } : {
@@ -32,26 +36,27 @@ function hasEditingFocus() {
   return document.activeElement?.closest('input, select, textarea, [contenteditable=true], [data-filter], .filter-select-content')
 }
 
-function Clock() {
-  const [parts, setParts] = useState({})
-  useEffect(() => {
-    function tick() { setParts(Object.fromEntries(clockFormat.formatToParts(new Date()).map(p => [p.type, p.value]))) }
-    tick()
-    const timer = setInterval(tick, 15000)
-    return () => clearInterval(timer)
-  }, [])
-  return <time id="clock" className="clock" aria-label="当前时间"><small>{parts.month || '--'}/{parts.day || '--'} {parts.weekday}</small>{parts.hour || '--'}:{parts.minute || '--'}</time>
+function SettingsMenu({ onSelect, disabled, running }) {
+  return <Menu.Root modal={false}>
+    <Menu.Trigger asChild><button className="btn btn-pill" aria-label="设置" type="button">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" aria-hidden="true">
+        <path d="M9.5 2h5l.7 2.7 1.7 1 2.7-.7 2.5 4.3-2 2v1.5l2 2-2.5 4.3-2.7-.7-1.7 1-.7 2.6h-5l-.7-2.6-1.7-1-2.7.7-2.5-4.3 2-2v-1.5l-2-2L4.4 5l2.7.7 1.7-1Z"/><circle cx="12" cy="12" r="3.6"/>
+      </svg>
+    </button></Menu.Trigger>
+    <Menu.Portal><Menu.Content className="filter-select-content desk-settings" align="end" sideOffset={8} collisionPadding={10}>
+      {Object.entries({ accounts:'账号管理', storage:'存储管理', ai:'AI 设置', collection:'数据采集设置', advanced:'高级功能', about:'关于与更新' }).map(([key, label]) =>
+        <Menu.Item key={key} className="filter-select-item" disabled={disabled && key !== 'about'} onSelect={() => onSelect(key)}>
+          {label}{key === 'advanced' && running > 0 && <span className="nav-badge">{running}</span>}
+        </Menu.Item>)}
+    </Menu.Content></Menu.Portal>
+  </Menu.Root>
 }
 
-function ServiceVersion({ preserveEditingFocus, disconnected }) {
+function ServiceVersion({ close, disconnected }) {
   const [status, setStatus] = useState(null)
-  const [open, setOpen] = useState(false)
   const [checking, setChecking] = useState(false)
   const [feedback, setFeedback] = useState('')
   const pending = useRef(null)
-  const container = useRef(null)
-  const trigger = useRef(null)
-
   const load = useCallback(async (check = false) => {
     if (pending.current?.check) return
     pending.current?.controller.abort()
@@ -77,38 +82,12 @@ function ServiceVersion({ preserveEditingFocus, disconnected }) {
     return () => pending.current?.controller.abort()
   }, [load])
 
-  useEffect(() => {
-    if (!open) return
-    function dismissOutside(event) {
-      if (!container.current.contains(event.target)) setOpen(false)
-    }
-    function escape(event) {
-      if (event.key !== 'Escape') return
-      if (container.current.contains(document.activeElement)) trigger.current.focus()
-      setOpen(false)
-    }
-    document.addEventListener('pointerdown', dismissOutside)
-    document.addEventListener('focusin', dismissOutside)
-    document.addEventListener('keydown', escape)
-    return () => {
-      document.removeEventListener('pointerdown', dismissOutside)
-      document.removeEventListener('focusin', dismissOutside)
-      document.removeEventListener('keydown', escape)
-    }
-  }, [open])
-
   const source = status?.installed === false
   const version = value => /^\d/.test(value) ? `v${value}` : value
-  return <div className="service-version" ref={container}>
-    <button type="button" ref={trigger} className={`light service-trigger ${disconnected ? '' : 'ok'}`} aria-expanded={open} aria-controls="service-version-panel"
-      onMouseDown={preserveEditingFocus} onClick={() => {
-        if (!open && !pending.current) void load()
-        setOpen(!open)
-      }}>
-      本地服务 {disconnected ? '连接异常' : '运行中'} <span>{status?.currentVersion ? version(status.currentVersion) : '版本'}</span>
-    </button>
-    <section id="service-version-panel" className="service-panel" aria-labelledby="service-version-title" hidden={!open}>
-      <h2 id="service-version-title">服务版本与更新</h2>
+  return <Modal id="about" titleId="service-version-title" className="desk-settings-dialog" setDialog={close} aria-describedby={undefined}>
+    <DialogHeader id="about" titleId="service-version-title" title="关于与更新" />
+    <section className="dialog-body desk-about">
+      <strong>本地服务 {disconnected ? '连接异常' : '运行中'}</strong>
       {status && <dl>
           <dt>运行版本</dt><dd>{version(status.currentVersion)}</dd>
           <dt>自动更新</dt><dd>{source ? '源码部署' : status.enabled ? '已开启' : '已关闭'}</dd>
@@ -117,13 +96,23 @@ function ServiceVersion({ preserveEditingFocus, disconnected }) {
           <dt>上次检查</dt><dd>{status.checkedAt ? <time dateTime={status.checkedAt}>{new Date(status.checkedAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}（北京时间）</time> : '尚未检查'}</dd>
       </dl>}
       <p role="status" className="service-feedback">{feedback || (!checking && status?.message) || (!status && !checking ? '正在读取…' : '')}</p>
-      <button type="button" className="btn btn-pill" aria-disabled={checking} onMouseDown={preserveEditingFocus} onClick={() => load(true)}>{checking ? '检查中…' : '检查更新'}</button>
+      <button type="button" className="btn btn-pill" disabled={checking} onClick={() => load(true)}>{checking ? '检查中…' : '检查更新'}</button>
     </section>
-  </div>
+  </Modal>
 }
 
 export default function Workbench() {
   const [catalog, setCatalog] = useState(null)
+  const [advanced, setAdvanced] = useState(false)
+  useEffect(() => {
+    try { setAdvanced(localStorage.getItem('creatorDesk:advancedBots') === '1') } catch { /* session only */ }
+  }, [])
+  function toggleAdvanced() {
+    try { localStorage.setItem('creatorDesk:advancedBots', advanced ? '0' : '1') } catch { /* session only */ }
+    setAdvanced(!advanced)
+  }
+  const [settings, setSettings] = useState('')
+  const publishFilter = useRef({})
   const [view, setView] = useState('overview')
   const [filter, setFilter] = useState({})
   const [dialog, updateDialog] = useState(null)
@@ -143,9 +132,11 @@ export default function Workbench() {
     if (dialog) {
       hash.set('work', dialog.workId)
       hash.set('tab', dialog.tab || 'info')
-      if (!dialog.reportId) hash.delete('report')
+      hash.delete('reportId')
+      if (dialog.reportId) hash.set('report', dialog.reportId)
+      else hash.delete('report')
     } else {
-      hash.delete('work'); hash.delete('tab'); hash.delete('report')
+      hash.delete('work'); hash.delete('tab'); hash.delete('report'); hash.delete('reportId')
     }
     history.replaceState(null, '', `${location.pathname}${location.search}#archive${hash.size ? `?${hash}` : ''}`)
   }, [catalog, dialog, view])
@@ -179,7 +170,7 @@ export default function Workbench() {
   }, [])
 
   const stickerSync = useStickerSync(request, refresh)
-  const publicationSync = usePublicationSync(view === 'distribution' && Boolean(catalog), request, refresh)
+  const publicationSync = usePublicationSync(['overview', 'distribution'].includes(view) && Boolean(catalog), request, refresh)
   const messages = useMessages(request, dialog?.type === 'reminders', openMessage)
   const unreadChanges = messages.data?.unreadCount ?? 0
   const pendingMessages = messages.data?.pendingCount ?? 0
@@ -192,7 +183,7 @@ export default function Workbench() {
     if (!source) { reportError('无法刷新消息对应的任务。'); setDialog(null); return }
     await refresh({quiet:true,saved:source})
     updateDialog(null)
-    if (kind==='traffic') return go('overview?collection=1',{collection:'1'})
+    if (kind==='traffic') return go('analytics?collection=1',{view:'overview',collection:'1'})
     if (kind==='stickers') return go('distribution',{platform:'stickers'})
     if (kind==='accounts') return setDialog({type:'accounts',platform:group.platform})
     if (kind==='work') {
@@ -211,25 +202,32 @@ export default function Workbench() {
       const [route, query] = location.hash.slice(1).split('?')
       const params = new URLSearchParams(query)
       const workId = params.get('work')
-      const legacyData = route === 'review' || route === 'agent/review/data'
+      setSettings('')
+      const collection = params.get('collection') === '1' && ['overview','archive','analytics'].includes(route)
+      const mode = params.get('view')
+      const legacyData = route === 'review' || route === 'agent/review/data' || (!workId && route === 'archive' && ['analytics','compare'].includes(mode))
       const legacyReport = route === 'agent/review' && workId
       const review = !legacyReport && (route === 'agent/review' || route === 'agent/review/chat')
       const bot = params.get('bot')
       const botChat = route === 'agent' && ['pi-local', 'local-quality', 'local-repair'].includes(bot)
-      const name = legacyData || legacyReport ? 'archive' : review ? 'agent' : route
-      const mode = legacyData ? 'analytics' : params.get('view')
+      const name = legacyData || collection ? 'analytics' : legacyReport ? 'archive' : review ? 'agent' : route === 'calendar' ? 'distribution' : route
       const tab = legacyReport ? 'review' : params.get('tab')
-      if (legacyData || legacyReport) {
-        const target = legacyData ? 'view=analytics' : `work=${encodeURIComponent(workId)}&tab=review`
-        history.replaceState(null, '', `${location.pathname}${location.search}#archive?${target}`)
+      const analyticsView = mode === 'compare' ? 'compare' : mode === 'performance' || (legacyData && route !== 'archive' && !collection) ? 'performance' : 'overview'
+      if (legacyReport || legacyData || (collection && route !== 'analytics')) {
+        const target = legacyReport ? `archive?work=${encodeURIComponent(workId)}&tab=review` : collection ? 'analytics?collection=1' : analyticsView === 'overview' ? 'analytics' : `analytics?view=${analyticsView}`
+        history.replaceState(null, '', `${location.pathname}${location.search}#${target}`)
       }
       if (name === 'archive' && workId && !legacyData) {
-        updateDialog({ type: 'detail', workId, tab, reportId: params.get('report') })
+        updateDialog({ type: 'detail', workId, tab, reportId: params.get('report') || params.get('reportId') })
+      } else if (name === 'overview' && params.has('accounts')) {
+        updateDialog({type:'accounts', platform:params.get('accounts'), add:true})
+        history.replaceState(null, '', `${location.pathname}${location.search}#overview`)
       } else updateDialog(null)
-      setView(Object.hasOwn(views, name) ? name : 'overview')
-      setFilter({ ...(nextFilter.current || {}),
-        ...(name === 'archive' && ['analytics','compare'].includes(mode) && { view: mode }),
-        ...(name === 'overview' && params.get('collection') === '1' && { collection: '1' }),
+      setView(Object.hasOwn(sections, name) ? name : 'overview')
+      setFilter({ ...(nextFilter.current ?? (name === 'distribution' ? (route === 'calendar' && !publishFilter.current.view ? { scope:'all' } : publishFilter.current) : {})),
+        ...(name === 'distribution' && { view: route === 'calendar' || mode === 'calendar' ? 'calendar' : 'list' }),
+        ...(name === 'analytics' && { view: analyticsView }),
+        ...(collection && { collection: '1' }),
         ...(review && { bot: 'local-review', reviewView: route.endsWith('/chat') ? 'chat' : '', reviewWork: workId || '' }),
         ...(botChat && { bot, botChat: true, conversationWork: workId || '' }) })
       nextFilter.current = null
@@ -260,7 +258,7 @@ export default function Workbench() {
           if (!agentOnly || status.version === current.current?.agentVersion) return
         }
         if (!disposed && idle()) await refresh({ quiet: true })
-      } catch { if (!disposed && checkVersion) setRunning({}) }
+      } catch { if (!disposed && checkVersion) setRunning(null) }
       finally { busy = false }
     }
     const agentOnly = view === 'agent'
@@ -342,18 +340,24 @@ export default function Workbench() {
     if (!current.current?.works.some(work => work.id === workId)) return reportError('该作品已不在当前工作区。')
     updateDialog({ type: 'detail', workId, tab: 'review', reportId })
   }
-  const setArchiveFilter = useCallback(next => {
+  const setAnalyticsFilter = useCallback(next => {
     setFilter(next)
-    const hash = ['analytics', 'compare'].includes(next.view) ? `#archive?view=${next.view}` : '#archive'
+    const params = new URLSearchParams()
+    if (['performance','compare'].includes(next.view)) params.set('view', next.view)
+    if (next.collection === '1') params.set('collection','1')
+    const hash = `#analytics${params.size ? `?${params}` : ''}`
     if (location.hash !== hash) history.replaceState(null, '', `${location.pathname}${location.search}${hash}`)
   }, [])
+  useEffect(() => {
+    if (view === 'distribution') publishFilter.current = filter
+  }, [view, filter])
   const setAgentFilter = useCallback(next => {
     setFilter(next)
     const hash = next.bot === 'local-review' ? `${next.reviewWork || next.reviewView === 'chat' ? '#agent/review/chat' : '#agent/review'}${next.reviewWork ? `?work=${encodeURIComponent(next.reviewWork)}` : ''}` : next.botChat && next.bot ? `#agent?bot=${encodeURIComponent(next.bot)}${next.conversationWork ? `&work=${encodeURIComponent(next.conversationWork)}` : ''}` : '#agent'
     if (location.hash !== hash) history.replaceState(null, '', `${location.pathname}${location.search}${hash}`)
   }, [])
   function go(name, filters) {
-    if (name === 'review') { name = 'archive?view=analytics'; filters = { ...filters, view: 'analytics' } }
+    if (name === 'review') { name = 'analytics?view=performance'; filters = { ...filters, view: 'performance' } }
     if (name === 'agent/review/chat') filters = { ...filters, bot: 'local-review', reviewView: 'chat' }
     const hash = `${name}${name.startsWith('agent/review') && filters?.reviewWork ? `?work=${encodeURIComponent(filters.reviewWork)}` : ''}`
     if (location.hash === `#${hash}`) setFilter(filters)
@@ -387,9 +391,10 @@ export default function Workbench() {
       go('agent/review/chat', { reviewWork: data.reviewChat })
     }
     else if (data.reviewWork) openReport(data.reviewWork)
-    else if (data.work) setDialog({ type: 'detail', workId: data.work, edition: data.edition, tab: data.tab })
+    else if (data.work) setDialog({ type: 'detail', workId: data.work, edition: data.edition, tab: data.tab, draftId: data.draftId })
     else if (data.edit || 'openPlan' in data) setDialog({ type: 'plan', workId: data.edit, platformId: data.channel || data.defaultPlatform, returnDetail: dialog?.type === 'detail' })
     else if ('openReminders' in data) setDialog({ type: 'reminders' })
+    else if ('addAccount' in data) setDialog({ type: 'accounts', add:true })
     else if (data.manageAccounts) setDialog({ type: 'accounts', platform: data.manageAccounts })
     else if ('create' in data) setDialog({ type: 'work' })
     else if (data.choosePublish) setDialog({ type: 'publish', workId: data.choosePublish, edition: data.edition, platformId: data.channel })
@@ -407,6 +412,7 @@ export default function Workbench() {
     else if (data.agentRemove) await act(data.agentRemove, '/api/agent/tasks/remove', {})
     else if (data.goto) {
       const next = {}
+      if (data.gotoStage) next.stage = data.gotoStage
       if (data.gotoStatus) next.status = data.gotoStatus
       if (data.gotoPlatform) next.platform = data.gotoPlatform
       go(data.goto, next)
@@ -442,9 +448,16 @@ export default function Workbench() {
     finally { setSyncing(false) }
   }
   const count = Object.keys(running ?? {}).length
+  function openSetting(key) {
+    if (key === 'accounts') setDialog({ type: 'accounts' })
+    else if (key === 'storage') go('storage', {})
+    else if (key === 'collection') go('analytics?collection=1', {view:'overview', collection:'1'})
+    else setSettings(key)
+  }
+  const closeSettings = () => setSettings('')
   const Section = sections[view]
   return (
-    <CatalogContext.Provider value={catalog}>
+    <AdvancedBots.Provider value={advanced}><CatalogContext.Provider value={catalog}>
       <div onClick={click}>
         <div className="bgfx" aria-hidden="true" />
         <a className="skip" href="#main">跳到主要内容</a>
@@ -462,20 +475,17 @@ export default function Workbench() {
             </div>
             <nav className="nav-pills" aria-label="工作台导航">
               {Object.entries(views).map(([name, label]) => (
-                <a key={name} href={`#${name}`} data-view={name} aria-current={view === name ? 'page' : undefined}>
+                <a key={name} href={`#${name}`} data-view={name} aria-current={view === name || (view === 'drafts' && name === 'archive') ? 'page' : undefined}>
                   {label}
-                  {name === 'agent' && <span className="nav-badge" id="agent-badge" aria-label={`${count} 个会话执行中`} hidden={!count}>{count}</span>}
                 </a>
               ))}
             </nav>
             <div className="top-right">
-              <div className="lights" id="top-lights" aria-label="工作区状态">
-                <ServiceVersion preserveEditingFocus={preserveEditingFocus} disconnected={messages.disconnected} />
-                <span className={'light' + (catalog ? ' ok' : '')} id="light-works">
-                  {catalog ? `${catalog.works.length} 件作品 · ${new Set(catalog.works.map(w => w.series)).size} 系列` : '读取中'}
-                </span>
-              </div>
+              {messages.disconnected && <span role="alert" className="form-error">连接异常</span>}
               <div className="top-actions">
+                <button id="refresh" type="button" className="btn btn-pill" aria-label="同步作品" aria-busy={syncing} disabled={syncing} onMouseDown={preserveEditingFocus} onClick={syncManually}>
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 10a8.3 8.3 0 0 0-14-4L3 9m0-6v6h6m-5 5a8.3 8.3 0 0 0 14 4l3-3m0 6v-6h-6"/></svg>
+                </button>
                 <button id="reminders-btn" type="button" className="btn btn-pill reminders-trigger" data-open-reminders=""
                   disabled={!catalog} onMouseDown={preserveEditingFocus}
                   aria-haspopup="dialog" data-pending={pendingMessages > 0 || undefined}
@@ -483,27 +493,33 @@ export default function Workbench() {
                   <svg width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" fill="none" aria-hidden="true"><path d="M5.5 10a6.5 6.5 0 0 1 13 0c0 3.8 1.3 5.2 2 6.4a1 1 0 0 1-.9 1.5H4.4a1 1 0 0 1-.9-1.5c.7-1.2 2-2.6 2-6.4ZM10 21a3.3 3.3 0 0 0 4 0M12 2v1.5" /></svg>
                   {unreadChanges > 0 && <span className="nav-badge" aria-hidden="true">{unreadChanges}</span>}
                 </button>
-                <button id="refresh" className="btn btn-pill" disabled={syncing} onMouseDown={preserveEditingFocus} onClick={syncManually}>
-                  {syncing ? '同步中…' : '同步作品'}
-                </button>
-                <button id="new-plan" className="btn btn-primary" data-open-plan="" disabled={!catalog}>＋ 登记计划</button>
+                <SettingsMenu onSelect={openSetting} disabled={!catalog} running={count} />
               </div>
-              <Clock />
             </div>
           </header>
           <main id="main" tabIndex={-1}>
             <div id="content" className="content">
               {actionError && <p className="form-error" role="alert">{actionError}</p>}
               {catalog ? (
-                <Section runningSessions={running} catalog={catalog} filter={filter} setFilter={view === 'agent' ? setAgentFilter : view === 'archive' ? setArchiveFilter : setFilter} calendarMonth={calendarMonth}
+                <Section toggleAdvanced={toggleAdvanced} dialogOpen={!!dialog} runningSessions={running} catalog={catalog} filter={filter} setFilter={view === 'agent' ? setAgentFilter : view === 'analytics' ? setAnalyticsFilter : setFilter} calendarMonth={calendarMonth}
                   setCalendarMonth={setCalendarMonth} heroWorkId={heroWorkId} onHeroChange={setHero}
                   onReport={openReport} pendingAgentActions={pendingAgentActions} publicationSync={publicationSync} stickerSync={stickerSync} request={request} refresh={refresh} preserveEditingFocus={preserveEditingFocus} />
               ) : <p className="empty-state">{error || '正在读取工作区记录…'}</p>}
             </div>
           </main>
         </div>
-        {catalog && <Dialogs reviewEnabled={catalog.agentBots?.find(bot => bot.id === 'local-review')?.enabled !== false} dialog={dialog} setDialog={setDialog} refresh={refresh} actionError={actionError} reportError={reportError} request={request} messages={messages} />}
+        {catalog && <Dialogs archiveFilter={view === 'archive' ? filter : undefined} reviewEnabled={catalog.agentBots?.find(bot => bot.id === 'local-review')?.enabled !== false} dialog={dialog} setDialog={setDialog} refresh={refresh} actionError={actionError} reportError={reportError} request={request} messages={{ ...messages, running, openSession: id => { updateDialog(null); go('agent', {messageTask:{id}}) } }} />}
+        {settings === 'about' && <ServiceVersion disconnected={messages.disconnected} close={closeSettings} />}
+        {settings === 'ai' && <PreferencesDialog close={closeSettings} />}
+        {settings === 'advanced' && <Modal id="advanced" titleId="advanced-title" className="desk-settings-dialog" setDialog={closeSettings} aria-describedby={undefined}>
+          <DialogHeader id="advanced" titleId="advanced-title" title="高级功能" />
+          <div className="dialog-body desk-advanced">
+            <a href="#agent" onClick={closeSettings}>任务与会话{count > 0 && ` · ${count} 执行中`} ›</a>
+            <a href="#drafts" onClick={closeSettings}>全部创作稿 ›</a>
+            <label className="draft-mode"><input type="checkbox" checked={advanced} onChange={toggleAdvanced} />显示 Bot 操作</label>
+          </div>
+        </Modal>}
       </div>
-    </CatalogContext.Provider>
+    </CatalogContext.Provider></AdvancedBots.Provider>
   )
 }

@@ -10,7 +10,7 @@ url='https://editor.invalid/new/note-manager'
 editor="""<meta charset=utf-8><header class="account-name">验收账号</header>
 <div class="note-card" data-impression='{"noteTarget":{"value":{"noteId":"0123456789abcdef01234567"}}}'>
 <div class="note-card__cover"><div class="play">▶</div><div class="play_time_wrap"><div class="play_time">01:29</div></div></div>
-<span class="note-card__title">测试小票</span><div class="note-card__row--time"><div class="note-card__schedule">定时发布</div>
+<span class="note-card__tag">审核中</span><span class="note-card__title">测试小票</span><div class="note-card__row--time"><div class="note-card__schedule">定时发布</div>
 <div class="note-card__time">2099-12-21 00:00</div></div></div>"""
 draft=dict(work=dict(id='test',title='测试'),platform=dict(id='xhs',name='小红书',upload='https://editor.invalid/publish/publish?target=video'),materialKey='original',materials=dict(title='测试小票',body='第一段'),channel=dict(status='prepared',statusLabel='已备稿'),assets=[],watchEnabled=False)
 posts=[]
@@ -53,6 +53,8 @@ with ThreadingHTTPServer(('127.0.0.1',0),Fixture) as server,tempfile.TemporaryDi
    expect(panel.locator('[name=scheduledAt]')).to_have_value('2099-12-21T00:00',timeout=8000)
    expect(panel.locator('[name=reportedWorkId]')).to_have_value('0123456789abcdef01234567')
    expect(panel.locator('[name=account]')).to_have_value('验收账号')
+   expect(panel.locator('#read-feedback')).to_contain_text('审核中')
+   expect(panel.locator('[name=status]')).to_have_value('booked')
    assert home.evaluate('window.draftMarker')=='untouched'
    assert manager.url==url and home.url==draft['platform']['upload'] and not posts
   except Exception:

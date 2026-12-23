@@ -138,7 +138,7 @@ function indexWorks() {
     }
   }
   for (const row of projects.values()) {
-    if (invalidMapping && row.supported) row.reason = '工程映射格式或路径无效'
+    if (invalidMapping) row.reason = '工程映射格式或路径无效'
     if (row.workIds.some(id => duplicates.has(id))) row.reason = '作品编号重复'
     const channels = new Map()
     for (const id of row.workIds) {
@@ -207,6 +207,29 @@ const builds = pairWhiteboards({ root, rows: all, selected, videoOf: id => {
   const path = asset(byId.get(id)?.video)
   return path && local(path)
 } })
+// A purge requires a one-to-one, reproducible catalog identity. A media
+// reference or a title alone never grants ownership of its parent directory.
+function purgeScope(row) {
+  if (row.workIds.length !== 1 || row.versions.length !== 1 || !safe(row.relativePath)) return
+  const [id]=row.workIds, work=byId.get(id), path=row.relativePath
+  const colab=/^Google Colab Studio\/(\d+)-(.+)$/.exec(path)
+  const bundle=/^([^/]+)\/交付\/([^/]+)$/.exec(path)
+  if (colab) {
+    if (id!==`colab-${colab[1].padStart(2,'0')}` || work.title!==colab[2] || work.episode!==colab[1].padStart(2,'0')) return
+  } else if (!bundle || work.series!==bundle[1] || work.title!==bundle[2] ||
+    id!==`delivery-${digest(`${bundle[1]}/${bundle[2]}`).slice(0,20)}`) return
+  const overlaps = other => {
+    const a=other.toLowerCase(), b=path.toLowerCase()
+    return a===b || a.startsWith(b+'/') || b.startsWith(a+'/')
+  }
+  let reason=row.reason
+  if (!work.title?.trim() || row.versions[0].relativePath!==path || !Array.isArray(projectMappings) || explicit.has(path) ||
+    all.some(other => other!==row && (other.projectId===row.projectId || other.workIds.includes(id) ||
+      [other.relativePath,...other.versions.map(v=>v.relativePath)].some(overlaps)))) reason='目录归属重叠或关联多个作品'
+  if (colab && entries('Google Colab Studio').filter(e=>e.isDirectory() && Number(/^(\d+)-/.exec(e.name)?.[1])===Number(colab[1])).length!==1)
+    reason='同一期存在多个工程目录'
+  return {roots:[path],workId:id,reason}
+}
 const rows = all.filter(selected)
 for (const row of rows) {
   progress(`正在统计 ${row.relativePath}`)
@@ -221,6 +244,8 @@ for (const row of rows) {
         if (path !== row.relativePath) inventory(path, files, row, 'deliveryBytes')
       }
     }
+    const scope=purgeScope(row)
+    if (scope) row.purge=scope
     const layout = removalLayout(row, builds.get(row), entries, all)
     if (layout) row.removal=layout
     if (row.supported) {

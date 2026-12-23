@@ -175,7 +175,13 @@ def probe_files(cache):
 
 def serve():
     request = json.loads(sys.stdin.readline())
-    project, cache = paths(request['root'], request['relativePath'])
+    if request.get('purge') is True and request.get('cacheKind') == 'project':
+        from project_files import purge_layout, relative
+        name = relative(request['relativePath'])
+        purge_layout(name, dict(roots=request['roots'], workId=request['workIds'][0]))
+        project = Path(request['root']) / name
+    else:
+        project, cache = paths(request['root'], request['relativePath'])
     with ExitStack() as stack:
         if request.get('cacheKind') == 'project':
             monitors = []

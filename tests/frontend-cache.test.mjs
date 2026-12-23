@@ -67,3 +67,13 @@ test('defers cleanup while an older service without cache leases is running', as
   write(binding, JSON.stringify({ pid: process.pid, frontendCacheManaged: true }))
   assert.equal(await pruneFrontendCache(root, control, [], now), 1)
 })
+
+test('a stale checkout BUILD_ID cannot skip reading current frontend inputs', async t => {
+  const app = mkdtempSync(join(tmpdir(), 'desk-checkout-'))
+  t.after(() => rmSync(app, { recursive:true, force:true }))
+  mkdirSync(join(app,'.next'))
+  writeFileSync(join(app,'.next','BUILD_ID'),'previous')
+  writeFileSync(join(app,'package.json'),JSON.stringify({files:['ui/current.jsx'],dependencies:{}}))
+  const { ensureFrontend } = await import('../scripts/prepare-release.mjs')
+  await assert.rejects(ensureFrontend(app), e => e.code === 'ENOENT' && e.path === join(app,'ui/current.jsx'))
+})

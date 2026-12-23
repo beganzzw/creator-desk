@@ -1,7 +1,7 @@
 // Chrome serializes this function without its module scope. origin is the creator site's origin.
 export async function fillExtraFields({ origin, platform, account, title, fields }) {
   const routes = {
-    douyin: ['creator.douyin.com', /^\/creator-micro\/content\/(upload|publish)\/?$/],
+    douyin: ['creator.douyin.com', /^\/creator-micro\/content\/(upload|publish|post\/video)\/?$/],
     xhs: ['creator.xiaohongshu.com', /^\/publish\/publish\/?$/],
     channels: ['channels.weixin.qq.com', /^\/platform\/post\/create\/?$/],
     bilibili: ['member.bilibili.com', /^\/platform\/upload\/video\/frame\/?$/],
@@ -37,6 +37,29 @@ export async function fillExtraFields({ origin, platform, account, title, fields
       .map(clean).filter(Boolean).map(s => s.replace(/[：:*\s]+$/, ''))
   }
   const textInput = 'input:not([type]),input[type=text],textarea'
+  let verifiedAccount = ''
+  if (id === 'channels' && typeof self !== 'undefined' && self.location?.origin === origin && origin === `https://${routes.channels[0]}`) {
+    try {
+      const response = await fetch(`${origin}/cgi-bin/mmfinderassistant-bin/auth/auth_data`, {
+        method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
+        body: '{}', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(8000),
+      })
+      if (response.ok) {
+        const payload = await response.json()
+        const user = payload?.errCode === 0 ? payload.data?.finderUser : null
+        const nickname = clean(user?.nickname)
+        const uniqId = clean(user?.uniqId)
+        if (nickname && /^[A-Za-z0-9_-]{1,128}$/.test(uniqId)) verifiedAccount = nickname
+      }
+    } catch { /* verified below */ }
+  }
+  function editorRoots() {
+    const roots = [document]
+    if (id === 'channels') {
+      for (const app of find(document, 'wujie-app')) if (app.shadowRoot) roots.push(app.shadowRoot)
+    }
+    return roots
+  }
   function editor() {
     require(self === top && location.href === url && Object.hasOwn(routes, id) &&
       origin === location.origin && origin === `https://${routes[id][0]}` && routes[id][1].test(location.pathname), '无法核对编辑页')
@@ -45,18 +68,26 @@ export async function fillExtraFields({ origin, platform, account, title, fields
       require(q.get('action') === 'edit' && q.get('t') === 'media/appmsg_edit_v2' && q.get('isNew') === '1' &&
         !q.has('appmsgid') && !q.has('appmsg_id'), '无法核对新建页面')
     }
-    require(!find(document, 'dialog[open],[role=dialog][aria-modal=true],[role=alertdialog],.weui-desktop-dialog').length, '存在未处理的弹窗')
-    const accounts = find(document, '[data-current-account],[data-account-name],[data-account],.account-name,header .user-name,header .nickname,.creator-name,.weui-desktop-account__nickname')
+    const roots = editorRoots()
+    require(!roots.some(root => find(root, 'dialog[open],[role=dialog][aria-modal=true],[role=alertdialog],.weui-desktop-dialog').length), '存在未处理的弹窗')
+    const accounts = find(document, '[data-current-account],[data-account-name],[data-account],.account-name,header .user-name,header .nickname,.creator-name,.weui-desktop-account__nickname,.finder-nickname,.finder-ui-desktop-menu__footer .account-info .name')
       .filter(el => !el.closest('[contenteditable=true],article'))
-    require(clean(account) && accounts.length === 1 &&
-      clean(accounts[0].dataset.currentAccount || accounts[0].dataset.accountName || accounts[0].dataset.account || accounts[0].innerText) === clean(account), '无法唯一核对账号')
-    const titles = find(document, `${textInput},[contenteditable=true]`).filter(el => {
+    const domNames = [...new Set(accounts.map(el => clean(el.dataset.currentAccount || el.dataset.accountName || el.dataset.account || el.innerText)).filter(Boolean))]
+    if (id === 'channels' && typeof self !== 'undefined' && self.location?.origin === origin && origin === `https://${routes.channels[0]}`) {
+      require(clean(account) && verifiedAccount && verifiedAccount === clean(account) &&
+        (!domNames.length || (domNames.length === 1 && domNames[0] === verifiedAccount)), '无法唯一核对账号')
+    } else {
+      require(clean(account) && accounts.length === 1 && domNames.length === 1 && domNames[0] === clean(account), '无法唯一核对账号')
+    }
+    const titles = roots.flatMap(root => find(root, `${textInput},[contenteditable=true]`)).filter(el => {
+      if (id === 'channels' && el.matches('input[placeholder*="短标题"]')) return true
       const hints = labels(el)
       return !hints.some(s => names.shortTitle.test(s) || /短标题/.test(s)) &&
         hints.some(s => /^(?:标题|作品标题|视频标题|文章标题|title|js_title|请输入标题|填写标题会有更多赞哦|填写作品标题，为作品获得更多流量)$/i.test(s))
     })
     require(clean(title) && titles.length === 1 && clean(titles[0].isContentEditable ? titles[0].innerText : titles[0].value) === clean(title), '无法唯一核对作品标题')
-    const root = titles[0].closest('form,[data-editor-type],[role=tabpanel],ytcp-uploads-dialog')
+    const root = titles[0].closest('form,[data-editor-type],[role=tabpanel],ytcp-uploads-dialog') ||
+      (id === 'channels' ? titles[0].getRootNode() : null)
     require(root && !titles[0].matches(':disabled') && !titles[0].closest('[role=dialog],dialog'), '无法核对编辑区域')
     return { root, titleEl:titles[0] }
   }

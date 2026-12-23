@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { Cancel, DialogHeader, FormError, Modal } from './DialogParts'
-import { Cover, useDesk } from './shared'
+import { AdvancedBots, Cover, useDesk } from './shared'
 import { nonVideo } from './PlatformMaterial'
 
 // Keep wall-clock values in Beijing time, independent of the browser's zone.
@@ -74,12 +74,13 @@ export function SchedulePreview({ work, schedule, selected }) {
 }
 
 export function PublishSchedule({ schedule, busy, manual, onMethodChange }) {
+  const advanced = React.useContext(AdvancedBots)
   const { plan, update, hasStickers } = schedule
   return <div>
-    <div className="ps-spread ps-method"><h3>发布方式</h3><div className="ps-tabs" role="group" aria-label="发布方式">
+    {(advanced || !manual) && <div className="ps-spread ps-method"><h3>发布方式</h3><div className="ps-tabs" role="group" aria-label="发布方式">
       <button type="button" disabled={busy} aria-pressed={manual} onClick={event => onMethodChange(true, event.currentTarget.form)}>手动发布（Chrome 插件）</button>
       <button type="button" disabled={busy} aria-pressed={!manual} onClick={event => onMethodChange(false, event.currentTarget.form)}>发布 Bot</button>
-    </div></div>
+    </div></div>}
     <div className="ps-spread"><h3>发布时间</h3><div className="ps-tabs" role="group" aria-label="发布时间">
       <button type="button" disabled={busy} aria-pressed={!plan.timed} onClick={() => update({ timed: false })}>立即发布</button>
       <button type="button" disabled={busy || hasStickers} aria-pressed={plan.timed} onClick={() => update({ timed: true })}>定时发布</button>

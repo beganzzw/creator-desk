@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react'
 import { DialogHeader, FormError, Modal } from './DialogParts'
-import { Action } from './FormControls'
+import { Action, SelectControl } from './FormControls'
 import { Logo, StickerListingLink, todayBeijing, useDesk } from './shared'
 
-const filters = [['all', '全部'], ['pending', '待处理'], ['notice', '通知']]
+const retentionChoices = [['0', '永久'], ['7', '7 天'], ['30', '30 天'], ['90', '90 天']]
+const filters = [['all', '全部'], ['pending', '待处理'], ['running', '进行中'], ['notice', '通知']]
 const kinds = [['attention', '需要处理'], ['failure', '执行失败'], ['ready', '准备就绪'], ['published', '发布成功'], ['collection', '数据采集']]
 const permissionNames = { unsupported: '当前浏览器不支持', default: '未授权', denied: '已被浏览器阻止', granted: '已授权' }
 const newest = (a, b) => b.at.localeCompare(a.at)
@@ -49,6 +50,12 @@ function Preferences({ preferences, busy, run, back }) {
     if (await run('preferences', { preferences: draft })) back()
   }
   return <form className="mc-settings" onSubmit={save}>
+    <fieldset disabled={busy || asking}>
+      <div className="mc-option">已读消息保留期
+        <SelectControl menuClassName="retention-options" label="已读消息保留期" choices={retentionChoices} value={String(draft.retentionDays ?? 0)}
+          disabled={busy || asking} onValueChange={value => change('retentionDays', Number(value))} />
+      </div>
+    </fieldset>
     <fieldset disabled={busy || asking}>
       <legend>提醒方式</legend>
       {option('desktop', '桌面通知')}
@@ -146,13 +153,22 @@ function MessageGroup({ group, today, busy, read, openItem }) {
   </article>
 }
 
-export function MessageCenter({ data, close, run, openItem, error, busy }) {
+export function MessageCenter({ data, close, run, openItem, error, busy, running, openSession }) {
+  const { catalog, workById, publishTasks, platform } = useDesk()
+  const executing = Object.keys(running ?? {})
   const [filter, setFilter] = useState('all')
+  const [historyOpen, setHistoryOpen] = useState(false)
   const [settings, setSettings] = useState(false)
   const { groups = [], preferences, unreadCount = 0, pendingCount = 0 } = data ?? {}
-  const visible = groups.filter(group => filter === 'all' || Boolean(group.pending) === (filter === 'pending')).sort(newest)
+  const visible = groups.filter(group => filter === 'all' || (filter === 'pending' && group.pending) || (filter === 'notice' && !group.pending)).sort(newest)
   const active = visible.filter(group => group.pending || group.unread).sort((a,b)=>Number(b.pending)-Number(a.pending))
   const history = visible.filter(group => !group.pending && !group.unread)
+  const canClear = visible.some(group => !group.pending && group.events.some(event => !event.unread))
+  function clearRead() {
+    if (window.confirm('清空所有已读消息？未读消息和待处理事项将保留。此操作无法撤销。')) {
+      void run('clearRead', { confirmed: true })
+    }
+  }
   const [, tick] = useState(0)
   useEffect(() => {
     const timer=setInterval(()=>tick(v=>v+1),60000)
@@ -172,13 +188,30 @@ export function MessageCenter({ data, close, run, openItem, error, busy }) {
         <Action data-message-preferences="" disabled={!preferences || busy} onClick={() => setSettings(true)}>偏好设置</Action>
       </div>
       <div className="mc-filters" role="group" aria-label="消息筛选">
-        {filters.map(([key, label]) => <Action key={key} className="btn" data-message-filter={key} aria-pressed={filter === key} onClick={() => setFilter(key)}>{label}</Action>)}
+        {filters.map(([key, label]) => <Action key={key} className="btn" data-message-filter={key} aria-pressed={filter === key} onClick={() => { setFilter(key); setHistoryOpen(false) }}>{label}</Action>)}
       </div>
       <div className="mc-list" key={filter} aria-busy={!!busy}>
+        {filter === 'running' && <>
+          {executing.map(id => {
+            const task = publishTasks.find(row => row.id === id) ?? catalog.reviewSessions?.find(row => row.id === id)
+            const work = task && workById(task.workId)
+            return <article className="mc-group" key={id}><strong>{work?.title || '执行中的会话'}</strong>
+              {task?.platform && <span> · {platform(task.platform)?.name}</span>}
+              <Action onClick={() => openSession(id)}>查看任务</Action>
+            </article>
+          })}
+          {running == null ? <p className="mc-empty">会话状态未读取</p> : !executing.length && <p className="mc-empty">暂无执行中的会话</p>}
+          <a className="btn btn-pill" href="#agent" onClick={close}>任务与会话</a>
+        </>}
         {active.map(renderGroup)}
-        {history.length > 0 && <h3>历史消息 · {history.length} 组</h3>}
-        {history.map(renderGroup)}
-        {!visible.length && <p className="mc-empty">{!data ? (error ? '' : '加载中…') : filter === 'pending' ? '暂无待处理消息' : filter === 'notice' ? '暂无通知' : '暂无消息'}</p>}
+        {canClear && <div className="mc-history">
+          {history.length > 0 && <Action data-message-history="" aria-expanded={historyOpen} onClick={() => setHistoryOpen(!historyOpen)}>
+            历史消息 · {history.length} 组
+          </Action>}
+          <Action data-message-clear-read="" disabled={busy} onClick={clearRead}>清空已读消息</Action>
+        </div>}
+        {historyOpen && history.map(renderGroup)}
+        {filter !== 'running' && !visible.length && <p className="mc-empty">{!data ? (error ? '' : '加载中…') : filter === 'pending' ? '暂无待处理消息' : filter === 'notice' ? '暂无通知' : '暂无消息'}</p>}
       </div>
     </>}
   </Modal>

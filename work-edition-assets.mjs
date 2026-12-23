@@ -1,5 +1,17 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { extname, isAbsolute, relative, resolve } from 'node:path'
+
+
+export function contentHash(path, size) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW)
+  try {
+    const hash = createHash('sha256'), chunk = Buffer.allocUnsafe(1024 * 1024)
+    let offset = 0, read
+    while ((read = readSync(fd, chunk, 0, chunk.length, offset)) > 0) { hash.update(chunk.subarray(0, read)); offset += read }
+    return offset === Number(size) ? hash.digest('hex') : ''
+  } finally { closeSync(fd) }
+}
 
 export const materialLabels = { video: '成片', cover: '封面', copy: '文案' }
 const extensions = { video: ['.mp4'], cover: ['.png', '.jpg', '.jpeg', '.webp'], copy: ['.txt', '.md'] }

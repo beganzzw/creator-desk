@@ -229,3 +229,34 @@ test('空目录时各账号一览返回空列表与零汇总', () => {
   assert.equal(summary.liveChannels, 0)
   assert.equal(summary.coveredChannels, 0)
 })
+
+test('净增先找目标日，等距取较早日，周月容差分别为 1 和 3 天，今日不放宽', () => {
+  const data = [point('a',today,10),point('a','2026-12-02',5),point('a','2026-11-30',1),
+    point('a','2026-11-05',15),point('a','2026-12-06',3),point('a','2026-11-12',20)]
+  const report = followerReport(data, today)
+  assert.deepEqual(report.gains.map(g=>g.total),[null,9,-5])
+  assert.equal(report.gains[1].rows[0].start.date,'2026-11-30')
+  assert.equal(report.gains[2].approximate,true)
+  assert.deepEqual(accountOverview({works:[],followerSnapshots:data},today,report).rows[0].weekDelta,{value:9,approximate:true})
+  const exact = followerReport([...data,point('a','2026-12-01',10)],today)
+  assert.equal(exact.gains[1].total,0)
+  assert.equal(exact.gains[1].approximate,false)
+  const late = followerReport([data[0],data[1],point('a','2026-11-11',0)],today)
+  assert.deepEqual(late.gains.map(g=>g.total),[null,5,10])
+  const short = followerReport([data[0],data[4],data[5]],today)
+  assert.deepEqual(short.gains.map(g=>g.total),[null,null,null])
+  assert.equal(short.accounts[0].recorded.value,-10)
+})
+
+test('趋势仅沿用先前最多 14 天的值，跨月保留真零，缺少今天不计算净增', () => {
+  const data = [point('a','2026-11-08',9),point('b','2026-12-01',0),point('a',today,11)]
+  const report = followerReport(data,today)
+  assert.equal(report.trend[0].carried.total,9)
+  assert.equal(report.trend.find(d=>d.date==='2026-11-22').carried.total,9)
+  assert.equal(report.trend.find(d=>d.date==='2026-11-23').carried.total,null)
+  assert.equal(report.trend.at(-1).carried.total,0)
+  assert.equal(report.trend.at(-1).total,11)
+  assert.equal(report.accounts[1].days.size,1)
+  assert.equal(report.accounts[1].recorded,undefined)
+  assert.deepEqual(report.gains.map(g=>g.total),[null,null,2])
+})

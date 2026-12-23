@@ -359,9 +359,15 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
       const url = text(c.url), id = identifier(c.platformWorkId) || linkId(platform, url)
       const publishedAt = displayTime(c.publishedAt)
       const revision = digest([title, platformTitle, work.series, id, url, publishedAt, material.body])
+      // Keep the full revision for in-flight reads. A completed native binding
+      // survives a title-only edit, never a different edition, body, URL or time.
+      const bindingRevision = digest([work.series,id,url,publishedAt,material.body,c.submittedMaterialKey || c.materialKey || ''])
       const b = known.get(composite(work.id, platform))
+      const legacyRevision = digest([title,material.title,work.series,id,url,publishedAt,material.body])
+      const compatible = b?.bindingRevision ? b.bindingRevision === bindingRevision :
+        b?.revision === revision || b?.revision === legacyRevision
       const pinnedIdentity = accountIdentity && b && accountIdRow.get(basePlatform(platform), b.account)?.native_id === accountIdentity.nativeId
-      const bound = b?.revision === revision && (!account || account === b.account || account === b.sourceAccount || sameIdentity(accountIdentity, b.accountIdentity) || pinnedIdentity) ? b : null
+      const bound = b && compatible && (b.revision === revision || b.id && account) && (!account || account === b.account || account === b.sourceAccount || sameIdentity(accountIdentity, b.accountIdentity) || pinnedIdentity) ? b : null
       const names = new Set(bound ? [bound.account, bound.sourceAccount, ...(bound.sourceAccounts ?? []), ...(pinnedIdentity || sameIdentity(accountIdentity, bound.accountIdentity) ? [account] : [])] : [])
       const wrongLink = basePlatform(platform) === 'douyin' && linkId(platform, url) && (platform !== 'douyin' || c.contentType || work.channels.douyin__image_set) &&
         (new URL(url).pathname.startsWith('/note/') !== (contentKind(platform) === 'image_set'))
@@ -370,7 +376,7 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
         configuredAccount, ...(accountIdentity && { accountIdentity }), ...(bound?.sourceAccounts && { sourceAccounts: bound.sourceAccounts }), idConflict,
         boundAccount: bound?.account, conflict: Boolean((account && configuredAccount && account !== configuredAccount && !(names.has(account) && names.has(configuredAccount))) || idConflict),
         body: material.body, signature: platform === 'channels' ? signature(material.body) : '',
-        id: id || bound?.id || '', url: url || bound?.url || '', revision,
+        id: id || bound?.id || '', url: url || bound?.url || '', revision, bindingRevision,
         articles: basePlatform(platform) === 'wechat' ? [articleKey(url), articleKey(bound?.url)].filter(Boolean) : [] }]
     }))
   }
@@ -615,7 +621,7 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
         const identity = task.accountBinding && verifiedIdentity(platform, task.accountBinding)
         const attribution = task.accountBinding && task.sourceAccounts ? { sourceAccount: item.sourceAccount ?? item.account,
           sourceAccounts: task.sourceAccounts, accountIdentity: identity, ...(validAccount(reply.observedAccount) && { observedAccount: reply.observedAccount }) } : {}
-        const binding = { workId, platform, account, ...attribution, revision: item.revision, id: row.id || item.id, url: row.url || item.url }
+        const binding = { workId, platform, account, ...attribution, revision: item.revision, bindingRevision: item.bindingRevision, id: row.id || item.id, url: row.url || item.url }
         saveBinding.run(workId, platform, account, JSON.stringify(binding))
         report.matched++
         const { start, end } = trackingWindow(item)

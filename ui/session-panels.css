@@ -175,3 +175,16 @@
 .sp-spinner { flex:none; width:13px; height:13px; border:2px solid var(--sp-blue); border-right-color:transparent; border-radius:50%; animation:sp-rotate .8s linear infinite; }
 @keyframes sp-rotate { to { transform:rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .sp-spinner { animation:none; } }
+
+.sp-tidy { display:flex; align-items:center; gap:2px; padding:0 0 6px; border-bottom:1px solid var(--sp-line); flex-wrap:wrap; }
+.sp-tidy button { font:inherit; font-size:12px; color:var(--sp-muted); padding:5px 6px; border:0; background:transparent; border-radius:6px; cursor:pointer; }
+.sp-tidy button:first-child { margin-right:auto; font-weight:600; color:var(--sp-blue); }
+.sp-tidy button:hover:not(:disabled) { background:#e5efff; color:var(--sp-blue); }
+.sp-tidy button:disabled { opacity:.55; cursor:default; }
+.sp-tidy .sp-delete { color:#ad342b; }
+.sp-blank { text-align:center; color:var(--sp-muted); margin:24px 0; }
+.sp-pick { display:flex; align-items:center; gap:6px; padding-left:7px; cursor:pointer; }
+.sp-pick input { flex:none; accent-color:var(--sp-blue); width:16px; height:16px; }
+.sp-pick:has(:checked) { background:#e5efff; border-radius:7px; }
+.sp-pick .sp-task { flex:1; min-width:0; }
+@media(max-width:700px) { .sp-tidy button { min-height:40px; } }

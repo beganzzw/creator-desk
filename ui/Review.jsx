@@ -15,7 +15,7 @@ const interactionNames = new Set([
 ])
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 
-const week = 7 * 24 * 60 * 60 * 1000
+const dayMs = 24 * 60 * 60 * 1000
 const headlineMetrics = ['播放次数', '播放量', '播放总量', '观看次数', '观看数', '阅读人数', '阅读量', '累计发送', '累计下载']
 const releaseClock = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
@@ -493,6 +493,8 @@ export function Review({ filter = {}, setFilter }) {
   const rangeKey = active === 'stickers' ? 'stickerRange' : 'range'
   const range = filter[rangeKey] ?? (active === 'stickers' ? 'all' : '')
   const allTime = range === 'all'
+  const days = range === '30' ? 30 : 7
+  const duration = days * dayMs
   const [historyOpen, setHistoryOpen] = React.useState(false)
   const [selected, setSelected] = React.useState(null)
   function openAnalysis(row, opener, initialView = 'advice') {
@@ -513,18 +515,19 @@ export function Review({ filter = {}, setFilter }) {
   const matchesEdition = id => !edition || editionForPlatform(id) === edition
   const platformIds = [...new Set([...catalog.platforms.filter(p => !p.basePlatform).map(p => p.id), ...rows.map(row => row.platform)])].filter(matchesEdition)
   const now = Date.now()
-  // Recheck the window when an open page crosses a publication or seven-day boundary.
+  // Recheck the window when an open page crosses a publication or date-range boundary.
   React.useEffect(() => {
     if (allTime) return
-    const next = Math.min(...rows.flatMap(row => [row.time, row.time + week]).filter(time => time > now))
+    const next = Math.min(...rows.flatMap(row => [row.time, row.time + duration]).filter(time => time > now))
     if (Number.isFinite(next)) {
       const timer = setTimeout(tick, Math.min(Math.max(0, next - Date.now()), 2_147_483_647))
       return () => clearTimeout(timer)
     }
-  }, [rows, allTime, now])
-  const visible = rows.filter(row => matchesEdition(row.platform) && (!active || row.platform === active) && (allTime || (
-    (row.platform !== 'stickers' || active === 'stickers') && row.time <= now && row.time > now - week
-  )))
+  }, [rows, allTime, duration, now])
+  const visible = rows.filter(row => matchesEdition(row.platform) && (!active || row.platform === active) &&
+    (filter.coverage === 'pending' ? !row.snap : filter.coverage !== 'captured' || row.snap) && (allTime || (
+      (row.platform !== 'stickers' || active === 'stickers') && row.time <= now && row.time > now - duration
+    )))
   const selectedRow = selected && visible.find(row => pairKey(row) === selected.key)
   React.useLayoutEffect(() => {
     if (selected && !selectedRow) closeAnalysis()
@@ -534,7 +537,7 @@ export function Review({ filter = {}, setFilter }) {
   const history = snapshots.filter(snap => pairs.has(pairKey(snap)))
   const pending = visible.filter(row => !row.snap).length
   const histories = historyOpen && groupByWork(history.sort((a, b) => parseTime(b.capturedAt) - parseTime(a.capturedAt)))
-  const recentLabel = active === 'stickers' ? '上架未满 7 天' : '发布未满 7 天'
+  const recentLabel = n => `${active === 'stickers' ? '上架' : '发布'}未满 ${n} 天`
   return <>
     <div className="filters">
       <FilterSelect name="edition" label="按版本筛选" choices={editionChoices} filter={filter} setFilter={next => {
@@ -547,8 +550,10 @@ export function Review({ filter = {}, setFilter }) {
           {id ? platform(id)?.name ?? id : '全部平台'}
         </Action>)}
       </div>
-      <FilterSelect name={rangeKey} label="按发布时间筛选" choices={[['', recentLabel], ['all', '全部时间']]}
+      <FilterSelect name={rangeKey} label="按发布时间筛选" choices={[['', recentLabel(7)], ['30', recentLabel(30)], ['all', '全部时间']]}
         filter={{ ...filter, [rangeKey]: range }} setFilter={setFilter} />
+      <FilterSelect name="coverage" label="按采集状态筛选" choices={[[ '', '全部采集状态'], ['captured', '已采集'], ['pending', '待采集']]}
+        filter={filter} setFilter={setFilter} />
     </div>
     <section className="g4" aria-label="当前筛选的复盘统计">
       <Kpi label="作品数" value={groups.size} />
@@ -558,7 +563,7 @@ export function Review({ filter = {}, setFilter }) {
     </section>
     <div id="results">{visible.length ? active ? <ReviewMatrix key={`${active}/${range}`} platformId={active} rows={visible} adviceFor={adviceFor} onAnalyze={openAnalysis} /> :
       <WorkOverview key={range} groups={groups} adviceFor={adviceFor} onAnalyze={openAnalysis} /> :
-      <p className="empty-state">{platform(active)?.name ?? (active || '全部平台')} · {allTime ? '全部时间' : recentLabel}暂无作品记录。</p>}</div>
+      <p className="empty-state">{platform(active)?.name ?? (active || '全部平台')} · {allTime ? '全部时间' : recentLabel(days)}暂无作品记录。</p>}</div>
     {selectedRow && <AnalysisDialog key={selected.key} row={selectedRow} initialView={selected.initialView} opener={selected.opener} adviceFor={adviceFor} onClose={closeAnalysis} />}
     <details className="panel review-history" onToggle={event => {
       if (event.target === event.currentTarget) setHistoryOpen(event.currentTarget.open)

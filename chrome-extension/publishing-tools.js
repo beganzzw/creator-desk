@@ -1,6 +1,6 @@
 import { editorSite } from './manual.js'
-import { allowCreatorPage, hasCreatorPermission } from './creator-page.js'
-import { readPlatformResult } from './read-result.js'
+import { adaptable, allowCreatorPage, hasCreatorPermission } from './creator-page.js'
+import { readPlatformResult, managerRows, studioRows, studioResult } from './read-result.js'
 import { fillExtraFields } from './extra-fields.js'
 
 const byId = id => document.getElementById(id)
@@ -11,6 +11,8 @@ const account = () => receipt.elements.account.value
 
 export function publishingTools({ context, feedback, setStep, updateReceipt }) {
   let version = 0, preferenceKey = '', preferenceLoad, dirty = false, reading = false, detected = null
+  const touched = new Set()
+  let evidence = null
   const scope = () => {
     const { task, draft } = context()
     return task && draft?.work.series && account() ? `publishing:${JSON.stringify([task.origin, draft.work.series, task.platform, account()])}` : ''
@@ -49,7 +51,7 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
       await chrome.storage.session.set({[resultKey(task)]:tabId})
     }
   }
-  // Explicit XHS reads may open a task-owned list. Never navigate the editor or scan other tabs.
+  // Explicit video reads may open a task-owned list. Never navigate the editor or scan other tabs.
   async function resultTab(task, site, manager, valid) {
     const key = resultKey(task)
     const listKey = `manager:${key}`
@@ -57,15 +59,27 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
     const [tab] = await chrome.tabs.query({windowId:task.windowId, active:true})
     const url = tab?.url && new URL(tab.url)
     const owned = url?.origin === site.origin && (tab.id === task.tabId || tab.id === session[key])
-    const list = url?.origin === site.origin && /^\/new\/note-manager\/?$/.test(url.pathname)
+    const bili = site.id === 'bilibili'
+    const yt = site.id === 'youtube'
+    const channel = yt && url?.origin===site.origin && /^\/channel\/(UC[\w-]{22})(?:\/|$)/.exec(url.pathname)?.[1]
+    if (yt && (!channel || !(owned || tab.id===session[listKey]))) throw Error('请切回本次打开的 YouTube Studio 频道。')
+    const paths = {xhs:'/new/note-manager',bilibili:'/platform/upload-manager/article',douyin:'/creator-micro/content/manage',
+      channels:'/platform/post/list',kuaishou:'/article/manage/video',zhihu:`/creator/manage/creation/${site.contentType === 'article' ? 'article' : 'zvideo'}`}
+    const listPath = yt ? `/channel/${channel}/videos/${url.pathname.endsWith('/short')?'short':'upload'}` : paths[site.id]
+    const list = url?.origin === site.origin && url.pathname.replace(/\/$/,'') === listPath
     if (!manager) {
-      if (owned || (site.id === 'xhs' && list && tab.id === session[listKey])) return tab.id
+      if (owned || (list && tab.id === session[listKey])) return tab.id
       throw Error('请切回本次发布页或已填写的编辑页。')
     }
-    if (list && (owned || tab.id === session[listKey])) return tab.id
-    if (owned && /^\/publish[/-](success|result)\/?$/.test(url.pathname)) return tab.id
+    if (list && (owned || tab.id === session[listKey])) {
+      if (!yt) return tab.id
+      const [frame] = await chrome.scripting.executeScript({target:{tabId:tab.id},
+        func:()=>[...document.querySelectorAll('ytcp-uploads-dialog')].some(n=>n.getClientRects().length && n.checkVisibility())})
+      if (!frame?.result && !url.searchParams.has('d')) return tab.id
+    }
+    if (!bili && owned && (/\/(?:publish|upload|post|submit|article)[/-](success|result)\/?$/.test(url.pathname) || site.id==='channels' && url.pathname==='/micro/content/post/list')) return tab.id
     if (!valid()) return
-    const opened = await chrome.tabs.create({windowId:task.windowId, active:true, url:site.origin + '/new/note-manager'})
+    const opened = await chrome.tabs.create({windowId:task.windowId, active:true, url:site.origin + listPath})
     await chrome.storage.session.set({[listKey]:opened.id})
     for (let i=0; i<40 && valid(); i++) {
       await new Promise(resolve => setTimeout(resolve,300))
@@ -73,18 +87,19 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
       if (!current.active || current.windowId !== task.windowId) throw Error('已切换页面，停止读取。')
       if (!current.url || current.status !== 'complete') continue
       const page = new URL(current.url)
-      if (page.origin !== site.origin) throw Error('小红书页面已变化，停止读取。')
-      if (page.pathname === '/login') throw Error('请登录小红书创作服务平台后重新读取。')
-      if (/^\/new\/note-manager\/?$/.test(page.pathname)) return opened.id
+      if (page.origin !== site.origin) throw Error(`${site.name}页面已变化，停止读取。`)
+      if (/^\/(login|signin|passport)(\/|$)/.test(page.pathname)) throw Error(`请登录${site.name}后重新读取。`)
+      if (page.pathname.replace(/\/$/,'') === listPath) return opened.id
     }
-    throw Error('笔记管理页未加载完成，请稍后重新读取。')
+    throw Error('作品管理页未加载完成，请稍后重新读取。')
   }
   async function supplement(task, draft, tabId, signal, explicit = false) {
     await preferenceLoad
     if (signal.aborted || task !== context().task) return
     const fields = Object.fromEntries([...new FormData(settings)].map(([key,value]) => [key, value.trim()]))
     const configured = Object.values(fields).some(Boolean)
-    if (byId('opt-topics').checked) fields.topics = draft.materials.topics || ''
+    const isVideo = !draft.contentType || draft.contentType === 'video'
+    if (byId('opt-topics').checked && !(isVideo && adaptable[draft.platform.id]?.topicsInBody)) fields.topics = draft.materials.topics || ''
     if (!configured && !explicit && (!fields.topics || !account())) return
     const step = document.querySelector('[data-step=extra]')
     step.hidden = false
@@ -103,13 +118,21 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
   }
 
   // Never send a receipt automatically. A manual edit takes precedence over late DOM reads.
-  const edited = () => { dirty = true; version++ }
+  const edited = event => {
+    if (!event.target.name) return
+    touched.add(event.target.name)
+    evidence = null
+    feedback('read-feedback','')
+    dirty = true
+    version++
+  }
   receipt.addEventListener('input', edited)
   receipt.addEventListener('change', edited)
   function reset() {
     version++
     dirty = false
-    detected = null
+    touched.clear()
+    evidence = detected = null
     preferenceKey = ''
     settings.reset()
     byId('remember').disabled = true
@@ -119,7 +142,7 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
     feedback('extra-feedback','')
     feedback('read-feedback','')
     byId('receipt').querySelector('details').open = false
-    byId('read-result').hidden = !context().task?.startedAt || !['wechat','xhs','channels','douyin','bilibili'].includes(context().draft?.platform.id)
+    byId('read-result').hidden = !context().task?.startedAt || !['wechat','xhs','channels','douyin','bilibili','youtube','zhihu','kuaishou'].includes(context().draft?.platform.id)
   }
   async function read(explicit) {
     const {task, draft, ready, choices, busy} = context()
@@ -134,33 +157,70 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
     const button = byId('read-result')
     reading = button.disabled = true
     try {
+      if (explicit) evidence = null
       const site = editorSite(draft)
+      const kind = draft.contentType || 'video'
+      if (site.id === 'zhihu' && kind === 'article') site.origin = 'https://www.zhihu.com'
+      if (site.id === 'zhihu' && !['article','video'].includes(kind) || site.id === 'kuaishou' && kind !== 'video') throw Error(`${site.name}暂不支持读取此作品类型。`)
       if (explicit) await allowCreatorPage(site)
       else if (!await hasCreatorPermission(site)) return
       const wxHome = explicit && site.id === 'wechat' && ['video','image_set'].includes(draft.contentType || 'video')
-      const lookupToday = wxHome && !draft.scheduledAt
-      const manager = explicit && site.id === 'xhs' && (draft.contentType || 'video') === 'video'
-      if ((site.id === 'xhs' || wxHome) && task.materialKey && draft.materialKey !== task.materialKey) throw Error('工作台备稿已变化，请从工作台重新打开这期作品，只读取结果。')
+      const bili = explicit && site.id === 'bilibili' && (draft.contentType || 'video') === 'video'
+      const yt = site.id === 'youtube' && (draft.contentType || 'video') === 'video'
+      const domestic = ['zhihu','kuaishou','douyin','channels'].includes(site.id)
+      const lookupToday = explicit && (wxHome || bili || yt || domestic) && !draft.scheduledAt
+      const lookupHistory = lookupToday && site.id === 'douyin' && !task.scheduledAt
+      const manager = explicit && (domestic || bili || yt || site.id === 'xhs' && kind === 'video')
+      if (task.materialKey && draft.materialKey !== task.materialKey) throw Error('工作台备稿已变化，请从工作台重新打开这期作品，只读取结果。')
       if (manager) feedback('read-feedback','')
       const tabId = await resultTab(task, site, manager, valid)
       if (!valid()) return
-      const args = {origin:site.origin,platform:site.id,contentType:draft.contentType || 'video',title:draft.materials.title,
+      const args = {origin:site.origin,platform:site.id,contentType:draft.contentType || 'video',title:draft.materials.title, body:draft.materials.body || '', topics:draft.materials.topics || '',
         account:account(),accounts:choices,scheduledAt:draft.scheduledAt || '',startedAt:task.startedAt}
-      let result
+      let result, documentId
       for (let i=0; ; i++) {
-        const [frame] = await chrome.scripting.executeScript({target:{tabId},func:readPlatformResult,args:[{...args, explain:manager || wxHome, lookupToday}]})
+        const target=documentId ? {tabId,documentIds:[documentId]} : {tabId}
+        let projections = null
+        if (domestic && site.id !== 'zhihu') {
+          let projection
+          try {
+            [projection] = await chrome.scripting.executeScript({target,world:'MAIN',func:managerRows})
+          } catch (error) {
+            // A newly opened manager can briefly have an uncommitted main frame.
+            if (!manager || documentId || i >= 3 || !/Frame with ID 0 is showing error page/.test(error.message)) throw error
+            await new Promise(resolve => setTimeout(resolve,400))
+            const tab = await chrome.tabs.get(tabId)
+            if (!valid() || !tab.active || tab.windowId !== task.windowId || new URL(tab.url).origin !== site.origin) throw error
+            continue
+          }
+          if (!valid() || !projection?.documentId) return
+          target.documentIds = [projection.documentId]
+          projections = projection.result
+        }
+        const [frame] = await chrome.scripting.executeScript(yt ? {target,world:'MAIN',func:studioRows} :
+          {target,func:readPlatformResult,args:[{...args, explain:explicit, lookupToday, lookupHistory, projections}]})
         if (!valid()) return
         result = frame?.result
-        if (!manager) break
+        documentId = frame?.documentId
         const [active] = await chrome.tabs.query({windowId:task.windowId, active:true})
         if (!valid()) return
         if (active?.id !== tabId) throw Error('已切换页面，停止读取。')
-        if (result?.status || i >= 8) break
+        if (yt) {
+          const url = new URL(active.url)
+          if (url.origin!==site.origin || !frame?.documentId) throw Error('Studio 页面已变化。')
+          documentId=frame.documentId
+          result=studioResult(result,{...args,lookupToday},url.pathname)
+          if (!explicit || result || i>=35) break
+        }
+        if (!yt && (!manager || result?.status || bili && result?.reason || i >= 8)) break
         await new Promise(resolve => setTimeout(resolve,400))
         if (!valid()) return
       }
       if (wxHome && !result) throw Error('请在本次公众号页面打开首页，核对定时发表或近期发表记录。')
-      if ((manager || wxHome) && result?.reason) throw Error(result.reason)
+      if (result?.reason) throw Error(result.reason)
+      if (domestic && !result) throw Error(`${site.name}无法核对作品，请检查登录状态、草稿或编辑窗口。`)
+      if (yt && !result) throw Error('未读到 YouTube 频道内容，请等待列表加载后重试。')
+      if (bili && !result) throw Error('B站视频管理页未找到可核对的稿件。')
       if (manager && !result) throw Error('未确认笔记的状态、类型、时间或作品 ID，请核对笔记管理。')
       if (!result || !choices.includes(result.account) || (account() && account() !== result.account)) throw Error('未找到账号、标题和时间一致的唯一结果，可手动登记。')
       if (['failed','draft'].includes(result.status)) {
@@ -173,26 +233,34 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
         const at = result.scheduledAt
         const time = Date.parse(at + ':00+08:00')
         if (!/^20\d\d-\d\d-\d\dT\d\d:\d\d$/.test(at) || !(time > Date.now()) || new Date(time + 28800000).toISOString().slice(0,16) !== at ||
-            (args.scheduledAt ? at !== args.scheduledAt : site.id !== 'xhs' && !wxHome) ||
+            (args.scheduledAt ? at !== args.scheduledAt : !domestic && site.id !== 'xhs' && !wxHome && !bili && !yt) ||
+            (bili && !/^BV[\da-zA-Z]{10}$/.test(result.platformWorkId)) ||
             (site.id === 'xhs' && !/^[a-f\d]{24}$/i.test(result.platformWorkId))) throw Error('预约时间或作品身份与本次设置不符。')
       }
       if (!booked) {
         const time = Date.parse(result.submittedAt+':00+08:00')
-        const sameDay = lookupToday && result.status === 'published' && /^\d+:\d+$/.test(result.platformWorkId) &&
+        const sameDay = lookupToday && (domestic ? !!result.platformWorkId : (yt ? /^[\w-]{11}$/ : bili ? /^BV[\da-zA-Z]{10}$/ : /^\d+:\d+$/).test(result.platformWorkId)) &&
           result.submittedAt.slice(0,10) === new Date(Date.now()+28800000).toISOString().slice(0,10)
-        if (!Number.isFinite(time) || (!sameDay && time < Math.floor(task.startedAt/60000)*60000) || time > Date.now() || (args.scheduledAt && result.submittedAt < args.scheduledAt)) throw Error('平台时间不在本次发布范围内。')
+        const historical = lookupHistory && result.historical === true && result.status === 'published' &&
+          /^[1-9]\d{15,19}$/.test(result.platformWorkId) && !result.scheduledAt &&
+          result.url === `https://www.douyin.com/${kind === 'video' ? 'video' : 'note'}/${result.platformWorkId}`
+        if (historical && [draft.channel?.platformWorkId,draft.channel?.reportedWorkId].some(id => id && id !== result.platformWorkId)) throw Error('历史作品 ID 与原登记不一致。')
+        if (!Number.isFinite(time) || (!sameDay && !historical && time < Math.floor(task.startedAt/60000)*60000) || time > Date.now() || (args.scheduledAt && result.submittedAt < args.scheduledAt)) throw Error('平台时间不在本次发布范围内。')
       }
       const values = {status:result.status, submittedAt:booked ? '' : result.submittedAt, url:booked ? '' : result.url || '', reportedWorkId:result.platformWorkId || ''}
       if (detected && (detected.platformWorkId !== result.platformWorkId || detected.account !== result.account || detected.scheduledAt !== result.scheduledAt)) throw Error('平台作品、账号或预约时间已变化，请核对原发布记录。')
-      if ((dirty || booked) && Object.entries(values).some(([k,v]) => receipt.elements[k].value && receipt.elements[k].value !== v)) throw Error('读取结果与手填内容不同，已保留手填内容。')
+      if (Object.entries(values).some(([k,v]) => (touched.has(k) || !detected && receipt.elements[k].value) && receipt.elements[k].value !== v)) throw Error('读取结果与手填内容不同，已保留手填内容。')
       receipt.elements.account.value = result.account
       for (const [k,v] of Object.entries(values)) receipt.elements[k].value = v
-      detected = result
-      dirty = false
+      if (result.reviewing) result.reviewStatus = 'reviewing'
+      evidence = detected = result
+      dirty = touched.size > 0
       updateReceipt()
       preferences()
       byId('receipt').querySelector('details').open = true
-      feedback('read-feedback','')
+      const review = {reviewing:'审核中',approved:'审核通过'}[result.reviewStatus]
+      const state = booked ? '定时发布' : result.status === 'published' ? '已发布' : '已提交'
+      feedback('read-feedback',[site.name,result.historical && '历史作品',result.platformTitle,result.uploadStatus === 'uploaded' && '已上传',review,`${state} ${(result.scheduledAt || result.submittedAt).replace('T',' ')}`].filter(Boolean).join(' · '))
     } catch (error) {
       if (explicit && valid()) feedback('read-feedback', error.message, 'error')
     } finally { reading = button.disabled = false }
@@ -202,12 +270,13 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
   function accountChanged() {
     version++
     if (detected && account() !== detected.account) {
-      for (const key of ['status','submittedAt','url','reportedWorkId']) receipt.elements[key].value = ''
-      detected = null
-      dirty = false
+      for (const key of ['status','submittedAt','url','reportedWorkId']) if (!touched.has(key)) receipt.elements[key].value = ''
+      evidence = detected = null
+      feedback('read-feedback','')
+      dirty = touched.size > 0
       updateReceipt()
     }
     preferences()
   }
-  return { supplement, preferences, reset, accountChanged, rememberEditor, get detected() { return detected } }
+  return { supplement, preferences, reset, accountChanged, rememberEditor, get evidence() { return evidence }, get detected() { return detected } }
 }

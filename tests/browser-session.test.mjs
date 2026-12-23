@@ -38,7 +38,7 @@ function browserPage(platform, options = {}) {
           assert.equal(opts.redirect, 'error')
           assert.equal(opts.cache, 'no-store')
           if (options.fetchError) throw options.fetchError
-          return { ok: (options.status ?? 200) === 200, status: options.status ?? 200, json: async () => options.api ?? body() }
+          return { ok: (options.status ?? 200) === 200, status: options.status ?? 200, text: async () => options.settings, json: async () => options.api ?? body() }
         },
       }, { timeout: 1000 })
     },
@@ -176,12 +176,12 @@ test('YouTube requires both a channel route and an entity name; nickname alone i
 })
 
 test('Channels ID and nickname must be read from the same unambiguous account container', async () => {
-  const id = element('视频号ID:\nsphzr8gZj2iYCFO')
+  const id = element('视频号ID:\nsphDemo12345678')
   const parent = { querySelectorAll: () => [id] }
   const name = element('视频号名字', { closest: () => parent })
   const nodes = { '.finder-info-container h2.finder-nickname': [name] }
   const result = await inspectAccount(browserPage('channels', { nodes }), 'channels')
-  assert.deepEqual(result, { nativeType: 'channels.finder', nativeId: 'sphzr8gZj2iYCFO', name: '视频号名字' })
+  assert.deepEqual(result, { nativeType: 'channels.finder', nativeId: 'sphDemo12345678', name: '视频号名字' })
   id.innerText = '视频号ID:'
   assert.deepEqual(await inspectAccount(browserPage('channels', { nodes }), 'channels'), { error: 'account_unverified' })
 })
@@ -707,6 +707,91 @@ test('bridge uses structured arguments, env binary, a 70 second bound and strips
   assert.doesNotMatch(JSON.stringify(result), /SECRET|token/)
 })
 
+test('login always hands off a fresh official entry, even when already signed in', async t => {
+  const f = fixture({ profiles: [{ id: profileId, name: '指定环境', isDefault: false }] })
+  bridgeFixture(t, async ({ callback, job }) => callback(null, marker(await main(job, f.runtime))))
+  for (const taskSpaceId of [100, 101]) {
+    assert.deepEqual(await readBrowserSession(input({ action: 'login' })), {
+      status: 'awaiting_login', reason: 'login_required', profileId, taskSpaceId, pageLabel: 'p1',
+    })
+    assert.deepEqual(f.pages.at(-1).calls, [['goto', accountEntries.douyin, { timeout: 15000 }]])
+    assert.deepEqual(events(f, 'taskSpace').at(-1)[2], { profileId })
+    assert.equal(f.metadata.get(taskSpaceId).ownership, 'agentDelegatedToUser')
+  }
+  assert.equal(events(f, 'finish').length, 0)
+})
+
+test('check reads current identity and repeated signed-out checks never hand off or touch the login space', async t => {
+  const page = { api: body('123', '新名字') }
+  const f = fixture({ page, original: { id: 7, profileId, ownership: 'agentDelegatedToUser' } })
+  bridgeFixture(t, async ({ callback, job }) => callback(null, marker(await main(job, f.runtime))))
+  const check = () => readBrowserSession(input({ action: 'check' }))
+  assert.deepEqual(await check(), { status: 'ok', profileId, identity: { ...identity, nativeId: '123', name: '新名字' } })
+  page.status = 401
+  for (let i = 0; i < 2; i++) assert.deepEqual(await check(), { status: 'error', profileId, reason: 'login_required' })
+  assert.deepEqual(events(f, 'finish'), [100, 101, 102].map(id => ['finish', id, { keep: [] }]))
+  assert.deepEqual([...f.metadata.keys()], [7])
+  assert.deepEqual(f.pages[0].calls, [])
+  for (const name of ['handOff', 'takeOver', 'claim']) assert.equal(events(f, name).length, 0)
+})
+
+test('login and check reject extra parameters before launch and before runtime access', async t => {
+  const calls = bridgeFixture(t, ({ callback }) => callback(null, ''))
+  const f = fixture()
+  for (const action of ['login', 'check']) {
+    for (const extra of [{ taskSpaceId: 7 }, { pageLabel: 'p1' }, { url: 'https://example.org/' },
+      { expected: identity }, { resume: false }, { taskId: 'old' }, { videoId: knownVideoId }, { platform: ['douyin'] }]) {
+      const job = input({ action, ...extra })
+      const error = { status: 'error', profileId, reason: 'invalid_input' }
+      assert.deepEqual(await readBrowserSession(job), error)
+      assert.deepEqual(await main(job, f.runtime), error)
+    }
+  }
+  assert.deepEqual(calls, [])
+  assert.deepEqual(f.calls, [])
+})
+
+test('login and check require an available profile and a verified new space', async () => {
+  for (const action of ['login', 'check']) {
+    for (const [options, reason] of [
+      [{ profiles: [] }, 'profile_unavailable'],
+      [{ createdProfile: 'other' }, 'task_space_profile_mismatch'],
+      [{ original: { id: 100, profileId } }, 'task_space_required'],
+    ]) {
+      const f = fixture(options)
+      assert.deepEqual(await main(input({ action }), f.runtime), { status: 'error', profileId, reason })
+      for (const name of ['pages', 'handOff', 'finish']) assert.equal(events(f, name).length, 0)
+    }
+  }
+})
+
+test('failed login handoff and failed checks dispose their space and report cleanup errors', async () => {
+  for (const [action, options, reason] of [
+    ['login', { handoffError: true }, 'login_handoff_failed'],
+    ['check', { page: { status: 403 } }, 'permission_denied'],
+    ['check', { cleanupError: true }, 'cleanup_failed'],
+  ]) {
+    const f = fixture(options)
+    assert.deepEqual(await main(input({ action }), f.runtime), { status: 'error', profileId, reason })
+    assert.deepEqual(events(f, 'finish'), [['finish', 100, { keep: [] }]])
+  }
+})
+
+test('bridge rejects mixed login and check responses', async t => {
+  const coordinates = { taskSpaceId: 100, pageLabel: 'p1' }
+  let response
+  bridgeFixture(t, ({ callback }) => callback(null, marker({ profileId, ...response })))
+  for (const [action, value] of [
+    ['login', { status: 'ok', identity }],
+    ['login', { status: 'error', reason: 'login_required', ...coordinates }],
+    ['check', { status: 'awaiting_login', reason: 'login_required', ...coordinates }],
+    ['check', { status: 'ok', identity, ...coordinates }],
+  ]) {
+    response = value
+    assert.equal((await readBrowserSession(input({ action }))).reason, 'unverified_result')
+  }
+})
+
 test('bridge profile listing uses no implicit inspect and filters profile fields', async t => {
   const calls = bridgeFixture(t, ({ callback }) => callback(null, marker({ profiles: [{ id: profileId, name: '合成环境', isDefault: true, token: 'SECRET' }] }), ''))
   assert.deepEqual(await readBrowserProfiles(), { profiles: [{ id: profileId, name: '合成环境', isDefault: true }] })
@@ -861,4 +946,20 @@ test('launch returns the original killable child and delivers one sanitized resu
   invocations[1].callback(null, marker({ status: 'ok', profileId, identity }), '')
   assert.equal(called, 2)
   assert.deepEqual(observed, { status: 'ok', profileId, identity })
+})
+test('WeChat settings fallback verifies the original ID against this same UIN without exposing credentials', async () => {
+  const url = 'https://mp.weixin.qq.com/cgi-bin/home'
+  const href = 'https://mp.weixin.qq.com/cgi-bin/settingpage?action=index&t=setting/index&token=PRIVATE'
+  const wx = { uin: '123', data: { uin: 123, nick_name: '公众号名字', user_name: '自定义帐号' } }
+  for (const [link, settings, ok] of [
+    [href, `uin:"123", original_username:'gh_abc'`, true],
+    [href, `uin:"456", original_username:'gh_abc'`, false],
+    [href, `uin:"123", original_username:'gh_abc',original_username:'gh_other'`, false],
+    [href.replace('mp.weixin.qq.com','example.org'), `uin:"123", original_username:'gh_abc'`, false],
+  ]) {
+    const nodes = { '.mp_account_box .acount_box-nickname':[element('公众号名字')], 'a[href*="/cgi-bin/settingpage"]':[element('设置',{href:link})] }
+    const page=browserPage('wechat',{url, nodes, window:{wx},settings})
+    assert.deepEqual(await inspectAccount(page,'wechat'),ok ? { name:'公众号名字',nativeId:'gh_abc',nativeType:'wechat.original' } : {error:'account_unverified'})
+    if (link !== href) assert.equal(page.calls.some(r => r[0]==='fetch'),false)
+  }
 })

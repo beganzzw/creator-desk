@@ -22,9 +22,9 @@ function fixture(t, works, savedState, options = {}) {
   const supplementalJobs = []
   const pending = new Map()
   let time = startTime
-  function connect() {
+  function connect(allowStartup = options.allowStartup) {
     const db = new DatabaseSync(join(dir, 'test.sqlite'))
-    const service = createTrafficSync({ db, now: () => time, catalog: () => ({ data }), accountBinding: options.accountBinding, probe(job) {
+    const service = createTrafficSync({ db, allowStartup, now: () => time, catalog: () => ({ data }), accountBinding: options.accountBinding, probe(job) {
       if (job.mode === 'followers') {
         supplementalJobs.push(job)
         return Promise.resolve({ status: 'ok', platform: job.platform, account: job.account, rows: [], complete: true,
@@ -765,6 +765,136 @@ test('paused and failed entries allow later reads, and reopening resumes only th
   assert.equal(f.jobs.length, 5)
 })
 
+test('full startup refreshes old and undated works and same-day followers once per service, independently of scheduled tracking', async t => {
+  const f = fixture(t, [work('old', 'xhs', { publishedAt: '2025-01-01' }), work('undated', 'xhs', { publishedAt: null }),
+    work('draft', 'douyin', { status: 'draft', account: 'other' })], undefined, { allowStartup: true })
+  const { service } = f
+  assert.equal(service.state().startupSync, true)
+  service.request({action:'settings',strategy:'full'})
+  service.start()
+  service.start()
+  const { batch, autoTrack } = service.state()
+  assert.equal(autoTrack, false)
+  assert.equal(batch.startup, true)
+  assert.equal(batch.automatic, true)
+  assert.equal(batch.entries.length, 2)
+  assert.deepEqual(f.jobs[0].works.map(w => w.workId), ['old', 'undated'])
+  await f.ok([row('1', 'old'), row('2', 'undated')])
+  assert.deepEqual(service.mergeSnapshots(f.data).map(s => s.workId).sort(), ['old', 'undated'])
+  assert.equal(service.state().batch.status, 'done')
+  service.start()
+  assert.equal(f.jobs.length, 1)
+  service.stop()
+  service.start()
+  assert.equal(f.jobs.length, 1)
+  f.advance(1)
+  const next = f.connect()
+  next.start()
+  await f.ok([row('1', 'old'), row('2', 'undated')])
+  assert.notEqual(next.state().batch.id, batch.id)
+  assert.equal(next.mergeSnapshots(f.data).length, 4)
+  assert.equal(f.jobs.length, 2)
+  assert.deepEqual(f.supplementalJobs.map(j => j.account), ['other', 'other'])
+  for (const job of [...f.jobs, ...f.supplementalJobs]) {
+    assert.equal(job.interactive, false)
+    assert.equal(job.collectFollowers, true)
+  }
+  next.request({ action: 'settings', autoTrack: true })
+  next.request({ action: 'start', startup: true, mode: 'works' }, true)
+  assert.equal(f.jobs.length, 2)
+  assert.equal(f.supplementalJobs.length, 2)
+})
+
+test('startup logs a catalog failure once and leaves the scheduler and database usable', async t => {
+  const db = new DatabaseSync(':memory:')
+  const log = t.mock.method(console, 'error', () => {})
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  let reads = 0, jobs = 0
+  const service = createTrafficSync({ db, allowStartup: true, now: () => startTime,
+    catalog() {
+      if (++reads === 1) throw Error('catalog unavailable')
+      return { data: { works: [work('a', 'xhs')] } }
+    },
+    async probe(job) {
+      jobs++
+      return { status: 'ok', platform: job.platform, account: job.account, complete: true, rows: [] }
+    } })
+  t.after(() => { service.stop(); db.close() })
+  assert.doesNotThrow(() => service.start())
+  service.start()
+  assert.equal(reads, 1)
+  assert.deepEqual(log.mock.calls.map(c => c.arguments), [['流量启动同步失败', 'catalog unavailable']])
+  assert.equal(service.request({ action: 'settings', autoTrack: true }).batch, null)
+  t.mock.timers.tick(60_000)
+  await setImmediate()
+  assert.equal(jobs, 1)
+  assert.equal(service.state().batch.startup, undefined)
+  assert.equal(service.state().status, 'done')
+})
+
+test('startup requires host opt-in and independently persisted settings, including legacy state', t => {
+  const f = fixture(t, [work('a', 'xhs')], { status: 'idle', autoTrack: true, version: 'legacy' })
+  const s = f.service
+  s.start()
+  assert.equal(s.state().startupSync, true)
+  assert.equal(s.state().version, 'legacy')
+  assert.equal(s.request({ action: 'settings', startupSync: false }).autoTrack, true)
+  assert.equal(s.request({ action: 'settings', autoTrack: false }).startupSync, false)
+  assert.equal(s.request({ action: 'settings', startupSync: true, autoTrack: 1 }).errorStatus, 400)
+  assert.equal(s.request({ action: 'settings', startupSync: 'true' }).errorStatus, 400)
+  s.stop()
+  const next = f.connect(true)
+  next.start()
+  assert.equal(next.state().startupSync, false)
+  next.request({ action: 'settings', startupSync: true, autoTrack: false })
+  next.start()
+  next.request({ action: 'start', startup: true, automatic: true }, true)
+  assert.equal(f.jobs.length, 0)
+  const manual = next.request({ action: 'start', mode: 'works', scope: 'all', startup: true, automatic: true })
+  assert.equal(manual.batch.startup, undefined)
+  assert.equal(manual.batch.automatic, false)
+  assert.equal(f.jobs[0].interactive, true)
+})
+
+test('startup preserves waiting login and skips blocked, conflicting and unknown accounts without an empty batch', async t => {
+  const f = fixture(t, [work('a', 'xhs'), work('b', 'douyin', { account: 'A', configuredAccount: 'B' }),
+    work('c', 'youtube', { account: '' })], undefined, { allowStartup: true })
+  const { task } = f.start('xhs')
+  await f.reply({ status: 'awaiting_login', taskSpaceId: 7, pageLabel: 'p1' })
+  f.data.works.push(work('extra', 'wechat'))
+  const waiting = f.service.state()
+  f.service.start()
+  assert.deepEqual(f.service.state(), waiting)
+  f.data.works.pop()
+  f.service.request({ action: 'cancel', taskId: task.id })
+  f.service.stop()
+  const next = f.connect(), previous = next.state()
+  next.start()
+  assert.deepEqual(next.state(), previous)
+  assert.equal(f.jobs.length, 1)
+  assert.equal(f.supplementalJobs.length, 0)
+})
+
+test('interrupted startup resumes the original batch and frozen binding without a duplicate round', async t => {
+  const binding = boundAccount()
+  const f = fixture(t, ['A', 'B'].map(account => work(account, 'xhs', { account })), undefined,
+    { allowStartup: true, accountBinding: (_, name) => name === 'B' ? binding : null })
+  f.service.start()
+  const id = f.service.state().batch.id
+  binding.profileId = 'changed'
+  f.service.stop()
+  await f.ok([row('1', 'A')])
+  assert.equal(f.jobs.length, 1)
+  const next = f.connect()
+  next.start()
+  assert.equal(f.jobs[1].accountBinding.profileId, 'profile-fixture')
+  await f.reply({ status: 'awaiting_login', taskSpaceId: 7, pageLabel: 'p1' })
+  assert.equal(next.state().batch.id, id)
+  assert.equal(next.state().status, 'partial')
+  assert.equal(next.state().login, null)
+  assert.equal(f.jobs.length, 2)
+})
+
 test('restart reclaims the interrupted entry after its lease and rejects a late reply from the old reader', async t => {
   const f = fixture(t, ['A', 'B', 'C'].map(account => work(account, 'xhs', { account, platformWorkId: account })))
   const { batch } = f.startAll('works')
@@ -1086,4 +1216,24 @@ test('reader protocol redacts browser diagnostics, retaining the primary cause e
     await import(script.href)
     assert.deepEqual(results.at(-1), { status: 'error', reason })
   }
+})
+
+test('first collection imports only supplied 30-day history, preserves live totals and ignores conflicting days', async t => {
+  const f = fixture(t, [work('post','xhs',{platformWorkId:'id'})])
+  const follower = { account:'fixture', accountId:'A', capturedAt:new Date(startTime).toISOString(), source:'fans', total:20,
+    history:[{date:'2026-05-01',total:888},{date:'2026-05-02',total:0},{date:'2026-05-31',total:17},
+      {date:'2026-05-04',total:1},{date:'2026-05-04',total:2},{date:'2026-06-01',total:111},{date:'2026-06-02',total:200}] }
+  f.start('xhs')
+  await f.ok([row('id','post')],{accountId:'A',follower})
+  assert.deepEqual(f.service.followerSnapshots().map(p=>[p.date,p.total]),[['2026-06-01',20],['2026-05-31',17],['2026-05-02',0]])
+  f.advance(24);f.start('xhs')
+  await f.ok([row('id','post')],{accountId:'A',follower:{...follower,total:21,capturedAt:new Date(startTime+24*hour).toISOString()}})
+  assert.deepEqual(f.service.followerSnapshots().map(p=>p.total),[21,20,17,0])
+})
+test('改平台标题后保留已关联的笔记 ID，复盘不串到旧标题的另一篇笔记',async t=>{
+ const post=work('原题','xhs'),f=fixture(t,[post]);f.start('xhs',{mode:'account'})
+ await f.ok([row('first','原题')],{accountId:'A'});assert.equal(f.service.state().accounts[0].items[0].workId,'原题')
+ post.channels.xhs.platformTitle='新标题';f.advance(1);f.start('xhs',{mode:'account'})
+ await f.ok([row('first','再次改名'),row('second','新标题')],{accountId:'A'})
+ assert.deepEqual(f.service.state().accounts[0].items.map(i=>i.workId),['原题',null]);assert.equal(f.service.mergeSnapshots(f.data).length,2)
 })

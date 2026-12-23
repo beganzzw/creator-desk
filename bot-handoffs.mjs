@@ -142,7 +142,45 @@ export function createBotHandoffs(db, transaction, now = Date.now) {
     return { ...current.profile, revision: current.profileRevision }
   }
 
+  // Only untouched local queue entries. A lease timeout can display as queued in
+  // hydrate(), so use the raw row and re-evaluate inside the cancellation transaction.
+  const linked = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_collaboration'")
+  function duplicateQuality(id) {
+    const row = get.get(id)
+    if (!row || row.bot_id !== 'local-quality' || row.status !== 'queued' || row.result ||
+        row.lease_hash != null || row.lease_until != null || row.updated_at !== row.created_at ||
+        !(now() - Date.parse(row.created_at) >= 7 * 86400000) || readReport.get(id)) return null
+    try {
+      if (linked.get() && db.prepare('SELECT 1 FROM agent_collaboration WHERE job_id=? OR recheck_id=?').get(id,id)) return null
+      const packet = JSON.parse(row.packet)
+      if (packet.work.id !== row.work_id || packet.platform?.id !== row.platform || !row.platform ||
+          reportType(row) !== 'media-quality' || !packet.assets.some(a => a.role === 'video')) return null
+      const prior = listForWork.all(row.work_id).find(r => r.id !== id && r.bot_id === row.bot_id && r.platform === row.platform)
+      if (!prior || prior.status !== 'done' || prior.packet !== row.packet || prior.instructions !== row.instructions ||
+          !(Date.parse(prior.updated_at) <= Date.parse(row.created_at))) return null
+      const saved = readReport.get(prior.id)
+      const review = JSON.parse(saved.review_json), report = JSON.parse(saved.report_json)
+      if (review?.decision !== 'accepted' || !(Date.parse(review.at) >= Date.parse(prior.updated_at) && Date.parse(review.at) <= now()) ||
+          report.type !== 'media-quality' || checkedReport(prior, report).error ||
+          report.checks.some(c => c.status === 'failed') || report.issues.some(i => i.severity === 'error')) return null
+      for (const asset of packet.assets) {
+        const current = fingerprint(asset.path)
+        if (!current?.size || current.size !== asset.fingerprint?.size || current.mtimeMs !== asset.fingerprint.mtimeMs) return null
+      }
+      return { id, workId: row.work_id, acceptedId: prior.id, acceptedAt: review.at,
+        key: digest(JSON.stringify([row, prior, saved])) }
+    } catch { return null }
+  }
+
   return {
+    duplicateQuality,
+    cancelDuplicateQuality(id, key) {
+      return transaction(() => {
+        const match = duplicateQuality(id)
+        if (!match || match.key !== key) return conflict('质检任务、验收或素材已变化，请重新扫描。')
+        return terminal(get.get(id), 'cancelled', `取消重复排队质检；相同交接已验收：${match.acceptedId}（${match.acceptedAt}）。`)
+      })
+    },
     bots, profile,
     get(id) { const row = get.get(id); return row && hydrate(row) },
     configure(id, expectedRevision, input) {

@@ -280,7 +280,7 @@ export async function readOther(page, {platform,account,works}) {
     },null,'publication_list_missing')
     await page.goto(link); paths = ['/cgi-bin/appmsgpublish']
   } else {
-    paths = platform === 'kuaishou' ? ['/article/manage/video'] : ['/creator/manage/creation/video']
+    paths = platform === 'kuaishou' ? ['/article/manage/video'] : ['/creator/manage/creation/zvideo']
   }
   const rows = []; let complete = true, reason = null
   for (const path of paths) {

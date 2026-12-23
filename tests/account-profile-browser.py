@@ -37,6 +37,8 @@ class AccountProfiles(unittest.TestCase):
         self.accounts_failure = None
         self.binding_failure = None
         self.hold_binding = False
+        self.login_status = 'awaiting_login'
+        self.checked_at = '2026-12-10T09:31:00+08:00'
         self.hold_profiles = False
         self.pending_bindings = []
         self.pending_profiles = []
@@ -45,7 +47,7 @@ class AccountProfiles(unittest.TestCase):
                          dict(id='ego-two', name='创作环境乙', isDefault=False)]
         self.work = dict(id='one', title='样片', series='系列', channels={'xhs': {'status': 'prepared'}})
         self.catalog = dict(works=[self.work], platforms=self.platforms, snapshots=[], agentTasks=[],
-                            agentBots=[dict(id='pi-local', name='Pi 发布 Bot', status='ready')],
+                            agentBots=[dict(id='pi-local', name='发布 Bot', status='ready')],
                             states={'prepared': '已备稿', 'published': '已发布'})
         self.bindings = [self.binding('甲账号', 'binding-a', 'ego-one', 3),
                          self.binding('乙账号', 'binding-b', 'ego-two', 8)]
@@ -75,6 +77,13 @@ class AccountProfiles(unittest.TestCase):
         if self.binding_failure:
             return route.fulfill(status=409, json={'error': self.binding_failure})
         body = route.request.post_data_json
+        action = body.get('action')
+        if action == 'login':
+            return route.fulfill(json=dict(status='awaiting_login', loginId='session-42',
+                                           taskSpaceId='space', pageLabel='平台登录页'))
+        result = dict(status=self.login_status, checkedAt=self.checked_at, displayName='当前实读名')
+        if action == 'check' or (action == 'complete' and self.login_status != 'verified'):
+            return route.fulfill(json=result)
         old = next((binding for binding in self.bindings
                     if binding['platform'] == body['platform'] and binding['account'] == body['account']), None)
         if old:
@@ -84,19 +93,31 @@ class AccountProfiles(unittest.TestCase):
             binding = self.binding(body['account'], old['id'] if old else 'binding-new', body['profileId'],
                                    old['revision'] + 1 if old else 1, body['platform'])
             self.bindings.append(binding)
-        route.fulfill(json=dict(binding=binding, accounts=self.accounts(), catalog=self.catalog))
+        if action == 'complete':
+            binding.update(profileName=next(p['name'] for p in self.profiles if p['id'] == body['profileId']),
+                           displayName=result['displayName'], verifiedAt=self.checked_at)
+        route.fulfill(json=dict(binding=binding, accounts=self.accounts(), catalog=self.catalog,
+                                **(result if action == 'complete' else {})))
 
     def api(self, route):
         endpoint = urlsplit(route.request.url).path.removeprefix('/api/')
         if route.request.method == 'POST':
             body = route.request.post_data_json
             self.posts.append((endpoint, body))
+            if endpoint == 'browser/profiles':
+                profile = dict(id='independent-123', name='创作环境甲', isDefault=False)
+                self.profiles.append(profile)
+                return route.fulfill(json=dict(profile=profile, profiles=self.profiles))
             if endpoint == 'accounts/binding':
                 if self.hold_binding:
                     self.pending_bindings.append(route)
                     return
                 return self.finish_binding(route)
             if endpoint == 'accounts':
+                if body['action'] == 'add':
+                    name=body['account'].strip()
+                    self.rows.append(dict(platform=body['platform'],account=name,canonical=name,sources=['手动登记']))
+                    return route.fulfill(json=dict(canonical=name,accounts=self.accounts(),catalog=self.catalog))
                 if body['action'] == 'merge':
                     for row in self.rows:
                         if row['platform'] == body['platform'] and row['account'] in body['aliases']:
@@ -139,10 +160,12 @@ class AccountProfiles(unittest.TestCase):
         return self.dialog('accounts')
 
     def open_enqueue(self):
+        self.page.add_init_script("localStorage.setItem('creatorDesk:advancedBots', '1')")
         self.page.goto(self.base + '/#archive')
+        self.page.locator('[data-work-menu=one]').click()
         self.page.locator('[data-handoff-work=one]').click()
         handoff = self.dialog('handoff')
-        self.choose(handoff.get_by_role('combobox', name='接收 Bot', exact=True), 'Pi 发布 Bot')
+        self.choose(handoff.get_by_role('combobox', name='接收 Bot', exact=True), '发布 Bot')
         handoff.locator('[name=instructions]').fill('原始交接要求')
         handoff.get_by_role('button', name='选择发布平台', exact=True).click()
         dialog = self.dialog('agent-enqueue')
@@ -162,7 +185,181 @@ class AccountProfiles(unittest.TestCase):
         self.choose(trigger, f'{account} · 登录环境 {profile} · {display or account + "实读名"}')
         return trigger
 
-    def test_profile_failure_retry_and_single_profile_requires_explicit_id(self):
+    def test_manage_environments_and_migrate(self):
+        self.bindings = self.bindings[:1]
+        dialog = self.open_accounts()
+        dialog.get_by_role('button', name='环境管理', exact=True).click()
+        main = dialog.get_by_role('region', name='环境 ego-one', exact=True)
+        expect(main).to_contain_text('小红书 · 甲账号')
+        expect(main.get_by_text('归档闲置环境')).to_have_count(0)
+        expect(dialog.get_by_role('region', name='环境 ego-two').get_by_text('归档闲置环境')).to_be_visible()
+        main.get_by_text('迁移账号').click()
+        group = self.group('甲账号')
+        expect(group.get_by_role('combobox')).to_contain_text('创作环境乙')
+        self.assertEqual(self.posts, [])
+        group.get_by_role('button', name='核对并迁移').click()
+        expect(group.locator('.account-binding-data').first).to_contain_text('创作环境乙')
+        self.assertEqual(self.posts, [('accounts/binding', dict(platform='xhs',account='甲账号',profileId='ego-two',expectedRevision=3))])
+
+    def test_reuse_account_and_profile_across_platforms(self):
+        self.page.set_viewport_size({'width':390, 'height':844})
+        self.page.goto(self.base + '/#overview?accounts=douyin')
+        dialog = self.dialog('accounts')
+        self.choose(dialog.get_by_role('combobox', name='复用账号名'), '乙账号')
+        expect(dialog.get_by_label('目标账号名称')).to_have_value('乙账号')
+        dialog.get_by_role('button', name='添加账号', exact=True).click()
+        group = self.group('乙账号')
+        expect(group.get_by_role('combobox')).to_contain_text('创作环境乙')
+        expect(group.locator('.account-profile-id')).to_contain_text('小红书 · 乙账号')
+        expect(group.locator('.account-binding-data')).to_contain_text('未绑定')
+        self.assertEqual(self.posts, [('accounts', dict(action='add', platform='douyin', account='乙账号'))])
+        group.get_by_role('button', name='核对并绑定', exact=True).click()
+        expect(group.locator('.st-chip')).to_contain_text('已绑定')
+        self.assertEqual(self.posts[-1], ('accounts/binding',dict(platform='douyin',account='乙账号',profileId='ego-two',expectedRevision=None)))
+        self.assert_no_horizontal_overflow(dialog)
+
+    def test_add_account_in_empty_platform_and_preserve_plan(self):
+        self.page.goto(self.base + '/#overview?accounts=douyin')
+        dialog=self.dialog('accounts')
+        expect(dialog.locator('[data-filter=platform]')).to_contain_text('抖音')
+        dialog.get_by_label('目标账号名称').fill('新账号')
+        dialog.get_by_role('button',name='添加账号',exact=True).click()
+        expect(dialog.locator('.accounts-group').first).to_contain_text('新账号')
+        dialog.locator('.close-button').click()
+        for route in ['overview','distribution']:
+            self.page.goto(self.base + '/#'+route)
+            self.page.locator('[data-add-account]').click()
+            self.dialog('accounts').locator('.close-button').click()
+        self.page.locator('[data-work-menu=one]').click()
+        self.page.locator('[data-edit=one]').click()
+        plan=self.dialog('plan')
+        plan.locator('[name=note]').fill('保留备注')
+        plan.get_by_role('button',name='新增账号').click()
+        plan.get_by_label('新账号名称').fill('小红书新账号')
+        plan.get_by_label('新账号名称').press('Enter')
+        expect(plan.locator('[name=account]')).to_have_value('小红书新账号')
+        expect(plan.locator('[name=note]')).to_have_value('保留备注')
+        self.assertEqual(self.posts,[('accounts',dict(action='add',platform='douyin',account='新账号')),('accounts',dict(action='add',platform='xhs',account='小红书新账号'))])
+
+    def test_reopen_selects_only_unique_matching_environment_without_binding(self):
+        dialog = self.open_accounts()
+        group = self.group('未绑定账号')
+        group.get_by_role('button', name='创建环境').click()
+        expect(group.get_by_role('combobox')).to_contain_text('independent-123')
+        dialog.press('Escape')
+        expect(dialog).to_have_count(0)
+        self.profiles[-1]['name'] = '洞察 xhs 未绑定账号'
+        self.profiles.append(dict(id='other', name='洞察 xhs 甲账号', isDefault=False))
+        dialog = self.open_accounts()
+        expect(group).to_contain_text('independent-123')
+        expect(group.get_by_role('button', name='登录并绑定')).to_be_enabled()
+        expect(group.locator('.account-binding-data').first).to_contain_text('未核验')
+        expect(self.group('甲账号').get_by_role('combobox')).to_contain_text('创作环境甲')
+        dialog.press('Escape')
+        self.profiles.append(dict(id='duplicate', name='洞察 xhs 未绑定账号', isDefault=False))
+        self.open_accounts()
+        expect(group.get_by_role('combobox')).to_be_enabled()
+        expect(group.get_by_role('combobox')).to_contain_text('未选择登录环境')
+        expect(group.get_by_role('button', name='登录并绑定')).to_be_disabled()
+        self.assertEqual(self.posts, [('browser/profiles', dict(platform='xhs', account='未绑定账号'))])
+
+    def test_create_login_poll_and_complete(self):
+        self.page.clock.install()
+        self.page.set_viewport_size({'width': 390, 'height': 844})
+        dialog = self.open_accounts()
+        group = self.group('未绑定账号')
+        group.get_by_role('button', name='创建环境').click()
+        expect(group.get_by_role('combobox')).to_contain_text('independent-123')
+        expect(self.group('甲账号').get_by_role('combobox')).to_contain_text('ego-one')
+        target = dict(platform='xhs', account='未绑定账号')
+        self.assertEqual(self.posts, [('browser/profiles', target)])
+        group.get_by_role('button', name='登录并绑定').click()
+        expect(group).to_contain_text('平台登录页')
+        self.assert_no_horizontal_overflow(dialog)
+        expect(self.group('甲账号').get_by_role('button', name='重新登录')).to_be_disabled()
+        self.page.clock.fast_forward(5000)
+        self.assertEqual(len(self.posts), 2)
+        self.page.clock.fast_forward(3000)
+        expect(group.locator('.account-login-result time')).to_have_attribute('datetime', self.checked_at)
+        self.login_status = 'verified'
+        self.page.clock.fast_forward(8000)
+        expect(group.locator('.account-binding-data').first).to_contain_text('当前实读名')
+        expect(group.get_by_role('button', name='重新登录')).to_be_enabled()
+        self.page.clock.fast_forward(16000)
+        body = dict(**target, profileId='independent-123', expectedRevision=None)
+        complete = ('accounts/binding', dict(**body, action='complete', loginId='session-42'))
+        self.assertEqual(self.posts[1:], [('accounts/binding', dict(**body, action='login')), complete, complete])
+
+    def test_check_is_read_only_and_manual_complete_stops_on_error(self):
+        self.page.clock.install()
+        self.open_accounts()
+        group = self.group('甲账号')
+        for status, label in [('awaiting_login', '等待登录'), ('mismatch', '账号不一致'),
+                              ('unverified', '未核验'), ('verified', '已核验')]:
+            self.login_status = status
+            group.get_by_role('button', name='检测登录').click()
+            expect(group.locator('.account-login-result')).to_contain_text(label)
+            self.page.clock.fast_forward(12000)
+            expect(group.locator('.account-binding-data').first).to_contain_text('甲账号实读名')
+        body = dict(platform='xhs', account='甲账号', profileId='ego-one', expectedRevision=3)
+        self.assertEqual(self.posts, [('accounts/binding', dict(**body, action='check'))] * 4)
+        group.get_by_role('button', name='重新登录').click()
+        expect(group.get_by_role('button', name='立即核对')).to_be_enabled()
+        self.binding_failure = '登录会话已失效'
+        group.get_by_role('button', name='立即核对').click()
+        expect(group.get_by_role('alert')).to_have_text(self.binding_failure)
+        self.page.clock.fast_forward(16000)
+        self.assertEqual(len(self.posts), 6)
+        self.assertEqual(self.posts[-1][1], dict(**body, action='complete', loginId='session-42'))
+
+    def test_stop_aborts_inflight_and_does_not_overlap(self):
+        self.page.clock.install()
+        self.page.add_init_script('''
+            window.aborts = 0
+            const originalFetch = window.fetch
+            window.fetch = (url, opts) => {
+              if (opts?.body && JSON.parse(opts.body).action === 'complete')
+                opts.signal.addEventListener('abort', () => window.aborts++)
+              return originalFetch(url, opts)
+            }
+        ''')
+        dialog = self.open_accounts()
+        group = self.group('甲账号')
+        for count, button in enumerate(['停止等待', '关闭账号管理'], start=1):
+            self.hold_binding = False
+            group.get_by_role('button', name='重新登录').click()
+            expect(group.get_by_role('button', name='立即核对')).to_be_enabled()
+            self.hold_binding = True
+            group.get_by_role('button', name='立即核对').click()
+            expect(group.get_by_role('button', name='立即核对')).to_be_disabled()
+            self.page.clock.fast_forward(24000)
+            dialog.get_by_role('button', name=button, exact=True).click()
+            self.assertEqual(self.page.evaluate('window.aborts'), count)
+            self.assertEqual(len(self.pending_bindings), count)
+        expect(dialog).to_have_count(0)
+        self.page.clock.fast_forward(16000)
+        self.assertEqual(len(self.posts), 4)
+
+    def test_wait_expires_or_ends_on_context_change(self):
+        self.bindings = self.bindings[:1]  # ego-two is free for a legitimate switch
+        self.page.clock.install()
+        dialog = self.open_accounts()
+        group = self.group('甲账号')
+        for change in ['timeout', 'profile', 'platform']:
+            group.get_by_role('button', name='登录并迁移' if change == 'platform' else '重新登录').click()
+            expect(group.get_by_role('button', name='停止等待')).to_be_visible()
+            if change == 'timeout':
+                self.page.clock.fast_forward(300001)
+                expect(group).to_contain_text('等待已超时')
+            elif change == 'profile':
+                self.choose(group.get_by_role('combobox'), '创作环境乙')
+            else:
+                self.choose(dialog.get_by_role('combobox', name='平台', exact=True), '抖音')
+            self.page.clock.fast_forward(16000)
+            expect(dialog.get_by_role('button', name='停止等待')).to_have_count(0)
+        self.assertEqual([body['action'] for _, body in self.posts], ['login'] * 3)
+
+    def test_profile_failure_retry_excludes_occupied_profile(self):
         self.profile_failure = '登录环境读取失败'
         self.profiles = self.profiles[:1]
         dialog = self.open_accounts()
@@ -172,17 +369,10 @@ class AccountProfiles(unittest.TestCase):
         self.profile_failure = None
         dialog.get_by_role('button', name='重试读取登录环境', exact=True).click()
         trigger = group.get_by_role('combobox', name='未绑定账号的登录环境', exact=True)
-        expect(trigger).to_be_enabled()
-        expect(trigger).to_contain_text('未选择登录环境')
+        expect(trigger).to_be_disabled()
+        expect(trigger).to_contain_text('无可用登录环境')
         expect(group.get_by_role('button', name='核对并绑定', exact=True)).to_be_disabled()
-        trigger.press('Enter')
-        self.page.get_by_role('option', name='未选择登录环境', exact=True).press('ArrowDown')
-        self.page.get_by_role('option', name='创作环境甲', exact=True).press('Enter')
-        expect(trigger).to_be_focused()
-        group.get_by_role('button', name='核对并绑定', exact=True).click()
-        expect(group.locator('.account-binding-data').first).to_contain_text('未绑定账号实读名')
-        self.assertEqual(self.posts, [('accounts/binding', dict(platform='xhs', account='未绑定账号',
-                          profileId='ego-one', expectedRevision=None))])
+        self.assertEqual(self.posts, [])
         self.assertEqual(self.profile_reads, 2)
 
     def test_empty_profiles_do_not_invent_default(self):
@@ -196,6 +386,7 @@ class AccountProfiles(unittest.TestCase):
         self.assertEqual(self.posts, [])
 
     def test_reverify_and_unbind_use_revision_and_server_identity(self):
+        self.bindings = self.bindings[:1]  # ego-two is free for a legitimate switch
         self.open_accounts()
         group = self.group('甲账号')
         expect(group.locator('li')).to_have_count(2)
@@ -205,7 +396,7 @@ class AccountProfiles(unittest.TestCase):
         expect(group.locator('details dt')).to_have_text('平台账号 ID')
         expect(group.locator('details')).not_to_contain_text('userId')
         self.choose(group.get_by_role('combobox', name='甲账号的登录环境', exact=True), '创作环境乙')
-        group.get_by_role('button', name='重新核对绑定', exact=True).click()
+        group.get_by_role('button', name='核对并迁移', exact=True).click()
         expect(group.locator('.account-binding-data').first).to_contain_text('创作环境乙')
         expect(group.locator('time')).to_have_attribute('datetime', '2026-12-10T08:30:00+08:00')
         group.get_by_role('button', name='解除绑定', exact=True).click()
@@ -217,6 +408,7 @@ class AccountProfiles(unittest.TestCase):
         ])
 
     def test_binding_failure_preserves_binding_choice_and_locks_context(self):
+        self.bindings = self.bindings[:1]  # ego-two is free for a legitimate switch
         self.hold_binding = True
         self.binding_failure = '实际登录账号与目标账号不一致'
         dialog = self.open_accounts()
@@ -225,7 +417,7 @@ class AccountProfiles(unittest.TestCase):
         self.choose(profile, '创作环境乙')
         group.get_by_role('checkbox', name='甲旧名', exact=True).check()
         dialog.locator('.accounts-add input').fill('保留输入')
-        group.get_by_role('button', name='重新核对绑定', exact=True).click()
+        group.get_by_role('button', name='核对并迁移', exact=True).click()
         expect(dialog.get_by_role('combobox', name='平台', exact=True)).to_be_disabled()
         expect(dialog.get_by_role('combobox', name='统一为', exact=True)).to_be_disabled()
         expect(group.get_by_role('checkbox', name='甲旧名', exact=True)).to_be_disabled()
@@ -433,6 +625,8 @@ class AccountProfiles(unittest.TestCase):
         self.assertLessEqual(box['x'] + box['width'], 390)
 
     def test_390px_accounts_and_enqueue_have_no_horizontal_overflow(self):
+        # The later #archive navigation only changes the hash.
+        self.page.add_init_script("localStorage.setItem('creatorDesk:advancedBots', '1')")
         self.page.set_viewport_size({'width': 390, 'height': 844})
         self.profiles[1]['name'] = '长登录环境' * 24
         self.bindings[1]['profileName'] = self.profiles[1]['name']

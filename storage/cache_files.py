@@ -78,7 +78,7 @@ def candidate(cache, name, signature, expected=None, delete=False):
 def execute(stack, root, relativePath, totalFrames=None, remaining=None, remove=False, cacheKind=None, category=None, removal=None):
     if cacheKind == 'project':
         from project_files import execute as project_files
-        return project_files(stack, root, relativePath, removal, remaining, remove, send)
+        return project_files(stack, root, relativePath, removal, remaining, remove, send, category == 'purge')
     project, cache = paths(root, relativePath)
     if cacheKind == 'deep':
         from deep_cache import execute as deep

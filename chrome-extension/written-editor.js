@@ -71,11 +71,15 @@
       }
     }
     if (id === 'wechat') {
+      if (location.pathname === '/cgi-bin/home') throw new Error(type === 'image_set' ? '当前是公众号首页，请点击「新的创作」里的「贴图」，进入新建页后再填写。' : '当前是公众号首页，请先进入新建文章页。')
+      // The photo editor also mounts a hidden DIV#ueditor_0.mock-iframe.
+      const conflict = type === 'article' ? document.querySelector('.image-selector,.share-text__input') :
+        all(document, '#ueditor_0,#js_content_editor').some(el => !el.matches('div#ueditor_0.mock-iframe') || visible(el))
       const q = new URLSearchParams(location.search)
       const query = { action: 'edit', t: 'media/appmsg_edit_v2', type: type === 'article' ? '10' : '77' }
       check(location.pathname === '/cgi-bin/appmsg' && Object.entries(query).every(([k, v]) => q.getAll(k).length === 1 && q.get(k) === v) &&
         q.getAll('isNew').length === 1 && q.get('isNew') === '1' && !q.has('appmsgid') && !q.has('appmsg_id') &&
-        !document.querySelector(type === 'article' ? '.image-selector,.share-text__input' : '#ueditor_0,#js_content_editor'), '无法确认公众号新建编辑器类型')
+        !conflict, '无法确认公众号新建编辑器类型')
       found.add(type)
     }
     check(found.size === 1 && found.has(type), '无法唯一确认当前编辑器类型')
@@ -111,7 +115,17 @@
   }
   function uploader({ id, type, root }) {
     const sticker = id === 'wechat' && type === 'image_set'
-    const selector = sticker ? '.image-selector .js_upload_btn_container input[type=file]' : 'input[type=file]'
+    let selector = 'input[type=file]'
+    if (sticker) {
+      const gallery = one(all(root, '.image-selector'), '公众号贴图区域')
+      // WeChat retains the first drop zone after mounting a separate + control.
+      if (gallery.querySelector('.image-selector__add,.image-selector__bottom-add')) {
+        const append = gallery.querySelector('.image-selector__bottom-list-item')
+        root = one(all(gallery, append ? '.image-selector__bottom-add' : '.image-selector__add').filter(visible),
+          append ? '贴图追加入口（＋）' : '首图上传区')
+      } else root = gallery
+      selector = '.js_upload_btn_container input[type=file]'
+    }
     const input = one(all(root, selector).filter(el => !el.parentElement.closest('[hidden],[inert],[aria-hidden=true],.cover-upload,.avatar-upload') &&
       !/封面|头像|cover|avatar/i.test(label(el)) && (sticker || /image\/|\.(png|jpe?g|webp)/i.test(el.accept)) && !/video|audio/i.test(el.accept)), '原图上传入口')
     if (!sticker) {
@@ -134,6 +148,14 @@
   function sources(ctx, body) {
     return previews(ctx, body).map(el => {
       if (!visible(el) || el.closest('[aria-busy=true],.uploading,.loading,[data-status=uploading]')) return ''
+      // WeChat renders url(undefined) as an absolute HTTPS URL while the tile is loading.
+      if (ctx.id === 'wechat' && ctx.type === 'image_set') {
+        if (el.querySelector('.weui-desktop-loading,.deleted_mask')) return ''
+        const raw = el.style.backgroundImage.match(/^url\("(.+)"\)$/)?.[1]
+        if (!raw || /^(undefined|null|about:blank)$/i.test(raw)) return ''
+        const url = new URL(raw, location.href)
+        if (/\/(undefined|null)$/.test(url.pathname)) return ''
+      }
       if (el.tagName === 'IMG' && (!el.complete || !el.naturalWidth)) return ''
       const src = el.tagName === 'IMG' ? el.src : getComputedStyle(el).backgroundImage.match(/^url\("(.+)"\)$/)?.[1]
       return /^https:\/\//.test(src) ? src : ''
@@ -144,11 +166,15 @@
   function read(el) {
     if (!el) return ''
     if (!el.isContentEditable) return el.value
+    // WeChat's empty photo description contains a placeholder widget and a separator image.
+    const photoField = el.matches('.share-text__input .ProseMirror,.title-editor__input .ProseMirror')
     function text(parent) {
-      let out = '', block = false
+      let out = '', block = false, previous = false
       for (const child of parent.childNodes) {
+        if (photoField && child.matches?.('span.editor_placeholder.ProseMirror-widget[contenteditable=false],img.ProseMirror-separator,br.ProseMirror-trailingBreak')) continue
         const next = /^(DIV|P|LI|H[1-6])$/.test(child.nodeName)
-        if ((next || block) && child.previousSibling) out += '\n'
+        if ((next || block) && previous) out += '\n'
+        previous = true
         if (child.nodeName === 'IMG') out += slot
         else if (child.nodeName === 'BR') out += child.nextSibling ? '\n' : ''
         else if (child.nodeType === 3) out += child.data
@@ -233,6 +259,10 @@
       !all(ctx.root, '.uploading,.upload-error,[data-status=uploading],[data-status=error]').some(visible)
     return { ...result, empty, imageCount, title: read(f.title), body: read(f.body), topics: read(f.topics) }
   }
+  function accepts(input, file) {
+    return !input.accept || input.accept.toLowerCase().split(',').some(t =>
+      ['image/*', file.type, '.' + file.name.split('.').pop().toLowerCase()].includes(t.trim()))
+  }
   async function originals(draft, files, input) {
     check(Array.isArray(files) && files.length === draft.images.length, '原图数量不符')
     const hashes = []
@@ -240,8 +270,7 @@
       checkAbort()
       const img = draft.images[i]
       check(file instanceof File && file.size && /^image\/(png|jpeg|webp)$/i.test(file.type) && file.name === img?.name &&
-        (img.order == null || img.order === i + 1) && (!input.accept || input.accept.toLowerCase().split(',').some(t =>
-          ['image/*', file.type, '.' + file.name.split('.').pop().toLowerCase()].includes(t.trim()))), `第 ${i+1} 张原图格式或顺序不符`)
+        (img.order == null || img.order === i + 1) && accepts(input, file), `第 ${i+1} 张原图格式或顺序不符`)
       const bytes = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
       const hash = Array.from(new Uint8Array(bytes), x => x.toString(16).padStart(2, '0')).join('')
       check((img.sha256 == null || img.sha256 === hash) && !hashes.includes(hash), '原图重复或指纹不符')
@@ -262,12 +291,13 @@
       busy = false
     }
   }
-  async function prepare(draft, files) {
+  async function prepare(draft, files, progress) {
     const info = inspectForm(draft)
     check(info.empty, '仅允许填写空白图文或文章，禁止重复上传')
     const ctx = identify(draft), f = fields(ctx), url = location.href
     const { title, tags, parts, refs } = copy(draft, f)
     const previewInput = files?.length && uploader(ctx)
+    const gallery = ctx.id === 'wechat' && ctx.type === 'image_set' && previewInput?.closest('.image-selector')
     const hashes = await originals(draft, files, previewInput)
     checkAbort()
     const keys = hashes.map(hash => `deskWrittenEditor:${draft.channelId}:${hash}`)
@@ -299,7 +329,10 @@
       if (refs.length) caret(f.body)
       verify()
       const input = uploader(ctx)
-      check(input === previewInput, '上传入口已更换')
+      if (gallery && i && input.closest('.image-selector__bottom-add')) {
+        check(input.closest('.image-selector') === gallery && input.form === f.body.closest('form') &&
+          accepts(input, file), '贴图追加入口、表单或格式已变化')
+      } else check(input === previewInput, '上传入口已更换')
       check(!input.files.length || (i && input.files.length === 1 && input.files[0] === files[i-1]), '上传入口已有其他文件')
       const transfer = new DataTransfer()
       transfer.items.add(file)
@@ -319,6 +352,7 @@
           if (refs.length) expected += slot
           await sleep(150)
           verify()
+          progress?.(seen.length)
           break
         }
         check(Date.now() < deadline, '原图上传回读超时，禁止重复上传')
@@ -372,7 +406,7 @@
   }
   globalThis.deskWrittenEditor = Object.freeze({
     async inspect(draft) { return inspectForm(draft) },
-    async prepare(draft, files, signal) { return exclusive(signal, () => prepare(draft, files)) },
+    async prepare(draft, files, signal, progress) { return exclusive(signal, () => prepare(draft, files, progress)) },
     async schedule(draft, signal) { return exclusive(signal, () => schedule(draft)) },
   })
 })()

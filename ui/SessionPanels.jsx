@@ -1,4 +1,5 @@
 import React, { useState } from 'react'
+import { useDesk } from './shared'
 import * as Menu from '@radix-ui/react-dropdown-menu'
 import { Action, FormError, SelectControl } from './FormControls'
 import { ArticleBody, ImageSet, isImageSet } from './PlatformMaterial'
@@ -36,7 +37,7 @@ function taskTitle(entry, work) {
   return work?.title || entry.task.details?.work?.title || entry.task.packet?.work?.title || entry.workId || entry.id
 }
 function canManage(entry) {
-  return entry.group === 'ended' && (entry.status || entry.task.status) === 'done' && !entry.task.result?.chatRequested && !entry.task.result?.restartRequest
+  return entry.group === 'ended' && ['done','cancelled'].includes(entry.status || entry.task.status) && !entry.task.result?.chatRequested && !entry.task.result?.restartRequest
 }
 
 function HistoryRow({ children, archived, busy, onAction }) {
@@ -74,14 +75,25 @@ function TaskList({ entries, groups, activeId, onSelect, works, platformName, bo
   const [deleteId, setDeleteId] = useState(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const deleting = deleteId && entries.find(entry => entry.id === deleteId && canManage(entry))
+  const {catalog} = useDesk()
+  const allowed = catalog.sessionManageable && new Set(catalog.sessionManageable)
+  const eligible = entry => !entry.phase && entry.group === 'ended' && (allowed ? allowed.has(entry.id) : canManage(entry))
+  const [picked,setPicked] = useState(null)
+  const [confirm,setConfirm] = useState(null)
+  const [retention,setRetention] = useState(null)
+  const manageable = []
+  const archived = filter === 'archived'
+  function reset() { setPicked(null); setError('') }
+  function toggle(entry) {
+    setPicked(old=>old.some(item=>item.id===entry.id) ? old.filter(item=>item.id!==entry.id) : [...old,entry])
+  }
   async function changeHistory(entry, action) {
     if (busy) return
     setBusy(true)
     setError('')
     try {
       await onHistory(entry, action)
-      setDeleteId(null)
+      setDeleteId(null); setConfirm(null); setRetention(null); reset()
     } catch (reason) {
       setError(reason?.message || String(reason || '会话操作失败'))
     } finally {
@@ -99,6 +111,7 @@ function TaskList({ entries, groups, activeId, onSelect, works, platformName, bo
     if (group !== 'archived') total++
     counts.set(group, (counts.get(group) || 0) + 1)
     if (filter ? group !== filter : group === 'archived') return
+    if (row.entry && eligible(row.entry)) manageable.push(row.entry)
     if (group === 'running') { days[0].push(row); return }
     const age = (Date.parse(today) - Date.parse(stamp.slice(0, 10))) / 86400000
     days[age <= 0 ? 1 : age === 1 ? 2 : age < 7 ? 3 : 4].push(row)
@@ -106,7 +119,7 @@ function TaskList({ entries, groups, activeId, onSelect, works, platformName, bo
   for (const entry of entries) {
     const { task, botId } = entry
     if (botFilter && botFilter !== botId) continue
-    const state = !entry.phase && canManage(entry) && historyStates[task.id || entry.id]
+    const state = eligible(entry) && historyStates[task.id || entry.id]
     if (state === 'deleted') continue
     const title = taskTitle(entry, works.get(entry.workId))
     const group = entry.phase ? 'running' : entry.group === 'running' ? 'queued' : entry.group
@@ -122,22 +135,41 @@ function TaskList({ entries, groups, activeId, onSelect, works, platformName, bo
       const phase = bot.runningSessions == null
         ? (bot.runtime.status === 'running' && !bot.runtime.handoffId && bot.runtime.threadId === thread.id && 'chat')
         : bot.runningSessions[`thread:${bot.id}:${thread.id}`]
-      addRow({ bot, thread, phase, title: thread.title || thread.id, meta: phase ? `${bot.name} · 正在回复` : bot.name,
-        stamp: localStamp(thread.updatedAt || thread.createdAt) }, phase ? 'running' : '')
+      const id = `thread:${bot.id}:${thread.id}`
+      const entry = {id,kind:'thread',botId:bot.id,group:'ended',phase,task:{...thread,status:'done',details:{work:{title:thread.title || '新对话'}}}}
+      const state = eligible(entry) && historyStates[id]
+      if (state === 'deleted') continue
+      addRow({ entry, bot, thread, phase, title: thread.title || thread.id, meta: phase ? `${bot.name} · 正在回复` : bot.name,
+        stamp: localStamp(thread.updatedAt || thread.createdAt) }, phase ? 'running' : state === 'archived' ? 'archived' : '')
     }
   }
-  const choices = [['', `全部 ${total}`]]
+  const deleting = deleteId && manageable.find(entry=>entry.id===deleteId)
+  const choices = [['', `当前 ${total}`]]
   for (const [id, label] of [...groups, ['archived', '已归档']]) {
     choices.push([id, `${label} ${counts.get(id) || 0}`])
   }
   return <>
     <div className="sp-filters">
-      <label className="sp-search"><Icon name="search" /><input type="search" aria-label="搜索任务" value={query} onChange={event => setQuery(event.target.value)} /></label>
-      <SelectControl label="筛选 Bot" choices={[['', '全部 Bot'], ...roster]} value={botFilter} onValueChange={setBotFilter} />
-      <SelectControl label="任务状态" choices={choices} value={filter} onValueChange={setFilter} />
+      <label className="sp-search"><Icon name="search" /><input type="search" aria-label="搜索任务" value={query} onChange={event => { reset(); setQuery(event.target.value) }} /></label>
+      <SelectControl label="筛选 Bot" choices={[['', '全部 Bot'], ...roster]} value={botFilter} onValueChange={v=>{ reset(); setBotFilter(v) }} />
+      <SelectControl label="任务状态" choices={choices} value={filter} onValueChange={v=>{ reset(); setFilter(v) }} />
     </div>
-    {error && !deleting && <FormError message={error} />}
+    <div className="sp-tidy">
+      {picked ? <>
+        <Action disabled={busy} onClick={()=>setPicked(picked.length===manageable.length ? [] : manageable)}>{picked.length===manageable.length ? '全不选' : '全选'} · {picked.length}</Action>
+        <Action disabled={busy || !picked.length} onClick={()=>changeHistory(picked,archived?'restore':'archive')}>{archived?'恢复':'归档'}</Action>
+        <Action className="sp-delete" disabled={busy || !picked.length} onClick={()=>setConfirm(picked)}>移除</Action>
+        <Action disabled={busy} onClick={reset}>取消</Action>
+      </> : <>
+        <Action aria-pressed={archived} onClick={()=>setFilter(archived?'':'archived')}>{archived?'返回当前':`已归档 ${counts.get('archived') || 0}`}</Action>
+        <Action disabled={!manageable.length || busy} onClick={()=>setPicked([])}>多选</Action>
+        {archived && <Action disabled={!manageable.length || busy} onClick={()=>setConfirm(manageable)}>清空</Action>}
+        <Action onClick={()=>setRetention({days:catalog.sessionRetention || 0,previous:catalog.sessionRetention || 0})}>保留期限</Action>
+      </>}
+    </div>
+    {error && !deleting && !confirm && !retention && <FormError message={error} />}
     <div className="sp-tasks" aria-label="任务">
+      {!days.some(rows=>rows.length) && <p className="sp-blank">{archived?'暂无归档会话':'暂无匹配会话'}</p>}
       {days.map((rows, index) => rows.length > 0 && <details open key={index} className={index === 0 ? 'sp-running' : undefined}>
         <summary>{dayNames[index]}<span>{rows.length}</span></summary>
         {rows.sort((a, b) => b.stamp.localeCompare(a.stamp)).map(({ entry, bot, thread, title, meta, stamp, phase }) => {
@@ -149,12 +181,16 @@ function TaskList({ entries, groups, activeId, onSelect, works, platformName, bo
               {!phase && stamp && <time>{index === 1 ? stamp.slice(11, 16) : stamp.slice(stamp.slice(0, 4) === today.slice(0, 4) ? 5 : 0, 10)}</time>}
             </span>
           </>
-          if (thread) return <Action key={`thread:${bot.id}:${thread.id}`} className="sp-task" data-thread={thread.id}
+          if (picked && eligible(entry)) return <label className="sp-pick" key={entry.id}>
+            <input type="checkbox" disabled={busy} checked={picked.some(item=>item.id===entry.id)} onChange={()=>toggle(entry)} />
+            <span className="sp-task">{content}</span>
+          </label>
+          const task = thread ? <Action key={`thread:${bot.id}:${thread.id}`} className="sp-task" data-thread={thread.id}
             aria-current={workspaceActive && selected === bot.id && bot.runtime.threadId === thread.id || undefined}
             onClick={() => onThread(thread.id, bot.id)}>{content}</Action>
-          const task = <Action key={entry.id} className="sp-task" data-agent-session={entry.id} data-session-task={entry.id}
+            : <Action key={entry.id} className="sp-task" data-agent-session={entry.id} data-session-task={entry.id}
             aria-current={entry.id === activeId || undefined} onClick={() => onSelect(entry.id)}>{content}</Action>
-          if (phase || !canManage(entry)) return task
+          if (!eligible(entry)) return task
           return <HistoryRow key={entry.id} archived={filter === 'archived'} busy={busy} onAction={action => {
             if (action === 'delete') { setError(''); setDeleteId(entry.id) }
             else void changeHistory(entry, action)
@@ -162,6 +198,19 @@ function TaskList({ entries, groups, activeId, onSelect, works, platformName, bo
         })}
       </details>)}
     </div>
+    {(confirm || retention) && <Modal id="sp-clean" titleId="sp-clean-title" className="dialog-sm" aria-describedby="sp-clean-desc"
+      setDialog={()=>{ if (!busy) { setConfirm(null); setRetention(null); setError('') } }}>
+      <DialogHeader id="sp-clean" titleId="sp-clean-title" title={confirm ? `移除 ${confirm.length} 条会话` : '归档会话保留期限'} />
+      <div className="dialog-body">
+        {retention && <SelectControl menuClassName="retention-options" label="归档会话保留期限" value={String(retention.days)} choices={['0','7','30','90'].map(v=>[v,v==='0'?'永久保留':`${v} 天`])}
+          onValueChange={v=>setRetention({...retention,days:Number(v)})} />}
+        <p id="sp-clean-desc">{confirm ? '从会话列表永久移除所选记录。' : retention.days ? `保存后立即移除最后更新已满 ${retention.days} 天的归档会话，以后自动清理。` : '归档会话不自动清理。'}任务、回执和复盘数据保留。</p>
+        <FormError message={error} />
+      </div>
+      <footer className="dialog-footer"><Cancel id="sp-clean" />
+        <Action className="btn btn-primary" disabled={busy || !!retention && retention.days===retention.previous} onClick={()=>changeHistory(confirm || retention,confirm?'delete':'retention')}>{confirm?'确认移除':retention.days?'保存并清理':'保存'}</Action>
+      </footer>
+    </Modal>}
     {deleting && <Modal id="sp-delete" titleId="sp-delete-title" className="dialog-sm" aria-describedby="sp-delete-description"
       setDialog={() => { if (!busy) { setDeleteId(null); setError('') } }}>
       <DialogHeader id="sp-delete" titleId="sp-delete-title" title="删除会话" />

@@ -1,4 +1,5 @@
-import { createPublicationSync } from './publication-sync.mjs'
+import { publicationPhases, reportedPhases, planPhaseChoices } from './chrome-extension/publication-state.mjs'
+import { createPublicationSync, moderationNotices } from './publication-sync.mjs'
 import { createStorage } from './storage/service.mjs'
 import { storageRoute } from './storage/http.mjs'
 import { surveyJob, summarizeSurvey, verifiedBooking } from './agent/background-check.mjs'
@@ -6,7 +7,7 @@ import { createMessageCenter } from './agent/message-center.mjs'
 import { publishNotices } from './agent/publish-notices.mjs'
 import { collectionNotices } from './agent/collection-notices.mjs'
 import { taskSchedule, scheduleLabels } from './ui/publish-schedule.mjs'
-import { basePlatform, contentKind, isWritten, migrateContentKeys } from './content-key.mjs'
+import { canSyncPublication, basePlatform, contentKind, isWritten, migrateContentKeys } from './content-key.mjs'
 import { contentRoutes, contentReadbackProblem, contentReceiptProblem } from './agent/content-proof.mjs'
 import { changedImages, wechatChannel, imageDetails, freezeImages, imageFilesProblem, imageReadbackProblem } from './agent/image-set.mjs'
 import { imageReceiptProblem } from './scripts/wechat-image-receipt.mjs'
@@ -38,13 +39,19 @@ import { canonicalAccount } from './accounts.mjs'
 import { accountBindingPlatforms, browserSessionProblem, createAccountBindings, receiptIdentityProblem, validAccountBinding, validAccountIdentity } from './account-bindings.mjs'
 import { createBrowserProfile } from './browser-profile.mjs'
 import { readBrowserProfiles, readBrowserSession } from './browser-session.mjs'
-import { inspectMaterial, materialLabels, registerMaterial } from './work-edition-assets.mjs'
+import { inspectMaterial, materialLabels, registerMaterial, contentHash } from './work-edition-assets.mjs'
 import { cleanupTaskSpaces, createAgentRunner, handOffTaskSpace, readYoutubeBotAccount } from './agent-runner.mjs'
 import { agentPiAvailable, listAgentModels } from './agent-models.mjs'
 import { prepareTaskInput } from './task-input.mjs'
 import { checkUpdate, getUpdateInfo } from './auto-update.mjs'
 import { createStickerSync } from './sticker-sync.mjs'
 import { createTrafficSync } from './traffic-sync.mjs'
+import { createExperience } from './creative-experience.mjs'
+import { createJournal } from './creative-journal.mjs'
+import { productionProgress } from './creative-progress.mjs'
+import { workContext, publicContext, withProgress } from './creative-context.mjs'
+import { createCreativeSessions } from './creative-sessions.mjs'
+import { createCreativeDrafts } from './creative-drafts.mjs'
 import { createWorkComments } from './work-comments.mjs'
 import { createBotRuntimes } from './bot-runtime.mjs'
 import { createWorkReviews, handleWorkReviewRequest, validateWorkReviewInput, reviewChatData, seriesChatData } from './work-review.mjs'
@@ -120,6 +127,20 @@ const goals = createGoalStore(db)
 const handoffs = createBotHandoffs(db, transaction)
 const accountBindings = createAccountBindings(db, nowBeijing)
 const bindingReads = new Set()
+db.exec(`CREATE TABLE IF NOT EXISTS desk_profile_preferences (
+  id TEXT PRIMARY KEY, alias TEXT NOT NULL DEFAULT '', preferred INTEGER NOT NULL DEFAULT 0,
+  archived INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0)`)
+const profileOptions = db.prepare('SELECT * FROM desk_profile_preferences')
+function deskProfiles(profiles) {
+  const prefs = new Map(profileOptions.all().map(p => [p.id,p]))
+  return profiles.map(p => {
+    const pref = prefs.get(p.id)
+    if (!pref) return p
+    return { ...p, alias: pref.alias, preferred: !!pref.preferred, revision: pref.revision,
+      archived: !!pref.archived && !p.isDefault && !accountBindings.list().some(b => b.profileId === p.id) }
+  })
+}
+
 // Short-lived approval for automatic verification. Never store login credentials or page contents.
 const loginWindows = new Map()
 const localBotIds = ['pi-local', 'local-quality', 'local-repair', 'local-review']
@@ -195,16 +216,17 @@ const workComments = createWorkComments({ db, accountBinding: bindingForAccount,
   return { works: data.works, snapshots: [...data.snapshots, ...rawCommentSnapshots()] }
 } })
 const publicationSync = createPublicationSync({db,transaction,plans:listPlans,savePlan,binding:bindingForAccount,
-  active:id=>activeTasksForChannel.all(id,'xhs').length,
+  active:(id,key)=>activeTasksForChannel.all(id,key).length,
   enabled:process.env.CREATOR_DESK_STARTUP_SYNC!=='0' && !process.env.NODE_TEST_CONTEXT,
-  drafts(){
+  drafts(key){
     const scan=catalog(),map=new Map()
     for(const w of scan.data.works){
-      const c=w.channels.xhs
+      const c=w.channels[key]
       if(!c) continue
-      const draft=publishDetails(w.id,'xhs',scan)
-      map.set(w.id,{title:draft.materials.title,account:c.configuredAccount,materialKey:draft.materialKey,
-        protected:liveStates.includes(c.sourceStatus) || Boolean(c.assetErrors?.length || c.imageTaskId || c.contentType && c.contentType!=='video')})
+      const draft=publishDetails(w.id,key,scan)
+      if(!draft) continue
+      map.set(w.id,{...draft.materials,workTitle:w.title,account:c.configuredAccount,materialKey:draft.materialKey,
+        protected:liveStates.includes(c.sourceStatus) || Boolean(draft.materialError || c.assetErrors?.length || c.imageTaskId || c.contentType && c.contentType!==contentKind(key))})
     }
     return map
   }})
@@ -215,6 +237,12 @@ function catalog() {
   const byId = new Map(scan.data.works.map(work => [work.id, work]))
   scan.copyTexts = new Map()
   for (const work of byId.values()) {
+    for (const [key, channel] of Object.entries(work.channels)) {
+      if (!canSyncPublication(key)) continue
+      const phases = publicationPhases(channel)
+      if (!phases.reviewStatus) delete channel.reviewStatus
+      Object.assign(channel, phases)
+    }
     work.editions = Object.fromEntries(Object.keys(editionLabels).map(edition => [edition, {
       video: null, cover: null, copy: null, paths: { ...emptyMaterialPaths },
     }]))
@@ -604,9 +632,10 @@ function catalogPayload() {
   const agentTasks = listTaskRows.all()
     .map(row => hydrateTask(row, snap))
     .sort((a, b) => (taskOrder[a.status] ?? 9) - (taskOrder[b.status] ?? 9) || b.updatedAt.localeCompare(a.updatedAt))
+  for (const task of agentTasks) if (task.status==='failed') task.issueResolution=sessionHistory.resolution(task.id,task.updatedAt)
   const accountAliases = listAccountAliases.all()
   const reviewActiveCount = workReviews.active()
-  return { ...snap.data, publishConcurrency:publishLimit.get().concurrency, sessionHistory:sessionHistory.states(), reviewSessions:reviewSessions.all(), snapshots: trafficSync.mergeSnapshots(snap.data), followerSnapshots: trafficSync.followerSnapshots(), workspace, extensionDirectory: join(app, 'chrome-extension'), agentTasks, agentBots: [piBot(), { id: 'local-review', name: '复盘 Bot', workspace: 'review', builtIn: true, enabled: botEnabled('local-review'), profile: reviewBotProfile, status: reviewActiveCount ? 'running' : agentPiAvailable() ? 'ready' : 'unavailable', activeCount: reviewActiveCount }], handoffSummary: handoffs.summary(), runningSessions: runningSessions(), agentTaskStates, agentVersion: queueVersion(), accountAliases, accountRegistry: accountAliases.filter(row => row.account === row.canonical) }
+  return { ...snap.data, publishConcurrency:publishLimit.get().concurrency, ...sessionHistory.snapshot(sessionInventory(agentTasks,snap)), reviewSessions:reviewSessions.all(), snapshots: trafficSync.mergeSnapshots(snap.data), followerSnapshots: trafficSync.followerSnapshots(), workspace, extensionDirectory: join(app, 'chrome-extension'), agentTasks, agentBots: [piBot(), { id: 'local-review', name: '复盘 Bot', workspace: 'review', builtIn: true, enabled: botEnabled('local-review'), profile: reviewBotProfile, status: reviewActiveCount ? 'running' : agentPiAvailable() ? 'ready' : 'unavailable', activeCount: reviewActiveCount }], handoffSummary: handoffs.summary(), runningSessions: runningSessions(), agentTaskStates, agentVersion: queueVersion(), accountAliases, accountRegistry: accountAliases.filter(row => row.account === row.canonical) }
 }
 
 function accountAliasMap(aliases = listAccountAliases.all()) {
@@ -775,7 +804,7 @@ function publishDetails(workId, platformId, preloaded, saved) {
   const materials = materialError ? { title: '', body: '', topics: '', sourceText: '' } : publishMaterial(work, copyChannel)
   const files = assetsForPublish.map(asset => {
     const stat = statSync(asset.path, { throwIfNoEntry: false })
-    return [asset.href, stat?.size, stat?.mtimeMs]
+    return [asset.href, stat?.size, stat?.isFile() ? contentHash(asset.path, stat.size) : '']
   })
   const materialKey = createHash('sha256').update(JSON.stringify([files, draft?.href, materials, materialError])).digest('hex')
   return {
@@ -840,15 +869,15 @@ function manualDraft(workId, channelId, scheduledAt = '', expectedKey = '', { re
 }
 
 // A browser observation confirmed by the operator is not a verified native identity.
-function validReportedId(id) {
-  return typeof id === 'string' && /^[a-zA-Z0-9_:-]{1,128}$/.test(id)
+function validReportedId(id, platform) {
+  return typeof id === 'string' && (/^[a-zA-Z0-9_:-]{1,128}$/.test(id) || platform === 'channels' && /^export\/[\w-]{20,120}$/.test(id))
 }
 
 function registerManualPublication(body) {
   const { workId, platform, contentType, status, account, scheduledAt = '', submittedAt = '', url = '' } = body
-  const fields = ['workId','platform','contentType','status','account','scheduledAt','submittedAt','url','materialKey','reportedWorkId']
-  if (Object.keys(body).some(key => !fields.includes(key)) || !['published','booked','queued'].includes(status) ||
-      (body.reportedWorkId != null && !validReportedId(body.reportedWorkId)) ||
+  const fields = ['workId','platform','contentType','status','account','scheduledAt','submittedAt','url','materialKey','reportedWorkId','reviewStatus','uploadStatus']
+  if (!reportedPhases(body) || Object.keys(body).some(key => !fields.includes(key)) || !['published','booked','queued'].includes(status) ||
+      (body.reportedWorkId != null && !validReportedId(body.reportedWorkId, body.platform)) ||
       !account || account !== textField(account, 128) || url !== textField(url, 2000) || !body.materialKey) {
     return { errorStatus:400, error:'请明确选择手动登记状态、平台账号并提交原素材指纹。' }
   }
@@ -876,6 +905,7 @@ function registerManualPublication(body) {
   }
   const plan = { workId, platform, contentType, status, account, scheduledAt, url, note:channel.note,
     source:'manual', verified:false, materialKey:draft.sourceMaterialKey }
+  Object.assign(plan, reportedPhases(body))
   if (body.reportedWorkId) plan.reportedWorkId = body.reportedWorkId
   if (status !== 'booked') plan.submittedAt = submittedAt.replace('T', ' ')
   if (status === 'published') plan.publishedAt = plan.submittedAt
@@ -1801,6 +1831,7 @@ function recordReceipt(workId, platformId, receiptBody, task, update = {}, verif
     if (!verified && !task) {
       plan.source = 'manual'
       plan.verified = false
+      Object.assign(plan, reportedPhases(receiptBody))
       if (receiptBody.reportedWorkId) plan.reportedWorkId = receiptBody.reportedWorkId
     }
     if (receipt.platformWorkId) plan.platformWorkId = receipt.platformWorkId
@@ -2298,19 +2329,37 @@ function runningSessions() {
   return Object.fromEntries(sessions)
 }
 const reviewSessions = db.prepare('SELECT id,work_id AS workId,status,created_at AS createdAt,updated_at AS updatedAt FROM work_reviews ORDER BY rowid DESC')
-const sessionHistory = createSessionHistory(db,(kind,id) => {
-  if (kind === 'review') return workReviews.get(id)
-  if (kind === 'handoff') {
-    const task = handoffs.get(id)
-    if (!task) return null
-    const runtime = localBotIds.includes(task.botId) && botRuntimes.get(task.botId)
-    return { ...task, busy: runtime?.status === 'running' && runtime.handoffId === id }
+const sessionThreads=db.prepare("SELECT 'thread:'||bot_id||':'||id AS id,updatedAt,'done' AS status FROM bot_runtime_threads")
+function sessionInventory(publish,snap=catalog()) {
+  if (!publish) {
+    publish=listTaskRows.all().map(row=>hydrateTask(row,snap))
   }
-  const row = getTaskRow.get(id)
-  return row && {status:row.status,updatedAt:row.updated_at,result:JSON.parse(row.result_json),busy:runningIds().includes(id)}
-})
+  const running=runningSessions()
+  const works=new Map(snap.data.works.map(w=>[w.id,w]))
+  const tasks=publish.map(task=>task.status==='failed' && (works.get(task.workId)?.channels[task.platform]?.status==='published' || sessionHistory.resolution(task.id,task.updatedAt))
+    ? {...task,superseded:true} : task)
+  return [['publish',tasks],['review',reviewSessions.all()],['handoff',handoffs.listAll()],['thread',sessionThreads.all()]]
+    .flatMap(([kind,items])=>items.map(task=>({kind,task:{...task,busy:!!running[task.id] || task.busy}})))
+}
+const sessionHistory=createSessionHistory(db,(kind,id)=>sessionInventory().find(row=>row.kind===kind && row.task.id===id)?.task,sessionInventory)
 const collaboration = createCollaboration({ db, handoffs, workReviews, catalog, workHandoffPacket, runQualityHandoff, runRepairHandoff, botEnabled })
-const storage = createStorage({root,db,catalog,executing:runningIds})
+const creativeDrafts=createCreativeDrafts({db,catalog,publishDetails,transaction,active:(id,p)=>activeTasksForChannel.all(id,p).length>0})
+const journal=createJournal({db,transaction})
+const experience=createExperience({db,transaction})
+async function contextFor(work,works,assets,data) {
+  const current=()=>workContext({workspace,work,works,drafts:creativeDrafts})
+  const context=current()
+  if(context.status==='unconfigured') return context
+  const main=assets?.get(work.video?.href?.slice('/asset/'.length))
+  const tracked={}
+  const progress=await productionProgress(workspace,context,main,tracked)
+  const latest=current()
+  if(latest.bindingKey!==context.bindingKey) return withProgress(latest,{state:'unknown',scope:'master',steps:[],next:'工程绑定已变化，请重新核对。'})
+  latest.experience=experience.read(work,data,trafficSync.mergeSnapshots(data),reviewSessions.all())
+  return journal.attach(withProgress(latest,progress),progress?.evidenceKey?tracked:null)
+}
+const creativeSessions=createCreativeSessions({db,workspace,catalog,transaction,contextFor,journal})
+const storage = createStorage({root,db,catalog,handoffs,executing:runningIds})
 const pumpCollaboration = () => { if (!stopping) collaboration.pump() }
 const messages = createMessageCenter(db)
 let lastMessageScan, updateReady, scanFailed = false
@@ -2322,10 +2371,16 @@ function scanMessages() {
   if (!messageTitles) catalog()
   const traffic=trafficSync.noticeState?.() ?? {}
   traffic.eligible=Array.from(messageTitles,([workId,title])=>({workId,title}))
-  const items = [...publishNotices(db,now), ...collectionNotices(db,now,traffic,stickerSync.state?.() ?? {}),
+  const items = [...moderationNotices(listPlans.all(),messageTitles,now), ...publishNotices(db,now), ...collectionNotices(db,now,traffic,stickerSync.state?.() ?? {}),
     {id:'system:version',key:currentVersion,title:'洞察工作台',at:now,category:'系统',summary:`当前版本 v${currentVersion}`,pending:false,preference:'none'}]
   if (updateReady) items.push({id:'system:update',key:updateReady,title:'洞察工作台',at:now,category:'系统',summary:`新版本 v${updateReady} 已就绪`,pending:false,preference:'none'})
   for (const item of items) {
+    if (item.target?.kind==='publish' && item.key==='failed') {
+      const row=getTaskRow.get(item.target.id)
+      const decision=row?.status==='failed' && sessionHistory.resolution(row.id,row.updated_at)
+      if (decision) Object.assign(item,{pending:false,notify:false,preference:'none',key:decision.decision,
+        summary:decision.decision==='handled'?'发布失败 · 已处理':'发布失败 · 已忽略',at:now})
+    }
     const title = messageTitles.get(item.target?.workId)
     if (title && item.target.kind !== 'work') item.title=title
   }
@@ -2339,6 +2394,11 @@ function refreshMessages() {
     scanFailed=true
   }
 }
+function expireSessionHistory() {
+  if (!stopping) try { transaction(sessionHistory.expire) } catch (error) { console.error('整理历史会话失败',error.message) }
+}
+setImmediate(expireSessionHistory)
+setInterval(expireSessionHistory,3600000).unref()
 const messageTimer = setInterval(refreshMessages,3000).unref()
 const collaborationTimer = setInterval(pumpCollaboration, 5000).unref()
 setImmediate(pumpCollaboration)
@@ -2361,6 +2421,12 @@ const server = createServer(async (req, res) => {
   if (!hosts.has(req.headers.host)) return response(res, 403, { error: '请使用本机地址访问。' })
   try {
     const { pathname, searchParams } = new URL(req.url, `http://${req.headers.host}`)
+    if (req.method === 'GET' && pathname === '/') {
+      // Radix dialogs inject react-remove-scroll-bar's zero-gap stylesheet. Pin that
+      // exact style element only; inline style attributes and scripts stay blocked.
+      const scrollLock = 'sha256-nzTgYzXYDNe6BAHiiI7NNlfK8n/auuOAhh2t92YvuXo='
+      res.setHeader('Content-Security-Policy', `${res.getHeader('Content-Security-Policy')}; style-src-elem 'self' '${scrollLock}'`)
+    }
     const extensionRoute = (req.method === 'GET' && pathname === '/api/accounts') || pathname === '/api/publish' || pathname === '/api/publish-manual' || pathname === '/api/publish-watch' || pathname === '/api/publish-receipt' || pathname.startsWith('/asset/')
     if (req.headers.origin === extensionOrigin && extensionRoute) {
       res.setHeader('Access-Control-Allow-Origin', extensionOrigin)
@@ -2519,6 +2585,66 @@ const server = createServer(async (req, res) => {
         return response(res, 200, await updateStatus(true))
       }
     }
+    if (pathname === '/api/creative-context') {
+      if(req.method!=='GET' || token!=null || req.headers['sec-fetch-site'] && !['same-origin','none'].includes(req.headers['sec-fetch-site'])) return response(res,403,{error:'仅支持本机查询。'})
+      const id=searchParams.get('workId'),kind=searchParams.get('kind')
+      const detail=searchParams.get('detail')==='experience'
+      if(!id || searchParams.size!==(detail?3:2) || !['idea','script','copy','video','code','analysis','review','general'].includes(kind)) return response(res,400,{error:'作品或工作类型无效。'})
+      const {data,assets}=catalog(),work=data.works.find(w=>w.id===id)
+      if(!work) return response(res,404,{error:'未找到作品。'})
+      const context=await contextFor(work,data.works,assets,data)
+      return response(res,200,publicContext(context,kind,detail))
+    }
+    if (pathname === '/api/creative-journal/note') {
+      if(req.method!=='POST' || token!=null || searchParams.size || req.headers.origin || req.headers['sec-fetch-site'] || req.headers['x-desk-note']!=='1') return response(res,403,{error:'仅支持本地创作记录接口。'})
+      const body=await requestObject(req,res,12288)
+      if(!body) return
+      if(body.action!=='note') return response(res,403,{error:'仅可追加 AI 续做记录。'})
+      const result=await creativeSessions.handle(body,null)
+      return response(res,result.code||200,result)
+    }
+    if (pathname === '/api/creative-sessions') {
+      const deny=()=>response(res,403,{error:'请在本机洞察中操作创作会话。'})
+      if(token!=null || req.headers['sec-fetch-site'] && !['same-origin','none'].includes(req.headers['sec-fetch-site'])) return deny()
+      let body=null
+      if(req.method==='POST') {
+        if(searchParams.size || req.headers.origin!==`http://${req.headers.host}` || req.headers['sec-fetch-site']!=='same-origin' || req.headers['x-desk-session']!=='1') return deny()
+        body=await requestObject(req,res,16384)
+        if(!body) return
+        if(body.action==='note') return deny()
+        if(['experience','retire'].includes(body.action)) {
+          const {data}=catalog(),work=data.works.find(w=>w.id===body.workId)
+          if(!work || workContext({workspace,work,works:data.works,drafts:creativeDrafts}).status==='unconfigured') return deny()
+          const result=experience.save(body,data)
+          return response(res,result.code||200,result)
+        }
+      } else if(req.method!=='GET' || searchParams.size && (searchParams.size!==1 || !searchParams.has('workId'))) return deny()
+      const result=await creativeSessions.handle(body,searchParams.get('workId'))
+      return response(res,result.code||200,result)
+    }
+    if (pathname === '/api/creative-drafts' || pathname === '/api/creative-drafts/save') {
+      const save=pathname.endsWith('/save')
+      const deny=()=>response(res,403,{error:'请从洞察作品详情确认，或使用本地草稿接口。'})
+      if(token!=null || req.headers['sec-fetch-site'] && !['same-origin','none'].includes(req.headers['sec-fetch-site'])) return deny()
+      if(req.method==='GET' && !save) {
+        if(searchParams.size===1 && searchParams.get('summary')==='1') return response(res,200,creativeDrafts.summary())
+        const workId=searchParams.get('workId')
+        if(!workId || workId.length>200 || searchParams.getAll('workId').length!==1) return response(res,400,{error:'缺少有效作品编号。'})
+        if(searchParams.has('platform')) {
+          const result=creativeDrafts.run({workId,action:'preflight',platform:searchParams.get('platform')})
+          return response(res,result.code||200,result)
+        }
+        return response(res,200,creativeDrafts.list(workId))
+      }
+      if(req.method!=='POST' || searchParams.size) return response(res,405,{error:'不支持的草稿操作。'})
+      if(save ? req.headers.origin || req.headers['x-desk-draft']!=='1' :
+        req.headers.origin!==`http://${req.headers.host}` || req.headers['sec-fetch-site']!=='same-origin' || req.headers['x-desk-decision']!=='1') return deny()
+      const body=await requestObject(req,res,160*1024)
+      if(!body) return
+      if(save ? body.action!=='save' : !['adopt','undo'].includes(body.action)) return deny()
+      const result=creativeDrafts.run(body,!save)
+      return response(res,result.code||200,result)
+    }
     if (pathname === '/api/work-comments') {
       if (req.headers['sec-fetch-site'] && !['same-origin', 'none'].includes(req.headers['sec-fetch-site'])) {
         return response(res, 403, { error: '请从本地工作台读取评论。' })
@@ -2540,8 +2666,31 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && pathname === '/api/catalog') return response(res, 200, catalogPayload())
     if (req.method === 'GET' && pathname === '/api/browser/profiles') {
       const info = await readBrowserProfiles().catch(() => null)
-      return info && !info.error && Array.isArray(info.profiles) ? response(res, 200, info)
+      return info && !info.error && Array.isArray(info.profiles) ? response(res, 200, { profiles: deskProfiles(info.profiles) })
         : response(res, 503, { error: '无法读取 Ego Lite 登录环境，请打开浏览器后重试。' })
+    }
+    if (req.method === 'POST' && pathname === '/api/browser/profile-preferences') {
+      const body = await requestObject(req, res, 4096)
+      if (!body) return
+      const { id, action, revision, alias } = body
+      if (!['rename','prefer','archive','restore'].includes(action) || !Number.isSafeInteger(revision) ||
+        (action === 'rename' && (typeof alias !== 'string' || alias.length > 60 || /[\x00-\x1f]/.test(alias))))
+        return response(res, 400, { error:'环境设置无效。' })
+      const info = await readBrowserProfiles().catch(() => null)
+      if (!info?.profiles?.some(p => p.id === id)) return response(res,409,{error:'登录环境不可用，请刷新。'})
+      const result = transaction(() => {
+        const rows = deskProfiles(info.profiles), current = rows.find(p => p.id === id)
+        if ((current.revision ?? 0) !== revision || current.name !== body.name || (current.archived && action !== 'restore'))
+          return { error:'环境已变更，请重新读取。' }
+        if (action === 'archive' && (current.isDefault || current.preferred || bindingReads.size ||
+          accountBindings.list().some(b => b.profileId === id) || [...loginWindows.values()].some(w => w.profileId === id && w.expires > Date.now())))
+          return { error:'默认、首选、已绑定或正在登录的环境不能归档。' }
+        if (action === 'prefer') db.prepare('UPDATE desk_profile_preferences SET preferred=0, revision=revision+1 WHERE preferred=1').run()
+        db.prepare('INSERT OR REPLACE INTO desk_profile_preferences(id,alias,preferred,archived,revision) VALUES(?,?,?,?,?)').run(
+          id, action === 'rename' ? alias.trim() : current.alias || '', Number(action === 'prefer' || !!current.preferred), Number(action === 'archive'), revision+1)
+        return { profiles: deskProfiles(info.profiles) }
+      })
+      return response(res,result.error ? 409 : 200,result)
     }
     if (req.method === 'POST' && ['/api/browser/profiles', '/api/accounts/binding'].includes(pathname)) {
       const body = await requestObject(req, res, 8192)
@@ -2557,7 +2706,7 @@ const server = createServer(async (req, res) => {
         bindingReads.add('create')
         try {
           const result = await createBrowserProfile(readBrowserProfiles, `洞察 ${platform} ${account}`.slice(0, 60).trim())
-          return response(res, result.error ? 503 : 201, result)
+          return response(res, result.error ? 503 : 201, result.error ? result : { ...result, profiles: deskProfiles(result.profiles) })
         } finally { bindingReads.delete('create') }
       }
       const action = body.action === undefined ? 'bind' : body.action
@@ -2587,7 +2736,7 @@ const server = createServer(async (req, res) => {
         const occupied = conflict()
         if (occupied && action !== 'check') return response(res, 409, { error: `此登录环境已绑定「${occupied.account}」，请使用独立环境。` })
         const profiles = await readBrowserProfiles().catch(() => null)
-        const profile = profiles?.profiles?.find(item => item.id === profileId)
+        const profile = deskProfiles(profiles?.profiles ?? []).find(item => item.id === profileId && !item.archived)
         if (!profile) return response(res, 409, { error: browserSessionProblem({ reason: 'profile_unavailable' }) })
         if (res.destroyed || stopping) return
         const info = await readBrowserSession({ action: action === 'bind' ? 'inspect' : action === 'login' ? 'login' : 'check', platform, profileId }).catch(() => null)
@@ -2596,7 +2745,7 @@ const server = createServer(async (req, res) => {
         if (action === 'login') {
           if (info?.status !== 'awaiting_login' || info.profileId !== profileId) return response(res, 409, { error: browserSessionProblem(info) })
           const id = randomUUID()
-          loginWindows.set(key, { id, account, aliases: aliasesBefore, bindingId: current?.id, revision: body.expectedRevision, expires: Date.now() + 330000 })
+          loginWindows.set(key, { id, profileId, account, aliases: aliasesBefore, bindingId: current?.id, revision: body.expectedRevision, expires: Date.now() + 330000 })
           return response(res, 200, { status: info.status, loginId: id, taskSpaceId: info.taskSpaceId, pageLabel: info.pageLabel })
         }
         const checkedAt = nowBeijing()
@@ -3048,9 +3197,15 @@ const server = createServer(async (req, res) => {
       return response(res, 201, { created: result.id, task: result.task, catalog: result.catalog })
     }
     if (req.method === 'POST' && pathname === '/api/agent/session-history') {
-      const body = await requestObject(req,res,2048)
+      const body = await requestObject(req,res,384*1024)
       if (!body) return
-      const result = transaction(() => sessionHistory.change(body))
+      const result = transaction(() => {
+        const changed=sessionHistory.change(body)
+        if (!changed.error && ['handled','ignored'].includes(body.action)) {
+          db.prepare(`UPDATE message_events SET unread=0,desktop_until=0 WHERE group_id=? AND unread=1`).run(`publish:${body.id}`)
+        }
+        return changed
+      })
       return response(res,result.errorStatus || 200,result)
     }
     if (req.method === 'POST' && pathname === '/api/agent/task-model') {
@@ -3248,7 +3403,8 @@ const server = createServer(async (req, res) => {
               const saved = JSON.parse(row.result_json)
               return row.mode !== 'receipt' || saved.accountBinding || saved.botBinding || saved.lookupOrigin
             })) return { errorStatus:409, error:'请通过原任务核对回执。' }
-        if (body?.reportedWorkId != null && !validReportedId(body.reportedWorkId)) return {errorStatus:400,error:'作品编号无效。'}
+        if (body?.reportedWorkId != null && !validReportedId(body.reportedWorkId, body.platform)) return {errorStatus:400,error:'作品编号无效。'}
+        if (body && !reportedPhases(body)) return {errorStatus:400,error:'上传、审核与发布状态不一致。'}
         if (body?.draftKey != null) {
           const original = publishDetails(body.workId, body.platform)
           if (!body.draftKey || original?.materialKey !== body.draftKey) return {errorStatus:409,error:'素材已变化，请重新核对作品。'}
@@ -3340,16 +3496,26 @@ const server = createServer(async (req, res) => {
         return response(res, 400, { error: '请选择该平台已有的账号。' })
       }
       const plan = { workId: work.id, platform: platform.id, status, scheduledAt, url, account, note: textField(body.note, 1000) }
-      if (platform.id==='xhs') {
+      const syncable=canSyncPublication(platform.id)
+      if (syncable) {
         const title=textField(body.platformTitle,256)
         if (title) plan.platformTitle=title
-        if (previousChannel?.publicationSync && previousChannel.account===account &&
-            previousChannel.status===status && previousChannel.platformTitle===title &&
+        if ((previousChannel?.publicationSync || previousChannel?.platformWorkId || previousChannel?.reportedWorkId || previousChannel?.reviewStatus || previousChannel?.uploadStatus) && previousChannel.account===account &&
+            previousChannel.status===status && (previousChannel.scheduledAt||'').replace(' ','T')===(scheduledAt||'') &&
             (previousChannel.publishedAt||'').replace(' ','T')===publishedAt && (previousChannel.url||'')===url) {
-          for (const key of ['publicationSync','platformWorkId','reportedWorkId','verified','source','receiptEvidence','submittedAt']) {
+          for (const key of ['publicationSync','platformWorkId','reportedWorkId','verified','source','receiptEvidence','submittedAt','materialKey','reviewStatus','uploadStatus']) {
             if(previousChannel[key]!==undefined) plan[key]=previousChannel[key]
           }
         }
+      }
+      for (const [key, choices] of Object.entries(planPhaseChoices(status))) {
+        if (!Object.hasOwn(body,key)) continue
+        if (!syncable || timed || active.length || previousChannel?.verified || previousChannel?.publicationSync || liveStates.includes(baseline?.status) || status==='skipped') {
+          return response(res,409,{error:'渠道已有核对记录或活动任务，无法手动修改分项状态。'})
+        }
+        if (body[key]==='') delete plan[key]
+        else if (choices.includes(body[key])) plan[key]=body[key]
+        else return response(res,400,{error:'上传、审核与发布状态不一致。'})
       }
       if (isWritten(contentKind(platform.id))) plan.contentType = contentKind(platform.id)
       if (previousChannel?.accountIdentity && previousChannel.status === plan.status &&
@@ -3367,8 +3533,8 @@ const server = createServer(async (req, res) => {
           if (platform.id === 'wechat') plan.contentType = 'video'
           saveTaskUpdate(timed, 'cancelled', { message: `已手动接管，停止本地自动跟进 · ${states[status]}` }, null, false, { manualTakeover })
         }
-        if(platform.id==='xhs') {
-          const old=db.prepare("SELECT payload FROM plans WHERE work_id=? AND platform='xhs'").get(work.id)
+        if(syncable) {
+          const old=db.prepare('SELECT payload FROM plans WHERE work_id=? AND platform=?').get(work.id,platform.id)
           if (status==='booked' && !plan.publicationSync) {plan.source='manual';plan.verified=false}
           publicationSync.auditManual(old && JSON.parse(old.payload),plan)
         }

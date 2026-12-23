@@ -4,7 +4,7 @@ import os
 import unittest
 from playwright.sync_api import sync_playwright
 
-SOURCE = (Path(__file__).resolve().parents[1] / 'chrome-extension/read-result.js').read_text('utf-8').replace('export function ', 'function ', 1)
+SOURCE = (Path(__file__).resolve().parents[1] / 'chrome-extension/read-result.js').read_text('utf-8').replace('export function ', 'function ')
 XHS = 'https://creator.xiaohongshu.com'
 NOTE = '0123456789abcdef01234567'
 URL = 'https://www.xiaohongshu.com/explore/' + NOTE
@@ -122,6 +122,13 @@ class Result(unittest.TestCase):
             '<div class="note-card__cover"><div class="play">▶</div><div class="play_time_wrap"><div class="play_time">00:45</div></div></div>'
             '<div class="note-card__row--time"><div class="note-card__schedule">定时发布</div>\n<div class="note-card__time">') + '</div>'
         self.assertEqual(self.read(native),expected)
+        review = native.replace('<span class="note-card__title">','<span class="note-card__tag">审核中</span><span class="note-card__title">')
+        self.assertEqual(self.read(review),dict(expected,reviewing=True))
+        for changed in [review.replace('审核中','审核未通过'),review.replace('审核中','已发布'),
+                        review.replace('定时发布','定时发布已取消'),review.replace(NOTE,'bad'),
+                        review.replace('08:05','08:05:01'),review+review,review.replace('审核中','审核中</span><span>审核失败'),
+                        review.replace('定时发布',''),review.replace('2026-06-03','2026-06-01')]:
+            self.assertIsNone(self.read(changed))
         self.assertIsNone(self.read(native.replace('00:45','00:99')))
         self.assertIsNone(self.read(native.replace('"noteId":','"noteType":"normal","noteId":')))
         for label in ['定时发布 ', '定时发布于 ', '定时发布：']:
@@ -164,6 +171,9 @@ class Result(unittest.TestCase):
         video = card.replace('mass-img','mass-video').replace('贴图无需开启','已开启')
         expected=dict(status='booked',account='合成账号',submittedAt='',scheduledAt='2026-06-03T00:00',url='',platformWorkId='')
         self.assertEqual(self.read(video+card,**args),expected)
+        review=card.replace('<em','<span class="weui-desktop-mass__status_text">审核中</span><em')
+        self.assertEqual(self.read(review,**args),dict(expected,reviewStatus='reviewing'))
+        self.assertIsNone(self.read(review.replace('审核中','审核未通过'),**args))
         self.assertEqual(self.read(card,**dict(args,lookupToday=False,scheduledAt=expected['scheduledAt'])),expected)
         for bad in [video,card+card,card.replace('明天','今天'),card.replace('明天','昨天'),card.replace('取消发表','已取消'),
                     card.replace('timer__list','other'),card.replace('tempkey','other'),card.replace('mp.weixin.qq.com','wrong.test'),
@@ -171,6 +181,78 @@ class Result(unittest.TestCase):
             self.assertIsNone(self.read(bad,**args))
         for change in [dict(account='其他账号'),dict(lookupToday=False),dict(scheduledAt='2026-06-03T00:01'),dict(contentType='video')]:
             self.assertIsNone(self.read(card,**dict(args,**change)))
+
+    def test_review_and_booking(self):
+        for platform, host, path, work in [
+            ('douyin','creator.douyin.com','/creator-micro/content/manage','1234'),
+            ('channels','channels.weixin.qq.com','/platform/post/list','export/'+'a'*30),
+            ('zhihu','www.zhihu.com','/creator/manage/creation/zvideo','12345'),
+            ('kuaishou','cp.kuaishou.com','/article/manage/video','3xabc'),
+            ('bilibili','member.bilibili.com','/platform/upload-manager/article','BV1234567890'),
+            ('wechat','mp.weixin.qq.com','/cgi-bin/home','abc')]:
+            with self.subTest(platform=platform):
+                args = dict(platform=platform,site='https://'+host,origin='https://'+host,path=path)
+                at = '2026-06-03T08:05'
+                row = f'''<div class="work-item" data-work-id="{work}" data-content-type="video" data-submitted-at="2026-06-02T08:05">
+                    <span class="title">合成标题</span><span class="status">审核中</span><span class="upload-status">上传成功</span></div>'''
+                booked = row.replace('data-submitted-at',f'data-scheduled-at="{at}" data-submitted-at')
+                expected = dict(status='booked',reviewStatus='reviewing',uploadStatus='uploaded',account='合成账号',submittedAt='',scheduledAt=at,url='',platformWorkId=work)
+                if platform == 'zhihu':
+                    self.assertIsNone(self.read(booked,**dict(args,path='/creator/manage/creation/video')))
+                self.assertEqual(self.read(booked,**args), expected)
+                self.assertEqual(self.read(booked.replace('审核中','审核通过'),**args), dict(expected,reviewStatus='approved'))
+                self.assertEqual(self.read(row,**args),dict(expected,status='queued',submittedAt='2026-06-02T08:05',scheduledAt=''))
+                self.assertNotIn('uploadStatus',self.read(booked.replace('<span class="upload-status">上传成功</span>',''),**args))
+                self.assertIn('账号',self.read(booked,account='其他账号',explain=True,**args)['reason'])
+                self.assertIn('预约',self.read(booked,scheduledAt='2026-06-03T09:00',explain=True,**args)['reason'])
+                for bad in [booked+booked,booked.replace('审核中','审核未通过'),booked.replace('审核中','审核中 · 已发布'),
+                            booked.replace('审核中','审核中 · 审核通过'),booked.replace(at,at+':01'),booked.replace(at,'2026-06-01T00:00'),
+                            row.replace('2026-06-02T08:05',at),booked.replace('审核中','审核中 · 已取消')]:
+                    self.assertIsNone(self.read(bad,**args))
+
+    def test_creator_table(self):
+        site='https://www.zhihu.com'
+        args=dict(platform='zhihu',site=site,origin=site,path='/creator/manage/creation/article',contentType='article')
+        table='''<table><thead><tr><th>文章标题</th><th>文章状态</th><th>发布时间</th></tr></thead>
+        <tbody><tr><td><a href="https://zhuanlan.zhihu.com/p/123">合成标题</a></td><td>已发布</td><td>2026-06-02 08:05</td></tr></tbody></table>'''
+        self.assertEqual(self.read(table,**args)['platformWorkId'],'123')
+        self.assertIsNone(self.read(table.replace('/p/','/draft/'),**args))
+        self.assertIsNone(self.read(table,**dict(args,contentType='video')))
+
+    def test_channels_native_scheduled_and_published(self):
+        site = 'https://channels.weixin.qq.com'
+        head = '<div class="finder-ui-desktop-menu__footer"><div class="account-info"><span class="name">demoCreator</span></div></div>'
+        work = 'export/' + 'a' * 30
+        eff_sec = int(1780445100)  # 2026-06-03T08:05+08:00
+        created_sec = int(1780358700)  # 2026-06-02T08:05+08:00
+        args = dict(platform='channels', site=site, origin=site, path='/platform/post/list',
+                    title='测试模型要占多少硬盘', body='这是用来核对平台标题和正文的测试作品，短标题和完整说明分别保存。',
+                    topics='#示例系列', account='demoCreator', accounts=['demoCreator'], lookupToday=True)
+        sched_card = '''<div class="post-feed-item"><div class="center-info"><div class="post-title">这是用来核对平台标题和正文的测试作品，短标题和完整说明分别保存。包含草稿二字
+#示例系列</div></div><div class="effective-time">将于2026年06月03日 08:05发表</div></div>'''
+        proj_sched = [dict(id=work, type='video', title='测试模型要占多少硬盘', shortTitleConflict=False,
+                           description='这是用来核对平台标题和正文的测试作品，短标题和完整说明分别保存。\n#示例系列',
+                           blocked=False, effectiveTime=eff_sec, createTime=created_sec, status=1, visibleType=1)]
+        self.assertEqual(self.read(sched_card, head=head, projections=proj_sched, **args),
+                         dict(status='booked', platformTitle='测试模型要占多少硬盘', account='demoCreator',
+                              submittedAt='', scheduledAt='2026-06-03T08:05', url='', platformWorkId=work))
+        # Missing account must NEVER be bypassed
+        self.assertIsNone(self.read(sched_card, head='', projections=proj_sched, **args))
+        # Mismatched effectiveTime or private visibleType or shortTitleConflict must reject
+        self.assertIsNone(self.read(sched_card, head=head, projections=[{**proj_sched[0], 'effectiveTime': eff_sec + 60}], **args))
+        self.assertIsNone(self.read(sched_card, head=head, projections=[{**proj_sched[0], 'blocked': True, 'visibleType': 2}], **args))
+        self.assertIsNone(self.read(sched_card, head=head, projections=[{**proj_sched[0], 'shortTitleConflict': True}], **args))
+        # Published native card with opacity:0 hover-hidden .opr and no shortTitle (matched by full description)
+        pub_card = '''<div class="post-feed-item"><div class="center-info"><div class="post-title">这是用来核对平台标题和正文的测试作品，短标题和完整说明分别保存。 #示例系列</div></div>
+          <div class="posted-info"><span class="time-label">2026年06月02日 08:05</span></div>
+          <div class="post-data"><div class="data-item"><i class="weui-icon-outlined-eyes-on"></i><span class="count">332</span></div></div>
+          <div class="opr" style="opacity:0"><div class="action-content">分享</div><div class="action-content">评论管理</div></div></div>'''
+        proj_pub = [dict(id=work, type='video', title='', shortTitleConflict=False,
+                         description='这是用来核对平台标题和正文的测试作品，短标题和完整说明分别保存。 #示例系列',
+                         blocked=False, effectiveTime=None, createTime=created_sec + 15, status=1, visibleType=1)]
+        self.assertEqual(self.read(pub_card, head=head, projections=proj_pub, **args),
+                         dict(status='published', account='demoCreator', submittedAt='2026-06-02T08:05',
+                              scheduledAt='', url='', platformWorkId=work))
 
     def test_conflicts(self):
         for args in [dict(site=XHS+'.invalid'), dict(origin='https://invalid.test'), dict(platform='wechat'),

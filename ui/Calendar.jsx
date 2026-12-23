@@ -1,7 +1,7 @@
 import React from 'react'
 import { editionForPlatform } from '../work-editions.mjs'
 import { Logo, useDesk } from './shared'
-import { Action, PageHead } from './ViewParts'
+import { Action } from './ViewParts'
 
 function CalendarEvent({ event }) {
   const { catalog, portraitCover, platformShortNames, platform } = useDesk()
@@ -18,8 +18,8 @@ function CalendarEvent({ event }) {
   </Action>
 }
 
-export function Calendar({ calendarMonth, setCalendarMonth }) {
-  const { catalog, distributionEntries, live, todayBeijing } = useDesk()
+export function Calendar({ calendarMonth, setCalendarMonth, works, entriesFor }) {
+  const { live, todayBeijing } = useDesk()
   const today = todayBeijing()
   const { year, month } = calendarMonth ?? today
   const offset = (new Date(Date.UTC(year, month - 1, 1)).getUTCDay() + 6) % 7
@@ -29,8 +29,8 @@ export function Calendar({ calendarMonth, setCalendarMonth }) {
   const byDay = new Map()
   let monthEvents = 0
   let unscheduledReady = 0
-  for (const work of catalog.works) {
-    for (const { id, channel, schedule } of distributionEntries(work)) {
+  for (const work of works) {
+    for (const { id, channel, schedule } of entriesFor(work)) {
       const released = live.has(channel.status) || channel.publishedAt
       const local = !released && channel.scheduledAt
       const records = []
@@ -71,11 +71,12 @@ export function Calendar({ calendarMonth, setCalendarMonth }) {
         event.preventDefault()
         shiftMonth(shift)
       }}>{label}</Action>)}
-    <Action className="btn btn-primary btn-sm" data-open-plan="">＋ 登记排期</Action>
   </>
   return <>
-    <PageHead title={`日历 · ${year} 年 ${month} 月`} actions={actions} />
-    <div className="cal-lg"><span>本月记录 {monthEvents}</span><span>未排期备稿 {unscheduledReady}</span></div>
+    <div className="cal-lg publish-month">
+      <h2>{year} 年 {month} 月</h2><span>本月记录 {monthEvents}</span><span>未排期备稿 {unscheduledReady}</span>
+      <div className="page-head-actions">{actions}</div>
+    </div>
     <section className="panel cal" aria-label="分发日历">
       <div className="cal-h">{['周一', '周二', '周三', '周四', '周五', '周六', '周日'].map(label => <div key={label}>{label}</div>)}</div>
       <div className="cal-g">{Array.from({ length: cellCount }, (_, index) => {

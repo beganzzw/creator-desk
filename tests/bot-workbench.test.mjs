@@ -17,7 +17,7 @@ if (process.argv.includes('--workbench-fixture')) {
     ensureFrontend: app => app, frontendCache: process.env.CREATOR_DESK_WORKSPACE,
   } })
   const unexpectedExecution = () => { throw new Error('Read-only workbench tests must not execute a publishing task') }
-  mock.module('../agent-models.mjs', { exports: { agentPiAvailable: () => false, listAgentModels: unexpectedExecution } })
+  mock.module('../agent-models.mjs', { exports: { agentPiAvailable: () => false, spawnBotPi: () => { throw new Error('Tests must not launch Bot Pi') }, listAgentModels: unexpectedExecution, spawnAgentPi: unexpectedExecution } })
   mock.module('../agent-runner.mjs', { exports: {
     createAgentRunner: () => ({ activeTaskId: () => '', checkingReceipt: () => false, start() {}, stop() {}, schedule: unexpectedExecution }),
     cleanupTaskSpaces: unexpectedExecution, handOffTaskSpace: unexpectedExecution, readYoutubeBotAccount: unexpectedExecution,
@@ -92,6 +92,8 @@ if (process.argv.includes('--workbench-fixture')) {
     const otherJob = await create('first', other.bot.id)
     const claim = await worker(author, 'claim', {})
     assert.equal(claim.handoff.id, queued.id)
+    assert.deepEqual((await request('/api/agent/status')).runningSessions, { [queued.id]: 'handoff' })
+    assert.deepEqual((await request('/api/catalog')).runningSessions, { [queued.id]: 'handoff' })
     // Legacy publication IDs, execution tokens and states belong exclusively to agent_tasks.
     const at = '2026-01-01 08:00:00'
     for (const status of ['queued', 'running', 'awaiting_login', 'awaiting_user', 'done', 'failed', 'cancelled']) {
@@ -131,7 +133,11 @@ if (process.argv.includes('--workbench-fixture')) {
     // Claiming another Bot's own job is the only expected mutation in this section.
     const afterClaim = snapshot()
     const version = await summary(4, 0)
-    assert.deepEqual((await request('/api/catalog')).agentBots.map(bot => bot.id), ['pi-local'])
+    const roster = (await request('/api/catalog')).agentBots
+    assert.deepEqual(roster.map(bot => bot.id), ['pi-local', 'local-review'])
+    assert.equal(roster[1].workspace, 'review')
+    assert.equal(roster[1].name, '复盘 Bot')
+    assert.ok(roster[1].profile.completionCriteria.includes('区分缺失与零值'))
     assert.equal((await request('/api/catalog')).agentBots[0].status, 'unavailable')
     assert.equal(await summary(4, 0), version)
     assert.deepEqual(snapshot(), afterClaim)

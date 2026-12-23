@@ -47,6 +47,7 @@ export const browserSessionMessages = {
   task_space_required: '任务已有浏览器空间，请先核对原页面位置。',
   browser_control_required: '浏览器控制权已交给你，请核对原页面后继续。',
   login_handoff_failed: '登录页交还未完成，请先核对原浏览器空间。',
+  browser_error: '读取平台页面失败，请检查 Ego Lite 浏览器后重试。',
   cleanup_failed: '核对空间未能正常结束，请核对浏览器后重试。',
   unverified_result: '未取得有效的账号核验结果，请核对浏览器后重试。',
 }

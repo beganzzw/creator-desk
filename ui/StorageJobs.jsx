@@ -59,9 +59,11 @@ function Manifest({ request, jobId, projectId }) {
   </details>
 }
 
-export const isProject = item => item.cacheKind === 'project' || item.category === 'project'
-const isDeep = item => item.cacheKind === 'deep' && !isProject(item)
-const isTimeline = item => !isProject(item) && !isDeep(item) && item.cacheKind !== 'webpack'
+export const isPurge = item => item.category === 'purge'
+export const isProject = item => !isPurge(item) && (item.cacheKind === 'project' || item.category === 'project')
+const isRemoval = item => isPurge(item) || isProject(item)
+const isDeep = item => item.cacheKind === 'deep' && !isRemoval(item)
+const isTimeline = item => !isRemoval(item) && !isDeep(item) && item.cacheKind !== 'webpack'
 
 function Paths({ paths }) {
   return paths?.length ? <details className="storage-manifest"><summary>文件清单（{paths.length}）</summary><pre tabIndex={0}>{paths.join('\n')}</pre></details> : null
@@ -91,6 +93,15 @@ function RemovalScope({ removal, versions, compact = false }) {
   </div>
 }
 
+function PurgeScope({ item }) {
+  return <div className="storage-scope-box danger">
+    <strong>永久删除以下目录及全部文件</strong>
+    <ul className="storage-code-list">{item.purge?.roots?.map(path => <li key={path}><code>{path}</code></li>)}</ul>
+    <strong>从工作台作品列表移除的作品编号</strong>
+    <ul className="storage-code-list">{item.workIds?.map(id => <li key={id}><code>{id}</code></li>)}</ul>
+  </div>
+}
+
 function Remaining({ item }) {
   const { remaining, unverifiedCount, pendingFile } = item
   const pending = unverifiedCount > 1 ? `中断后待核对 ${unverifiedCount} 个文件`
@@ -102,8 +113,8 @@ function Remaining({ item }) {
 function Items({ job, request }) {
   const preview = job.kind === 'preview'
   return <ul className="storage-items">{job.items.map(item => {
-    const reason = item.reason || (isProject(item) && item.removal?.reason)
-    const runningProject = job.status === 'running' && isProject(item) && item.status === 'running'
+    const reason = item.reason || (isPurge(item) ? item.purge?.reason : isProject(item) && item.removal?.reason)
+    const runningProject = job.status === 'running' && isRemoval(item) && item.status === 'running'
     const stopped = item.status === 'pending' && job.status !== 'running'
     const tone = failures.has(item.status) ? 'warn' : ['done', 'ready'].includes(item.status) ? 'good' : item.status === 'running' ? 'info' : ''
     const readbackTone = item.readback === true ? 'good' : (item.readback === false || item.status === 'readback_failed') ? 'warn' : ''
@@ -117,8 +128,8 @@ function Items({ job, request }) {
         </div>
         <div className="storage-item-metrics">
           {isDeep(item) && <span>{item.categoryLabel || item.category}{preview ? `，${item.fileCount} 个文件，${size(item.bytes)}` : ''}</span>}
-          {isProject(item) && preview && <span>{item.fileCount} 个文件，{size(item.bytes)}</span>}
-          {preview && !isProject(item) && !isDeep(item) && item.status === 'ready' && <span>{item.cacheKind === 'webpack' ? `Webpack 编译缓存 ${item.packCount} 个` : `PNG ${item.pngCount} 张，标记 ${item.markerCount} 个`}，{size(item.bytes)}</span>}
+          {isRemoval(item) && preview && <span>{item.fileCount} 个文件，{size(item.bytes)}</span>}
+          {preview && !isRemoval(item) && !isDeep(item) && item.status === 'ready' && <span>{item.cacheKind === 'webpack' ? `Webpack 编译缓存 ${item.packCount} 个` : `PNG ${item.pngCount} 张，标记 ${item.markerCount} 个`}，{size(item.bytes)}</span>}
           {!preview && <span>已移除 {item.removed} 个文件，{size(item.removedBytes)}，卷可用空间变化 {delta(item.freeDelta)}</span>}
         </div>
       </div>
@@ -128,11 +139,11 @@ function Items({ job, request }) {
       </div> : item.description && <div className="storage-path">{item.description}</div>)}
       {!preview && <Remaining item={item} />}
       {reason && <p className={failures.has(item.status) ? 'form-error' : 'storage-path'}>{reason}</p>}
-      {isProject(item) && hasScope(item.removal) ? <RemovalScope removal={item.removal} compact={!preview} /> : <div className="storage-item-paths">
+      {isPurge(item) ? <PurgeScope item={item} /> : isProject(item) && hasScope(item.removal) ? <RemovalScope removal={item.removal} compact={!preview} /> : <div className="storage-item-paths">
         <code className="storage-path">{item.relativePath}</code>
         {item.directory && <div className="storage-path">候选目录 <code>{item.directory}</code></div>}
       </div>}
-      {request && !preview && !((isDeep(item) || isProject(item)) && item.paths?.length) && (item.manifestHash || ['partial', 'done', 'readback_failed', 'failed'].includes(item.status))
+      {request && !preview && !((isDeep(item) || isRemoval(item)) && item.paths?.length) && (item.manifestHash || ['partial', 'done', 'readback_failed', 'failed'].includes(item.status))
         ? <Manifest request={request} jobId={job.id} projectId={item.projectId} />
         : <Paths paths={item.paths} />}
     </li>
@@ -148,6 +159,55 @@ function usePlanExpiry(job) {
     return () => clearTimeout(timer)
   }, [deadline])
   return { expired: expired || !job.planId, valid: () => deadline > Date.now() && !!job.planId }
+}
+
+function sameScope(expected, actual) {
+  if (!Array.isArray(expected) || !Array.isArray(actual) || expected.length !== actual.length) return false
+  const values = new Set(actual)
+  return values.size === expected.length && expected.every(value => values.has(value))
+}
+
+export function PurgeConfirmation({ job, project, close, confirm }) {
+  const [checked, setChecked] = useState(false)
+  const [title, setTitle] = useState('')
+  const { expired, valid } = usePlanExpiry(job)
+  const [item] = job.items
+  const matches = job.items.length === 1 && project?.purge && item.projectId === project.projectId &&
+    isPurge(item) && item.cacheKind === 'project' && item.title?.trim() && item.title === project.title &&
+    item.purge?.roots?.length > 0 && sameScope(project.purge.roots, item.purge.roots) &&
+    item.workIds?.length === 1 && sameScope(project.workIds ?? project.versions.map(version => version.workId), item.workIds) &&
+    Array.isArray(item.paths) && item.paths.length > 0 && item.paths.length === item.fileCount &&
+    item.paths.every(path => typeof path === 'string' && path.length > 0) && Number.isFinite(item.bytes) && item.bytes >= 0
+  const reason = job.error || item?.reason || item?.purge?.reason || project?.purge?.reason ||
+    (!matches ? '删除范围与所选作品不符或文件清单不完整' :
+      item.status !== 'ready' ? '作品未通过预检' : expired ? '预检单已失效' : '')
+  const allowed = !reason && checked && title === item.title
+  return <Modal id="storage-purge" titleId="storage-purge-title" setDialog={close} aria-describedby="storage-purge-risk">
+    <DialogHeader id="storage-purge" titleId="storage-purge-title" title="彻底删除作品">{project?.title || item?.title}</DialogHeader>
+    <div className="dialog-body">
+      {reason && <p className="form-error" role="alert">{reason}</p>}
+      {matches && <>
+        <div className="storage-remove-stat"><span>预计永久移除</span>
+          <strong>共 {item.fileCount} 个文件，{size(item.bytes)}（{item.bytes.toLocaleString('zh-CN')} B）</strong>
+        </div>
+        <PurgeScope item={item} />
+        <div className="storage-manifest"><strong>全部文件清单（{item.fileCount}）</strong><pre tabIndex={0}>{item.paths.join('\n')}</pre></div>
+      </>}
+      <div className="storage-risk-box">
+        <p id="storage-purge-risk">上述目录内的原片、工程、成片、交付包及其他文件将永久删除，不留核验归档，删除后不可恢复。目录外的文件不受影响。</p>
+        <label className="storage-confirm-check"><input type="checkbox" disabled={!!reason} checked={checked}
+          onChange={event => setChecked(event.target.checked)} />我确认彻底删除此作品及上述目录内的全部文件</label>
+        <label>手输作品标题「{item?.title}」<input type="text" aria-label="作品标题" autoComplete="off" disabled={!!reason}
+          value={title} onChange={event => setTitle(event.target.value)} /></label>
+      </div>
+    </div>
+    <footer className="dialog-footer">
+      <Cancel id="storage-purge" />
+      <Action className="btn btn-primary" disabled={!allowed} onClick={() => {
+        if (allowed && valid()) confirm(job.planId, title)
+      }}>确认彻底删除作品</Action>
+    </footer>
+  </Modal>
 }
 
 export function ProjectConfirmation({ job, project, close, confirm }) {
@@ -172,6 +232,10 @@ export function ProjectConfirmation({ job, project, close, confirm }) {
           <span>预计永久移除</span>
           <strong>共 {item.fileCount} 个文件，{size(item.bytes)}</strong>
         </div>
+        {item.archive && <div className="storage-scope-box keep">
+          <strong>删除前归档并校验 {item.archive.count} 个核验文件，{size(item.archive.bytes)}</strong>
+          <ul className="storage-code-list"><li><code>{item.archive.directory}</code></li></ul>
+        </div>}
         <RemovalScope removal={scope} versions={versions} />
         <Paths paths={item.paths} />
       </> : <>
@@ -241,7 +305,7 @@ function LiveRemovalReport({ job, item, cleanup, children }) {
     <div className="storage-live-head" role="status">
       <div className="storage-live-title">
         <span className="storage-pulse" aria-hidden="true" />
-        <strong>{cleanup ? '删除制作工程' : '删除制作工程预检'}{states[job.status]}</strong>
+        <strong>{isPurge(item) ? '彻底删除作品' : '删除制作工程'}{!cleanup && '预检'}{states[job.status]}</strong>
         <span className="storage-live-name">{item.title || item.relativePath}</span>
         {phase === 'readback' && <span className="gpill info">正在回读</span>}
         {checking && <span className="gpill info">正在预检文件</span>}
@@ -266,7 +330,7 @@ function LiveRemovalReport({ job, item, cleanup, children }) {
           <span>预计剩余 {duration(etaSeconds)}</span>}
       </div>
     </div>}
-    {hasScope(item.removal) ? <RemovalScope removal={item.removal} compact /> : <div className="storage-live-path">
+    {isPurge(item) ? <PurgeScope item={item} /> : hasScope(item.removal) ? <RemovalScope removal={item.removal} compact /> : <div className="storage-live-path">
       <code>{item.relativePath}</code>
     </div>}
   </section>
@@ -276,18 +340,20 @@ export function JobReport({ job, busy, retry, request, children }) {
   const cleanup = job.kind === 'cleanup'
   const failed = job.items.filter(item => failures.has(item.status))
   const rebuild = job.items.some(isTimeline) && job.rebuild
-  const project = job.items.find(isProject)
+  const project = job.items.find(isRemoval)
   const removal = !!project
+  const purge = job.items.some(isPurge)
+  const operation = purge ? '彻底删除作品' : removal ? '删除制作工程' : ''
   if (job.status === 'running' && removal && job.items.length === 1) {
     return <LiveRemovalReport job={job} item={project} cleanup={cleanup}>{children}</LiveRemovalReport>
   }
-  const category = removal ? 'project' : failed.find(isDeep)?.category
+  const category = purge ? 'purge' : removal ? 'project' : failed.find(isDeep)?.category
   const finished = job.items.filter(item => !['pending', 'running'].includes(item.status)).length
   return <section className="storage-report">
     <div className="storage-live-head" role="status">
       <div className="storage-live-title">
         {job.status === 'running' && <span className="storage-pulse" aria-hidden="true" />}
-        <strong>{removal ? (cleanup ? '删除制作工程' : '删除制作工程预检') : cleanup ? '清理' : '预检'}{states[job.status]}</strong>
+        <strong>{operation}{cleanup ? (removal ? '' : '清理') : '预检'}{states[job.status]}</strong>
         <span className="storage-live-time">{time(job.finishedAt || job.at)}</span>
       </div>
       <div className="storage-live-actions">{children}</div>
@@ -307,6 +373,6 @@ export function JobReport({ job, busy, retry, request, children }) {
     </div>}
     <Items job={job} request={request} />
     {!!failed.length && (!removal || job.items.length === 1) && job.status !== 'running' && <Action className="btn btn-pill" disabled={busy}
-      onClick={() => retry(failed.map(item => item.projectId), category)}>{removal ? '重新预检删除制作工程' : '仅对失败项重新预检'}</Action>}
+      onClick={() => retry(failed.map(item => item.projectId), category)}>{removal ? `重新预检${operation}` : '仅对失败项重新预检'}</Action>}
   </section>
 }

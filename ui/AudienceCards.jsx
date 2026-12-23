@@ -110,6 +110,9 @@ function Trend({ report, name }) {
 
 function Followers({ report, name }) {
   const { latest, accounts, gains } = report
+  if (!accounts.length) return <section className="panel audience-card fan-empty" aria-label="粉丝">
+    <div className="ph"><h3>粉丝</h3><span className="note">暂无粉丝快照</span></div>
+  </section>
   const dates = latest.rows.map(r => r.end.date).sort()
   const composition = [...latest.platforms].sort((a, b) => b.value - a.value)
   return <section className="panel audience-card" aria-label="粉丝">
@@ -165,7 +168,7 @@ function SnapshotCoverage({ summary, name, capturedText }) {
   </div>
 }
 
-function AccountSummary({ report, overview, name, parseTime, sync, onCollection }) {
+function AccountSummary({ report, overview, name, parseTime, sync, onCollection, showCollection }) {
   const { summary } = overview
   const { pendingCounts } = summary
   const pendingParts = [
@@ -179,8 +182,9 @@ function AccountSummary({ report, overview, name, parseTime, sync, onCollection 
   const releaseTime = formatClock(latest?.publishedAt, parseTime)
   return <section className="panel audience-card insights" aria-label="账号概况">
     <div className="ph"><h3>账号概况</h3><div className="capture-actions">
+      <button type="button" className="text-button" data-add-account="">新增账号</button>
       {sync && <OverviewCapture sync={sync} onCollection={onCollection} />}
-      <a className="link-more" href="#archive?view=analytics">数据复盘 ›</a>
+      {showCollection && <a className="link-more" href="#analytics?collection=1" onClick={onCollection}>采集工具 ›</a>}
     </div></div>
     <div className="insight-content">
       <div className="insight-stats">
@@ -205,19 +209,24 @@ function AccountSummary({ report, overview, name, parseTime, sync, onCollection 
   </section>
 }
 
-export default function AudienceCards({ catalog, sync, onCollection, report: passedReport, overview: passedOverview }) {
-  const { platformShortNames, platform, parseTime } = useDesk()
+export function useAudienceDay(externalDay) {
   const [today, setToday] = React.useState(() => todayBeijing().iso)
   React.useEffect(() => {
-    if (passedReport && passedOverview) return
+    if (externalDay) return
     const tick = () => setToday(todayBeijing().iso)
     const midnight = Date.parse(`${today}T00:00:00+08:00`) + 86400000
     const timer = setTimeout(tick, Math.max(0, midnight - Date.now()))
     return () => clearTimeout(timer)
-  }, [today, passedReport, passedOverview])
+  }, [today, externalDay])
+  return externalDay ?? today
+}
+
+export default function AudienceCards({ catalog, sync, onCollection, showCollection = true, today: day, report: passedReport, overview: passedOverview }) {
+  const { platformShortNames, platform, parseTime } = useDesk()
+  const today = useAudienceDay(day)
   const aliases = React.useMemo(() => aliasMap(catalog.accountAliases), [catalog.accountAliases])
   const report = React.useMemo(() => passedReport ?? followerReport(catalog.followerSnapshots, today, aliases), [passedReport, catalog.followerSnapshots, today, aliases])
   const overview = React.useMemo(() => passedOverview ?? accountOverview(catalog, today, report, { aliases }), [passedOverview, catalog, today, report, aliases])
   const name = id => platformShortNames[id] ?? platform(id)?.name ?? id
-  return <><Followers report={report} name={name} /><AccountSummary sync={sync} onCollection={onCollection} report={report} overview={overview} name={name} parseTime={parseTime} /></>
+  return <><Followers report={report} name={name} /><AccountSummary showCollection={showCollection} sync={sync} onCollection={onCollection} report={report} overview={overview} name={name} parseTime={parseTime} /></>
 }

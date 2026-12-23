@@ -201,7 +201,7 @@ export function loadCatalog(overrides, manualWorks = [], applyStickerSources) {
       delete edits.contentType
       // A receipt key describes the submitted version, never the current files.
       if (plan.materialKey) edits.submittedMaterialKey = plan.materialKey
-      for (const field of ['materialKey', 'images', 'assetErrors', 'title', 'body', 'copyText', 'copyFile']) delete edits[field]
+      for (const field of ['materialKey', 'images', 'assetErrors', 'title', 'body', 'copyText', 'copyFile', 'cover', 'covers']) delete edits[field]
       if (channel.assetErrors?.length && edits.status === 'prepared') delete edits.status
     } else if (edits.contentType && edits.contentType !== 'video') delete edits.contentType
     if (edits.account) edits.account = canonicalAccount(platform.basePlatform ?? plan.platform, edits.account)
@@ -213,5 +213,5 @@ export function loadCatalog(overrides, manualWorks = [], applyStickerSources) {
     work.channels[plan.platform] = merged
   }
 
-  return { assets, projectMappings: settings.projectMappings, data: { platforms: catalogPlatforms, states, works: [...works.values()], snapshots: [...snapshots.values()] } }
+  return { assets, coverlessDeliveries: settings.coverlessDeliveries, projectMappings: settings.projectMappings, data: { platforms: catalogPlatforms, states, works: [...works.values()], snapshots: [...snapshots.values()] } }
 }

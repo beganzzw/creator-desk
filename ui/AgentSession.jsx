@@ -3,6 +3,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import TaskComposer from './TaskComposer'
 import { SessionSidebar, TaskDetails } from './SessionPanels'
 import { Logo } from './shared'
+import { Modal, DialogHeader, Cancel, FormError } from './DialogParts'
 import { Action } from './ViewParts'
 import ResultContent from './ResultContent'
 import { HandoffRecord } from './HandoffDialog'
@@ -344,6 +345,33 @@ function PublicationActivity({ data, task, platformName }) {
   </div>
 }
 
+function FailureActions({entry,disabled,onHistory}) {
+  const [action,setAction]=useState('')
+  const [busy,setBusy]=useState(false)
+  const [error,setError]=useState('')
+  const {task}=entry
+  if (task.issueResolution) return <span className="work-sub">{task.issueResolution.decision==='handled'?'已处理':'已忽略'} · {new Date(task.issueResolution.decidedAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})}</span>
+  if (task.canResume || task.canCheckPublished || task.awaitingUpload || task.result?.chatRequested || task.result?.restartRequest || task.result?.receiptImmediate || task.details?.channel?.status==='published') return null
+  const label=action==='handled'?'标记已处理':'忽略此任务'
+  async function save() {
+    setBusy(true)
+    try { await onHistory(entry,action); setAction('') }
+    catch (e) { setError(e.message) }
+    finally { setBusy(false) }
+  }
+  return <>
+    <Action className="btn btn-soft btn-sm" disabled={disabled || busy} onClick={()=>setAction('handled')}>标记已处理</Action>
+    <Action className="text-button" disabled={disabled || busy} onClick={()=>setAction('ignored')}>忽略此任务</Action>
+    {action && <Modal id="failure-action" className="dialog-sm" titleId="failure-title" aria-describedby="failure-description" setDialog={()=>{if(!busy){setAction('');setError('')}}}>
+      <DialogHeader id="failure-action" titleId="failure-title" title={label}/>
+      <div className="dialog-body"><strong>{task.details?.work?.title || entry.workId}</strong>
+        <p id="failure-description">关闭这条待办并归档会话。保留原失败记录，发布状态不变。</p><FormError message={error}/>
+      </div>
+      <footer className="dialog-footer"><Cancel id="failure-action"/><Action className="btn btn-primary" disabled={disabled || busy} onClick={save}>确认{label}</Action></footer>
+    </Modal>}
+  </>
+}
+
 export default function AgentSession({ historyStates, onHistory, entries, bots, groups, activeId, onSelect, works, platformName, request, refresh, runtimeFeed, disabled,
   workspace, workspaceActive = false, workspaceKind = 'review', workspaceLabel = '复盘 Bot 工作区', activeBotId, onBotSelect, handoffProps, activeTaskId, onCheck, onStart, controls, onThread, canCreate, onCancel, onRemove, checkingIds = new Set() }) {
   const active = entries.find(item => item.id === activeId) ?? null
@@ -481,13 +509,14 @@ export default function AgentSession({ historyStates, onHistory, entries, bots, 
     </section>
     {shown && <TaskDetails entry={active} work={works.get(active.workId)} platformName={platformName} checkLabels={checkLabels} onClose={closeDetails}>
       {publishing && <div className="agent-session-actions">
+            {active.task.status==='failed' && <FailureActions key={active.id+active.task.updatedAt} entry={active} disabled={disabled || !!active.phase} onHistory={onHistory} />}
             {active.task?.canCheckPublished && <Action className="btn btn-soft btn-sm" onClick={() => onCheck?.(active.id, true)} disabled={disabled}>核对已发</Action>}
             {active.task?.status === 'queued' && active.task?.autoStart !== true && <Action className="btn btn-sm" onClick={() => onStart?.(active.id)} disabled={disabled}>启动 Bot</Action>}
             {active.task?.status === 'awaiting_user' && <Action className="btn btn-soft btn-sm" onClick={() => onCheck?.(active.id, false)} disabled={disabled || checkingIds.has(active.id)}>{checkingIds.has(active.id) ? '正在核对' : '立即核对'}</Action>}
             {active.task?.status === 'awaiting_user' && <Action className="text-button launch-btn" data-edit={active.workId} data-channel={active.task?.platform} disabled={disabled}>手动登记回执</Action>}
             {['queued', 'running', 'awaiting_login', 'awaiting_user'].includes(active.task?.status)
               ? <Action className="text-button" onClick={() => onCancel?.(active.id)} disabled={disabled}>取消</Action>
-              : active.task?.status !== 'done' && <Action className="text-button" onClick={() => onRemove?.(active.id)} disabled={disabled}>移出</Action>}
+              : active.task?.status !== 'done' && !active.task.issueResolution && <Action className="text-button" onClick={() => onRemove?.(active.id)} disabled={disabled}>移出</Action>}
       </div>}
     </TaskDetails>}
   </div>

@@ -545,7 +545,8 @@ test('failed preparation checks publication on the original task with explicit c
   assert.equal(waiting.result.receiptMaterials.title, '合成核对标题')
   assert.deepEqual(waiting.result.log[0], previous.log[0])
   assert.ok(waiting.result.log.some(entry => entry.status === 'failed' && entry.text === legacyTimeout))
-  await waitRecovery(() => row(id).status === 'done')
+  // The reader appends its diagnostic after the receipt transaction commits.
+  await waitRecovery(() => row(id).status === 'done' && JSON.parse(row(id).result_json).receiptChecks?.length)
   const completed = JSON.parse(row(id).result_json)
   assert.equal(completed.receipt.url, receipt.url)
   assert.equal(completed.receiptChecks.at(-1).reader, 'native-wechat')
@@ -724,4 +725,72 @@ test('receipt recovery prefers the existing prepared snapshot and keeps bound ch
   result = JSON.parse(row(id).result_json)
   assert.equal(result.receipt.videoId, videoId)
   assert.equal(db.prepare('SELECT count(*) AS n FROM agent_tasks WHERE work_id = ?').get(workId).n, 1)
+})
+
+
+test('extension account choices are read-only and manual receipts reject another platforms account', async () => {
+  const added = await request('/api/accounts', { action: 'add', platform: 'douyin', account: '合成抖音账号' })
+  assert.equal(added.code, 200)
+  const accounts = await fetch(origin + '/api/accounts', { headers: { origin: extension } })
+  assert.equal(accounts.status, 200)
+  assert.equal(accounts.headers.get('access-control-allow-origin'), extension)
+  assert.ok((await accounts.json()).accounts.some(row => row.platform === 'douyin' && row.account === '合成抖音账号'))
+  assert.equal((await request('/api/accounts', { action: 'add', platform: 'xhs', account: '不应写入' }, { origin: extension })).code, 403)
+  const foreign = await fetch(origin + '/api/accounts', { headers: { origin: 'chrome-extension://other' } })
+  assert.equal(foreign.status, 403)
+  const control = db.prepare("UPDATE bot_runtime_controls SET enabled=? WHERE bot_id='pi-local'")
+  control.run(0)
+  try {
+    work('manual-extension-account')
+    const draft = await fetch(origin + '/api/publish?workId=manual-extension-account&platform=xhs', {headers:{origin:extension}})
+    assert.equal((await draft.json()).watchEnabled, false)
+    const race = await watch('manual-extension-account', {platform:'xhs'})
+    assert.equal(race.code, 409)
+    assert.equal(race.data.code, 'BOT_STOPPED')
+    const body = { workId: 'manual-extension-account', platform: 'xhs', status: 'published', submittedAt: '2025-01-02T18:00', account: '合成抖音账号' }
+    assert.equal((await request('/api/publish-receipt', body, { origin: extension })).code, 400)
+    assert.equal((await request('/api/accounts', { action: 'add', platform: 'xhs', account: '合成小红书账号' })).code, 200)
+    assert.equal((await request('/api/publish-receipt', { ...body, account: '合成小红书账号' }, { origin: extension })).code, 200)
+    assert.equal(db.prepare("SELECT count(*) n FROM agent_tasks WHERE work_id='manual-extension-account'").get().n, 0)
+  } finally { control.run(1) }
+})
+
+test('conversational Shorts link wakes the original receipt task and rejects another video before a conversational recheck', async () => {
+  const result = taskId => JSON.parse(row(taskId).result_json)
+  const id = 'task-a7a7a7a7', workId = 'synthetic-link-receipt', videoId = 'ABCdef12345', account = '合成频道'
+  work(workId)
+  plan(workId, { status: 'pending', account, body: '标题：合成标题\n正文：测试' }, 'youtube')
+  const saved = { handedOffAt: '2025-01-02 11:10:00', preparedMaterials: { title: '合成标题', body: '测试' }, expectedAccount: account, autoStart: false }
+  db.prepare('INSERT INTO agent_tasks VALUES (?,?,?,?,?,?,?,?,?)').run(id, workId, 'youtube', 'receipt', 'awaiting_user', '', JSON.stringify(saved), '2025-01-02 11:00:00', '2025-01-02 11:10:00')
+  const attempt = async (reply, candidate) => {
+    writeFileSync(join(dir, `${id}.json`), JSON.stringify({receipt: {account, status:'published',submittedAt:'2025-01-03T11:10',videoId:candidate,channelId:'UC'+'a'.repeat(22),url:`https://youtube.com/shorts/${candidate}`,evidence:'合成平台记录'}}))
+    const r = await request('/api/agent/reply', {id,reply,status:'awaiting_user',updatedAt:row(id).updated_at})
+    assert.equal(r.data.action, 'chat', JSON.stringify(r.data))
+    assert.equal(r.data.task.result.chatRequested.tool, 'planning')
+  }
+  await attempt(`麻烦去后台查一下 https://www.youtube.com/shorts/${videoId} 现在公开了没`, '11111111111')
+  await waitRecovery(() => result(id).receiptChecks?.at(-1)?.outcome === 'write_rejected')
+  assert.equal(row(id).status,'awaiting_user')
+  assert.equal(result(id).receiptVideoId, videoId)
+  await attempt('你进行核对啊',videoId)
+  await waitRecovery(() => result(id).receiptChecks?.length === 2)
+  assert.equal(result(id).receiptChecks.at(-1).reader, 'native-youtube')
+  await waitRecovery(() => row(id).status === 'done')
+  assert.equal(result(id).receipt.videoId,videoId)
+})
+
+test('detail receipt distinguishes cached UI keys from real task IDs and preserves paused upload', async () => {
+  work('detail-check')
+  const target = { workId:'detail-check', platform:'xhs', manualPublished:true }
+  const {data:{taskId}} = await watch(target.workId,{platform:'xhs'})
+  db.prepare("UPDATE agent_tasks SET mode='prepare', status='awaiting_login', result_json=? WHERE id=?").run(JSON.stringify({waitReason:'upload',autoStart:true}),taskId)
+  const before = row(taskId)
+  for(const body of [target,{...target,id:'detail-check:xhs'}]) {
+    const reply=await request('/api/agent/check-receipt',body)
+    assert.equal(reply.code,409)
+    assert.match(reply.data.error,/待确认上传.*未固定发布账号/)
+  }
+  assert.equal((await request('/api/agent/check-receipt',{...target,id:taskId})).code,400)
+  assert.deepEqual(row(taskId),before)
+  assert.equal(db.prepare('SELECT count(*) n FROM agent_tasks WHERE work_id=?').get(target.workId).n,1)
 })

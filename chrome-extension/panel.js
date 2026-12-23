@@ -11,8 +11,10 @@ import {
   pickCoverAsset,
   uploadCreatorFile,
   uploadCreatorVideo,
+  videoProgress,
 } from './creator-page.js'
-import { deskRequest, fetchDraft, registerPublishWatch, watchSkipped, slot } from './desk-api.js'
+import { deskOrigin, deskRequest, fetchDraft, registerPublishWatch, watchSkipped, slot } from './desk-api.js'
+import { reportedPhases } from './publication-state.mjs'
 import { mountReceiptAccount, receiptAccountChoices } from './receipt-account.js'
 
 const written = draft => ['image_set','article'].includes(draft.contentType)
@@ -136,7 +138,7 @@ function syncButtons() {
   const manual = current.method === 'manual'
   const canPrepare = Boolean((site || written(draft)) && !draft.blocked)
   if (!canPrepare && manual) feedback('feedback', '当前平台视频需在平台手动上传并设置时间。', 'error')
-  const needsCheck = manual || draft.platform.id === 'wechat'
+  const needsCheck = manual || ['wechat','bilibili','youtube'].includes(draft.platform.id)
   const locked = pendingAction || receiptSaving || (needsCheck && !find('manual-account').checked)
   find('extra-only').disabled = locked
   syncReceiptSave()
@@ -144,7 +146,7 @@ function syncButtons() {
   find('auto-start-label').hidden = needsCheck
   find('schedule-only').hidden = !draft.scheduledAt
   find('schedule-only').disabled = locked
-  find('auto-box').querySelector('details:not(#preferences)').hidden = needsCheck
+  find('auto-box').querySelector('details:not(#preferences)').hidden = manual || draft.platform.id === 'wechat'
   const video = draft.assets.find(asset => /\.mp4$/i.test(asset.path))
   const cover = site ? pickCoverAsset(draft.assets, site) : null
 
@@ -160,15 +162,23 @@ function syncButtons() {
 
   const fileHandedOff = uploaded.has(uploadKey(current))
   find('upload').textContent = fileHandedOff ? '成片已传' : '仅传成片'
-  find('upload').disabled = pendingAction || fileHandedOff
-  find('autofill').disabled = pendingAction
-  find('upload-cover').disabled = pendingAction
+  find('upload').disabled = locked || fileHandedOff
+  find('autofill').disabled = locked
+  find('upload-cover').disabled = locked
 }
 
 function syncReceiptSave() {
+  find('add-receipt-account').disabled = receiptSaving || pendingAction || !current || !draft
   receiptAccountUI.update({ ...receiptAccountState, value: receipt.elements.account.value, saving: receiptSaving || pendingAction })
   receipt.querySelector('[type="submit"]').disabled = pendingAction || receiptSaving || !accountsReady || !receipt.elements.account.value || !current
 }
+
+find('add-receipt-account').addEventListener('click', async event => {
+  if (!event.isTrusted || pendingAction || receiptSaving || !current || !draft || ![deskOrigin,deskOrigin.replace('127.0.0.1','localhost')].includes(current.origin)) return
+  try {
+    await chrome.tabs.create({ windowId, active:true, url:`${current.origin}/#overview?accounts=${encodeURIComponent(draft.platform.id)}` })
+  } catch { feedback('receipt-feedback', '无法打开工作台账号管理。', 'error') }
+})
 
 async function loadReceiptAccounts() {
   if (!current || !draft) return
@@ -185,7 +195,7 @@ async function loadReceiptAccounts() {
     if (!same()) return
     if (!Array.isArray(data.accounts)) throw new Error('工作台未返回有效账号列表。')
     const { choices, selected } = receiptAccountChoices(data, draft.platform.id, draft.channel)
-    receipt.elements.account.value = choices.includes(chosen) ? chosen : selected
+    receipt.elements.account.value = choices.includes(chosen) ? chosen : selected || (choices.length === 1 ? choices[0] : '')
     receiptAccountState = { choices, disabled: !choices.length, loading: false, error: choices.length ? '' : '当前平台没有可选账号。' }
     accountsReady = true
     tools.accountChanged()
@@ -261,7 +271,13 @@ async function runAction(action, starting) {
     if (current !== task || abortController.signal.aborted) return
     await action(task, latest, abortController.signal)
   } catch (error) {
-    if (current === task) feedback('feedback', error.message, 'error')
+    if (current === task) {
+      const stopped = abortController.signal.aborted
+      if (document.querySelector('#steps [data-step=video][data-state=active]')) {
+        setStep('video', stopped ? 'warn' : 'error', stopped ? '已停止传输' : '传输中断')
+      }
+      feedback('feedback', stopped ? '已停止自动填写，请核对平台当前状态。' : error.message, 'error')
+    }
   } finally {
     abortController = null
     pendingAction = false
@@ -284,7 +300,9 @@ async function prepareManual(scheduleOnly) {
     const report = text => { if (current === task) feedback('feedback', text) }
     if (!scheduleOnly) resetSteps()
     if (written(details)) {
-      await runEditor(task, details, tabId, signal, report, scheduleOnly)
+      await runEditor(task, details, tabId, signal, report, scheduleOnly, count => {
+        if (current === task) setStep('video', 'running', `已核对 ${count}/${details.images.length} 张`)
+      })
       if (!scheduleOnly) {
         setStep('video','done',`${details.images.length} 张已核对`)
         setStep('copy','done','已回读')
@@ -315,13 +333,24 @@ async function prepareManual(scheduleOnly) {
   }, '正在核对发布页…')
 }
 
+async function reserveConfirmedVideo(task, site, tabId, signal) {
+  try {
+    const documentId = await checkBlankVideoPage(tabId, site, signal)
+    if (current !== task || !find('manual-account').checked || await activeEditor(task,site) !== tabId) throw Error(`${site.name}投稿页已切换，未上传。`)
+    signal.throwIfAborted()
+    await reserveEditor(task, tabId)
+    return documentId
+  } catch (error) { setStep('video','error',error.message); throw error }
+}
+
 async function runAutoFill({ fromAutoStart = false } = {}) {
   if (current?.method === 'manual') return fromAutoStart ? undefined : prepareManual(false)
   const site = adaptable[draft?.platform?.id]
   if (!site || draft.blocked) return
   const selection = current
   const wechat = site.id === 'wechat'
-  if (wechat && (fromAutoStart || !find('manual-account').checked)) return
+  const confirmedVideo = ['bilibili','youtube'].includes(site.id)
+  if ((wechat || confirmedVideo) && (fromAutoStart || !find('manual-account').checked)) return
   const permission = !fromAutoStart && allowCreatorPage(site).catch(error => error)
   if (fromAutoStart && !await hasCreatorPermission(site)) {
     feedback('feedback', `首次在${site.name}自动填写需授予页面权限，请点击「一键自动填好」。`)
@@ -334,12 +363,13 @@ async function runAutoFill({ fromAutoStart = false } = {}) {
       const denied = await permission
       if (denied) throw denied
       if (current !== task) return
-      if (!wechat) await switchToTargetTab()
+      if (!wechat && !confirmedVideo) await switchToTargetTab()
     }
     if (signal.aborted) return
     const prepared = current
     let documentId
-    const tabId = wechat ? await activeEditor(prepared,site) : prepared.tabId
+    const tabId = wechat || confirmedVideo ? await activeEditor(prepared,site) : prepared.tabId
+    if (confirmedVideo) documentId = await reserveConfirmedVideo(prepared, site, tabId, signal)
     if (wechat) {
       const [frame] = await chrome.scripting.executeScript({target:{tabId},func:inspectCreatorPage,args:[site]})
       documentId = frame?.documentId
@@ -488,10 +518,11 @@ find('auto-start').addEventListener('change', () => {
 find('autofill').addEventListener('click', () => runAction(async (task, details) => {
   const site = adaptable[details.platform.id]
   await allowCreatorPage(site)
+  if (['bilibili','youtube'].includes(site.id) && await activeEditor(task,site) !== task.tabId) throw Error(`请切回本次 ${site.name}投稿页。`)
   const results = await chrome.scripting.executeScript({
     target: { tabId: task.tabId },
     func: fillCreatorPage,
-    args: [site, details.materials, { includeTopics: find('opt-topics').checked }],
+    args: [site, details.materials, { copyOnly:true, includeTopics: find('opt-topics').checked }],
   })
   if (!results[0]?.result?.ok) throw new Error(results[0]?.result?.error ?? '发布表单暂时不可用。')
   setStep('copy', 'done', '标题与正文已填入并回读一致')
@@ -502,12 +533,17 @@ find('upload').addEventListener('click', () => runAction(async (task, details, s
   const site = adaptable[details.platform.id]
   const video = details.assets.find(asset => /\.mp4$/i.test(asset.path))
   await allowCreatorPage(site)
-  await uploadCreatorVideo(task.tabId, site, video, `${task.origin}${video.href}`, progress => {
+  const options = ['bilibili','youtube'].includes(site.id) ? {userInitiated:true, accountVerified:find('manual-account').checked,
+    documentId:await reserveConfirmedVideo(task, site, task.tabId, signal)} : {}
+  const result = await uploadCreatorVideo(task.tabId, site, video, `${task.origin}${video.href}`, (...progress) => {
     if (current === task) {
-      setStep('video', 'active', `正在传递成片 ${progress}%…`)
-      feedback('feedback', `正在向发布页传递成片 ${progress}%`)
+      setStep('video', 'active', videoProgress(...progress))
+      feedback('feedback', videoProgress(...progress))
     }
-  }, signal)
+  }, signal, options)
+  if (site.id === 'youtube' && !result?.ok) throw Error('YouTube 视频状态已变化，未重复上传。')
+  if (site.id === 'bilibili' && !result?.ok) throw Error('B站已有素材，未重复上传。')
+  if (site.id === 'channels' && !result?.ok) throw Error('视频号已有素材或正在上传，未重复上传。')
   uploaded.add(uploadKey(task))
   if (current !== task) return
   setStep('video', 'done', '成片已交给发布页上传')
@@ -518,7 +554,7 @@ find('upload-cover').addEventListener('click', () => runAction(async (task, deta
   const site = adaptable[details.platform.id]
   const cover = pickCoverAsset(details.assets, site)
   await allowCreatorPage(site)
-  const res = await uploadCreatorFile(task.tabId, site, cover, `${task.origin}${cover.href}`, { kind: 'cover', signal })
+  const res = await uploadCreatorFile(task.tabId, site, cover, `${task.origin}${cover.href}`, { kind: 'cover', signal, userInitiated:true, accountVerified:find('manual-account').checked })
   if (res.skipped) {
     setStep('cover', 'warn', res.reason)
     feedback('feedback', res.reason)
@@ -550,7 +586,10 @@ async function bookingDraft(task, original, fields) {
     receipt.elements.account.value === observed.account && receipt.elements.reportedWorkId.value === observed.platformWorkId &&
     Date.parse(at + ':00+08:00') > Date.now()
   const wxTimer = original.platform.id === 'wechat' && ['video','image_set'].includes(original.contentType || 'video') && observed?.platformWorkId === ''
-  if (!source || original.blocked || (!wxTimer && original.platform.id !== 'xhs') || original.work.id !== task.workId ||
+  const biliTimer = original.platform.id === 'bilibili' && (original.contentType || 'video') === 'video' && /^BV[\da-zA-Z]{10}$/.test(observed?.platformWorkId)
+  const ytTimer = original.platform.id === 'youtube' && (original.contentType || 'video') === 'video' && /^[\w-]{11}$/.test(observed?.platformWorkId)
+  const managerTimer = ['zhihu','kuaishou','douyin','channels'].includes(original.platform.id) && !!observed?.platformWorkId
+  if (!source || original.blocked || (!managerTimer && !wxTimer && !ytTimer && !biliTimer && original.platform.id !== 'xhs') || original.work.id !== task.workId ||
       task.materialKey !== original.materialKey || task.scheduledAt || observed?.status !== 'booked' ||
       fields.account !== observed.account || (fields.reportedWorkId || '') !== observed.platformWorkId || !matches()) {
     throw Error('预约信息与平台结果不一致，请重新核对。')
@@ -579,7 +618,15 @@ receipt.addEventListener('submit', async event => {
     if (!fields.reportedWorkId) delete fields.reportedWorkId
     const converted = fields.status === 'booked' && !draft.scheduledAt
     const manual = converted || task.method === 'manual'
+    const evidence = tools.evidence
     const binding = converted ? await bookingDraft(task, draft, fields) : task
+    if (evidence && tools.evidence === evidence && fields.status === evidence.status && fields.account === evidence.account &&
+        (fields.reportedWorkId || '') === evidence.platformWorkId && (fields.url || '') === (evidence.url || '') &&
+        (fields.submittedAt || '') === evidence.submittedAt && receipt.elements.scheduledAt.value === evidence.scheduledAt) {
+      const phases = reportedPhases(evidence)
+      if (!phases) throw Error('审核或上传状态与登记结果冲突，请重新读取。')
+      Object.assign(fields, phases)
+    }
     const result = await deskRequest(task.origin, manual ? '/api/publish-manual' : '/api/publish-receipt', {
       ...fields, workId:task.workId, platform:task.platform,
       ...(!manual && task.materialKey && {draftKey:task.materialKey}),

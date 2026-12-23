@@ -60,7 +60,7 @@ async function readTask(params, fetchTask) {
 }
 
 // Serialized into Page.evaluate. Every listing action is bound to its current channel and rows.
-export function inspectStudio({ studio, path, title, expectedAccounts, channelId, videoId, advance, after }) {
+export function inspectStudio({ studio, path, title, expectedAccounts, channelId, videoId, advance, after, syncList }) {
   const normalize = value => typeof value === 'string' ? value.trim().replace(/\s+/gu, ' ') : ''
   const route = location.pathname.replace(/\/$/, '')
   if (/^\/sorry(?:\/|$)/.test(route)) return { outcome: 'unavailable' }
@@ -80,11 +80,13 @@ export function inspectStudio({ studio, path, title, expectedAccounts, channelId
     const rootChannelId = route.match(/^\/channel\/(UC[\w-]{22})(?:\/dashboard)?$/)?.[1]
     return rootChannelId ? { channelId: rootChannelId, ...((channelId || expectedAccounts) && { account: accountName() }) } : null
   }
+  if (syncList && route.startsWith('/channel/') && route.split('/')[2] !== channelId) return { outcome: 'account_mismatch' }
   if (route !== path) return null
 
   if (videoId) {
     const hosts = shown(document, 'ytcp-video-metadata-editor, ytcp-video-info')
     const videos = hosts.map(node => node.video).filter(video => video?.videoId)
+    if (syncList && videos.some(v => v.videoId === videoId && v.channelId && v.channelId !== channelId)) return { outcome: 'account_mismatch' }
     if (title && videos.some(video => video.videoId === videoId && video.channelId === channelId &&
         video.title && normalize(video.title) !== normalize(title))) return { outcome: 'video_mismatch' }
     if (!videos.length || videos.some(video => video.videoId !== videoId ||
@@ -99,7 +101,27 @@ export function inspectStudio({ studio, path, title, expectedAccounts, channelId
     if (!status && isDraft !== true) return null
     const links = shown(document, 'a[href*="youtu"], #video-url')
       .map(el => el.localName === 'a' ? el.href : text(el))
-    return { privacy: status, seconds: publishedSeconds, isDraft: isDraft === true, links }
+    const detail = { privacy: status, seconds: publishedSeconds, isDraft: isDraft === true, links }
+    if (syncList) {
+      for (const video of matching) {
+        const entries = video.scheduledPublishingDetails?.scheduledPublishings
+        if (entries == null || Array.isArray(entries) && !entries.length) continue
+        const entry = Array.isArray(entries) && entries.length === 1 && entries[0]
+        const seconds = entry?.scheduledTimeSeconds
+        if (entry?.action !== 'SCHEDULED_PUBLISHING_ACTION_SET_PUBLIC' ||
+            entry.status !== 'SCHEDULED_PUBLISHING_STATUS_SCHEDULED' ||
+            !(typeof seconds === 'string' || Number.isSafeInteger(seconds)) || !/^[1-9]\d{9}$/.test(seconds) ||
+            detail.scheduledPublicSeconds && detail.scheduledPublicSeconds !== String(seconds)) {
+          detail.invalidSchedule = true
+        } else detail.scheduledPublicSeconds = String(seconds)
+      }
+      for (const field of ['timeScheduledPublishSeconds', 'scheduledPublishTimeSeconds', 'timeScheduledSeconds', 'timeSubmittedForReviewSeconds', 'timeSubmittedSeconds', 'reviewStatus', 'uploadStatus']) {
+        const evidence = values(field)
+        if (evidence.size > 1) return { outcome: 'unavailable' }
+        if (evidence.size) detail[field] = [...evidence][0]
+      }
+    }
+    return detail
   }
 
   const account = accountName()
@@ -127,12 +149,35 @@ export function inspectStudio({ studio, path, title, expectedAccounts, channelId
       if (id) ids.add(id)
     }
     entries.push([rowTitle, ...ids])
-    if (normalize(rowTitle) !== normalize(title)) continue
-    if (ids.size !== 1) return null
+    if (!syncList && normalize(rowTitle) !== normalize(title)) continue
     const label = text(row.querySelector('.tablecell-visibility'))
+    // Shorts drafts can lack a link and an assigned video ID. Keep them in
+    // the page count without opening them or considering them for publication.
+    if (syncList && ids.size===0 && /^(?:Draft|草稿)$/i.test(label)) {
+      matches.push({title:rowTitle,hint:'draft',label})
+      continue
+    }
+    if (ids.size !== 1) return null
     const hint = /^(?:Draft|草稿)$/i.test(label) ? 'draft'
       : /^(?:Scheduled|定时发布|已排程|已安排发布)$/i.test(label) ? 'scheduled' : ''
-    matches.push({ id: [...ids][0], hint })
+    const model = syncList && (row.video || row.data?.video)
+    const schedule = model?.scheduledPublishingDetails?.scheduledPublishings
+    const item = { id: [...ids][0], hint, ...(syncList && { title: rowTitle, label }) }
+    if (model && (model.videoId !== item.id || model.channelId !== channelId || normalize(model.title || '') !== normalize(rowTitle))) {
+      item.invalidModel = true
+    } else if (model) {
+      if (model.isDraft || model.draftStatus && model.draftStatus !== 'DRAFT_STATUS_NONE' || /FAILED|REJECTED|DELETED|ERROR/.test(model.status)) item.invalidModel = true
+      if (schedule != null && (!Array.isArray(schedule) || schedule.length)) {
+        const action = Array.isArray(schedule) && schedule.length === 1 && schedule[0]
+        if (action?.action !== 'SCHEDULED_PUBLISHING_ACTION_SET_PUBLIC' || action.status !== 'SCHEDULED_PUBLISHING_STATUS_SCHEDULED' ||
+            !/^[1-9]\d{9}$/.test(String(action.scheduledTimeSeconds)) || model.draftStatus !== 'DRAFT_STATUS_NONE' ||
+            !['VIDEO_PRIVACY_PRIVATE','VIDEO_PRIVACY_SCHEDULED'].includes(model.privacy)) item.invalidModel = true
+        else item.scheduledPublicSeconds = String(action.scheduledTimeSeconds)
+      }
+      if (model.reviewStatus) item.reviewStatus = model.reviewStatus
+      if (model.status === 'VIDEO_STATUS_UPLOADED') item.uploadStatus = 'uploaded'
+    }
+    matches.push(item)
   }
 
   const pagers = shown(document, 'ytcp-table-footer :is(#navigate-after, #next-page)')
@@ -143,7 +188,7 @@ export function inspectStudio({ studio, path, title, expectedAccounts, channelId
   const [next] = pagers
   const end = next.disabled === true || next.hasAttribute('disabled') || next.getAttribute('aria-disabled') === 'true'
   const footer = next.closest('ytcp-table-footer')
-  const range = text(footer).match(/(\d[\d,]*)\s*[-–—]\s*(\d[\d,]*)\s*(?:of|\/|共)\s*(\d[\d,]*)/i)
+  const range = text(footer).match(/(\d[\d,]*)\s*[-–—]\s*(\d[\d,]*)\s*(?:of|\/|(?:条[，,]\s*)?共)\s*(\d[\d,]*)/i)
   const signature = JSON.stringify([entries, matches, range?.[0], end])
   if (advance) {
     if (!end && advance === signature) next.click()
@@ -155,10 +200,10 @@ export function inspectStudio({ studio, path, title, expectedAccounts, channelId
     const [first, last, total] = range.slice(1).map(value => Number(value.replaceAll(',', '')))
     if (last - first + 1 !== rows.length || end !== (last === total)) return null
   }
-  return { account, matches, end, signature }
+  return { account, matches, end, signature, ...(syncList && range && { range: range.slice(1).map(v => Number(v.replaceAll(',', ''))) }) }
 }
 
-async function bounded(promise, ms) {
+export async function bounded(promise, ms) {
   let timer
   try {
     return await Promise.race([promise, new Promise((_, reject) => {
@@ -264,7 +309,7 @@ async function browse(page, task, deadline) {
   }
 }
 
-function beijingTime(seconds) {
+export function beijingTime(seconds) {
   if (!/^\d+$/.test(String(seconds ?? ''))) return ''
   const value = Number(seconds)
   const date = new Date(value * 1000)

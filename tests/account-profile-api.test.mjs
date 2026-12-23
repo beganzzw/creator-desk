@@ -41,6 +41,19 @@ after(async () => {
   db?.close(); rmSync(directory, { recursive: true, force: true })
 })
 
+test('new platform account persists across reads without binding, tasks or receipt changes',async()=>{
+  const before=db.prepare('select count(*) n from plans').get().n
+  const body={action:'add',platform:'zhihu',account:'  新增知乎用户  '}
+  const {data,code}=await request('/api/accounts',body)
+  assert.equal(code,200);assert.equal(data.canonical,'新增知乎用户')
+  assert.ok(data.catalog.accountRegistry.some(row=>row.platform==='zhihu' && row.canonical===data.canonical))
+  await request('/api/accounts',body)
+  const found=(await request('/api/accounts')).data.accounts.filter(row=>row.account===data.canonical)
+  assert.equal(found.length,1);assert.equal(found[0].binding,null)
+  assert.equal(db.prepare('select count(*) n from plans').get().n,before)
+  assert.equal(db.prepare('select count(*) n from agent_tasks').get().n,0)
+})
+
 test('account binding uses the actual Profile and identity, rejects stale writes and wrong logins', async () => {
   for (const account of ['合成账号甲', '合成账号乙']) assert.equal((await request('/api/accounts', { action: 'add', platform: 'douyin', account })).code, 200)
   assert.deepEqual((await request('/api/browser/profiles')).data.profiles, profiles)
@@ -134,4 +147,67 @@ test('unbind preserves identity conflicts and alias merge cannot erase distinct 
   assert.equal(merged.code, 409)
   assert.match(merged.data.error, /不能合并/)
   assert.equal((await request('/api/accounts')).data.accounts.find(row => row.account === bindingB.account).canonical, bindingB.account)
+})
+
+
+test('manual receipt only accepts accounts of its own platform', async () => {
+  work('synthetic-manual-account')
+  const name = '合成跨平台账号'
+  assert.equal((await request('/api/accounts', { action: 'add', platform: 'xhs', account: name })).code, 200)
+  const payload = { workId: 'synthetic-manual-account', platform: 'douyin', status: 'published', publishedAt: '2026-12-10T18:00' }
+  assert.equal((await request('/api/plans', { ...payload, account: name })).code, 400)
+  assert.equal((await request('/api/plans', { ...payload, account: '合成账号甲' })).code, 200)
+  assert.equal(JSON.parse(db.prepare('SELECT payload FROM plans WHERE work_id=?').get(payload.workId).payload).account, '合成账号甲')
+})
+
+test('login scopes completion to its profile, account and revision and checks are read only', async () => {
+  const base = { platform: 'douyin', account: '合成账号乙' }
+  const create = fields => request('/api/browser/profiles', { ...base, ...fields })
+  assert.equal((await create({ profileId:'other' })).code, 400)
+  assert.equal((await create({})).data.profile.name, '洞察 douyin 合成账号乙')
+  const path = '/api/accounts/binding'
+  const call = (action, extra) => request(path, { ...base, profileId:profiles[1].id, expectedRevision:null, action, ...extra })
+  assert.equal((await call('unknown')).code, 400)
+  assert.equal((await call('complete')).code, 409)
+  assert.equal((await call('login', { profileId: profiles[0].id })).code, 409)
+  session({reason:'login_required'})
+  assert.equal((await call('check')).data.status, 'awaiting_login')
+  const login = (await call('login')).data
+  assert.ok(login.loginId)
+  const complete = extra => call('complete', {loginId:login.loginId,...extra})
+  assert.equal((await complete({ loginId:'invalid' })).code,409)
+  assert.equal((await complete()).data.status,'awaiting_login')
+  session({identity: identity('9007199254740993003',base.account)})
+  assert.equal((await complete()).data.status,'mismatch')
+  session({identity: identity('9007199254740993002',base.account)})
+  assert.equal((await call('check')).data.status,'verified')
+  assert.equal((await request('/api/accounts')).data.bindings.length,1)
+  const saved = (await complete()).data
+  assert.equal(saved.binding.profileId, profiles[1].id)
+  assert.equal(saved.status,'verified')
+  assert.equal((await complete({ expectedRevision:1 })).code,409)
+  const again = (await call('login',{ expectedRevision:1 })).data
+  assert.equal((await complete({loginId:again.loginId, expectedRevision:1})).data.binding.revision,1)
+  assert.equal((await complete({loginId:again.loginId, expectedRevision:1})).code,409)
+  session()
+})
+
+test('environment preferences protect live bindings, default and stale revisions', async () => {
+  const idle = {id:'unused',name:'空白环境'}, primary={id:'main',name:'主环境',isDefault:true}
+  session({profiles:[...profiles,idle,primary]})
+  const change = (profile,action,revision=0,alias) => request('/api/browser/profile-preferences',{id:profile.id,name:profile.name,revision,action,alias})
+  assert.equal((await change(profiles[1],'archive')).code,409)
+  assert.equal((await change(primary,'archive')).code,409)
+  assert.equal((await change(idle,'rename',0,'备用')).code,200)
+  assert.equal((await change(idle,'archive')).code,409)
+  assert.equal((await change(idle,'archive',1)).data.profiles.find(p=>p.id===idle.id).archived,true)
+  assert.equal((await change(idle,'prefer',2)).code,409)
+  assert.equal((await change(idle,'restore',2)).code,200)
+  assert.equal((await change(idle,'prefer',3)).code,200)
+  assert.equal((await change(idle,'archive',4)).code,409)
+  assert.equal((await change(primary,'prefer')).code,200)
+  const rows=(await request('/api/browser/profiles')).data.profiles
+  assert.deepEqual(rows.filter(p=>p.preferred).map(p=>p.id),['main'])
+  assert.equal(rows.find(p=>p.id===idle.id).alias,'备用')
+  session()
 })

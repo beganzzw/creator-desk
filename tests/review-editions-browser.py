@@ -58,10 +58,12 @@ class ReviewEditions(unittest.TestCase):
             key = route.request.url.split('/api/')[1].split('?')[0]
             if route.request.method == 'POST':
                 self.posts.append((key, route.request.post_data_json))
-            route.fulfill(json={'catalog': catalog, 'traffic-sync': traffic}.get(key, {}))
+            route.fulfill(json={'catalog': catalog, 'traffic-sync': traffic, 'agent/handoff-bots': {'bots': []}, 'agent/handoffs': {'handoffs': []}}.get(key, {}))
 
         context.route('**/api/**', api)
         self.page.goto(os.environ['DESK_TEST_URL'] + '/#review')
+        expect(self.page).to_have_url(os.environ['DESK_TEST_URL'] + '/#archive?view=analytics')
+        expect(self.page.get_by_role('button', name='数据分析', exact=True)).to_have_attribute('aria-pressed', 'true')
         self.results = self.page.locator('#results')
         self.history = self.page.locator('.review-history')
 
@@ -139,17 +141,20 @@ class ReviewEditions(unittest.TestCase):
         expect(card).to_have_count(0)
 
     def test_collection_keeps_its_own_account_scope(self):
+        self.choose('按版本筛选', '海外版')
+        self.stats(2, 2, 1, 1)
+        expect(self.results).not_to_contain_text('账号总观看')
+        expect(self.page.locator('.review-tools')).to_have_count(0)
+        self.page.goto(os.environ['DESK_TEST_URL'] + '/#overview?collection=1')
         tools = self.page.locator('.review-tools')
-        tools.get_by_role('button', name='展开采集工具').click()
-        tools.get_by_role('button', name='账号清单', exact=True).click()
+        expect(tools.get_by_role('button', name='收起采集工具')).to_be_visible()
+        tools.get_by_text('账号清单', exact=True).click()
         tools.get_by_text('账号盘点记录（1 个账号）').click()
         tools.get_by_text('盘点账号 · 0 件作品（未登记 0 件）').click()
-        self.choose('按版本筛选', '海外版')
         expect(tools.get_by_text('账号总观看 88,888')).to_be_visible()
-        expect(self.results).not_to_contain_text('账号总观看')
         self.assertEqual(self.posts, [])
         tools.get_by_role('button', name='全平台采集账号清单').click()
-        self.page.wait_for_function("!document.querySelector('.traffic-controls .btn-primary').disabled")
+        expect(tools.get_by_role('button', name='全平台采集账号清单')).to_be_enabled()
         self.assertEqual(self.posts, [('traffic-sync', {'action': 'start', 'scope': 'all', 'mode': 'account'})])
 
 

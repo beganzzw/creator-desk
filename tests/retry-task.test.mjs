@@ -4,6 +4,7 @@ import { once } from 'node:events'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import { createInterface } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
 import { after, before, test } from 'node:test'
@@ -75,12 +76,14 @@ test('re-dispatch keeps the frozen account snapshot, note and model while preser
   const again = await request('/api/agent/retry', { id: 'task-failed', reply: '已确认平台无草稿，可以重新上传。' })
   assert.equal(again.code, 201)
   assert.equal(JSON.parse(task(again.data.created).result_json).retryDepth, 2)
-  const second = db.prepare("SELECT id FROM agent_tasks WHERE json_extract(result_json,'$.retryOf')='task-failed' AND status='queued'").get()
-  if (second) await request('/api/agent/tasks/update', { id: second.id, status: 'cancelled' })
+  // The runner may have claimed this synthetic attempt before the response reached us.
+  assert.equal((await request('/api/agent/tasks/update', { id: again.data.created, status: 'cancelled' })).code, 200)
 })
 
 test('a reply can be recorded without dispatching, and the retry chain stops at three', async () => {
-  seed('task-record', 'failed', { retryDepth: 3 })
+  db.prepare('INSERT INTO works VALUES (?,?,?)').run('synthetic-record', '合成作品丙', '合成系列')
+  db.prepare('INSERT INTO plans VALUES (?,?,?)').run('synthetic-record', 'douyin', JSON.stringify({ workId: 'synthetic-record', platform: 'douyin', status: 'prepared', title: '合成标题三', account: '合成账号' }))
+  seed('task-record', 'failed', { retryDepth: 3 }, 'synthetic-record')
   const recorded = await request('/api/agent/retry', { id: 'task-record', reply: '已改好封面，稍后手动发布。', dispatch: false })
   assert.equal(recorded.code, 200)
   assert.equal(result('task-record').userReply, '已改好封面，稍后手动发布。')
@@ -97,10 +100,42 @@ test('only failed or cancelled tasks can be dispatched again', async () => {
   seed('task-done', 'done', {}, 'synthetic-other')
   seed('task-running', 'running', {}, 'synthetic-other')
   seed('task-corrupt', 'failed', { accountProtocol: 2 }, 'synthetic-other')
-  assert.equal((await request('/api/agent/retry', { id: 'task-done', reply: '已改好素材。' })).code, 409)
-  assert.equal((await request('/api/agent/retry', { id: 'task-running', reply: '已改好素材。' })).code, 409)
+  // Any status can record a reply into its session, but only failed/cancelled dispatch.
+  const doneReply = await request('/api/agent/retry', { id: 'task-done', reply: '已改好素材。' })
+  assert.equal(doneReply.code, 200)
+  assert.equal(doneReply.data.task.result.userReply, '已改好素材。')
+  assert.equal(task('task-done').status, 'done')
+  const runningReply = await request('/api/agent/retry', { id: 'task-running', reply: '平台已手动登录。', dispatch: true })
+  assert.equal(runningReply.code, 200)
+  assert.equal(result('task-running').userReply, '平台已手动登录。')
+  assert.equal(result('task-running').retryOf, undefined)
   assert.equal((await request('/api/agent/retry', { id: 'missing', reply: '已改好素材。' })).code, 404)
   assert.match((await request('/api/agent/retry', { id: 'task-corrupt', reply: '已改好素材。' })).data.error, /账号环境记录不完整/)
   assert.equal(db.prepare("SELECT count(*) AS n FROM agent_tasks WHERE id='task-corrupt'").get().n, 1)
   assert.equal(result('task-corrupt').retryOf, undefined)
+})
+
+test('chat-stream sends partial and final updates on the original task', async () => {
+  seed('task-stream', 'done', {}, 'synthetic-other')
+  const queued = await request('/api/agent/retry', { id: 'task-stream', reply: '请解释当前任务状态。' })
+  assert.equal(Boolean(queued.data.task.result.chatRequested), true)
+  const stream = await fetch(origin + '/api/agent/tasks/task-stream/chat-stream', { signal: AbortSignal.timeout(5000) })
+  assert.match(stream.headers.get('content-type'), /text\/event-stream/)
+  const events = createInterface({ input: Readable.fromWeb(stream.body) })
+  let sawDraft = false
+  let final
+  for await (const line of events) {
+    if (!line.startsWith('data: ')) continue
+    const event = JSON.parse(line.slice(6))
+    if (event.chatDraft === '正在生成') {
+      assert.equal(event.pending, true)
+      assert.equal(event.agentReplies, undefined)
+      sawDraft = true
+    }
+    if (!event.pending) final = event
+  }
+  assert.equal(sawDraft, true)
+  assert.equal(final.chatDraft, '')
+  assert.equal(final.agentReplies.at(-1).text, '合成最终答复。')
+  assert.equal(task('task-stream').status, 'done')
 })

@@ -42,10 +42,27 @@ with ThreadingHTTPServer(('127.0.0.1',0),Fixture) as server,tempfile.TemporaryDi
  p=ext/'manifest.json';m=json.loads(p.read_bytes());m['host_permissions'].append('https://editor.invalid/*');p.write_text(json.dumps(m))
  ctx=pw.chromium.launch_persistent_context(str(Path(tmp)/'profile'),channel='chromium',executable_path=os.getenv('MV3_BROWSER'),headless=True,args=[f'--disable-extensions-except={ext}',f'--load-extension={ext}','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'])
  try:
+  # Match the user's unpacked installation in this disposable profile only.
+  setup=ctx.new_page();setup.goto('chrome://extensions')
+  setup.evaluate('chrome.developerPrivate.updateProfileConfiguration({inDeveloperMode:true})');setup.close()
   worker=ctx.service_workers[0] if ctx.service_workers else ctx.wait_for_event('serviceworker')
   ctx.route('https://**/*',lambda r:r.fulfill(content_type='text/html',body=editor if r.request.url==url else '<a target=_blank rel=opener href="'+url+'">贴图</a>') if r.request.resource_type=='document' else r.abort())
   page=ctx.pages[0];page.goto('http://127.0.0.1:'+str(server.server_port))
   assert page.evaluate("!document.dispatchEvent(new Event('desk:manual-probe',{cancelable:true}))")
+  # Simulate a local update while the side panel is open. No navigation or lost workbench state.
+  page.evaluate('window.keepMe = 42')
+  guard=ctx.new_page();guard.goto(worker.url.replace('worker.js','panel.html'))
+  old=m['version'];m['version']='99.0.1';(ext/'manifest.json').write_text(json.dumps(m))
+  page.bring_to_front();page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+  page.wait_for_timeout(800)
+  assert guard.evaluate('chrome.runtime.getManifest().version')==old
+  guard.close();page.bring_to_front();page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+  page.wait_for_timeout(1800)
+  probe=ctx.new_page();probe.goto(worker.url.replace('worker.js','panel.html'))
+  assert probe.evaluate('chrome.runtime.getManifest().version')==m['version']
+  probe.close();page.bring_to_front()
+  assert page.evaluate("window.keepMe===42 && !document.dispatchEvent(new Event('desk:manual-probe',{cancelable:true}))")
+  print('PASS: idle reload and existing workbench bridge')
   with ctx.expect_page(timeout=8000) as opened:page.locator('button').click()
   home=opened.value
   home.goto(draft['platform']['upload'])
@@ -63,7 +80,12 @@ with ThreadingHTTPServer(('127.0.0.1',0),Fixture) as server,tempfile.TemporaryDi
    assert home.evaluate('window.draftMarker')=='untouched' and not posts
   except Exception:
    print(panel.locator('#read-feedback').inner_text());raise
-  panel.close();home.close()
+  panel.close();page.bring_to_front()
+  m['version']='99.0.2';(ext/'manifest.json').write_text(json.dumps(m))
+  page.evaluate("document.dispatchEvent(new Event('visibilitychange'))");page.wait_for_timeout(800)
+  assert ctx.service_workers[0].evaluate('chrome.runtime.getManifest().version')=='99.0.1'
+  m['version']='99.0.1';(ext/'manifest.json').write_text(json.dumps(m))
+  home.close()
   draft.update(method='manual',channelId='wechat__image_set',contentType='image_set',sourceMaterialKey='source',images=[],scheduledAt='')
   editor=f"""<meta charset=utf-8><header class="acount_box-nickname">验收账号</header>
   <ul class="weui-desktop-timer__list"><li class="publish_hover_content"><em class="weui-desktop-mass__time">明天 00:00</em>
@@ -84,4 +106,3 @@ with ThreadingHTTPServer(('127.0.0.1',0),Fixture) as server,tempfile.TemporaryDi
   assert posts==[('/api/publish-manual',dict(account='验收账号',status='booked',workId='test',platform='wechat__image_set',contentType='image_set',scheduledAt=at,materialKey='timed'))],posts
  finally:ctx.close();server.shutdown()
 print('PASS: MV3 WeChat same-day video, publication, ID and account prefilled; image timer saved only on confirmation to fixture')
-

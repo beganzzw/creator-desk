@@ -323,7 +323,7 @@ function CaptureButton({ sync, compact = false, onCollection }) {
   const status = state?.batch?.status ?? state?.status
   const entries = state?.batch?.entries ?? []
   const finished = entries.filter(e => !['queued', 'running', 'awaiting_login'].includes(e.status)).length
-  if (compact && status === 'awaiting_login') return <a className="link-more" href="#overview?collection=1" onClick={onCollection}>处理登录</a>
+  if (compact && status === 'awaiting_login') return <a className="link-more" href="#analytics?collection=1" onClick={onCollection}>处理登录</a>
   const progress = entries.length ? ` ${finished}/${entries.length}` : '…'
   return <Action className={compact ? 'text-button' : 'btn btn-primary'} disabled={!state || !!readError || pending || isActive(status)}
     onClick={() => void update({ action: 'start', scope: 'all', mode: 'works' })}>
@@ -388,8 +388,8 @@ function CaptureForm({ disabled, update }) {
   </details>
 }
 
-export default function TrafficSync({ request, refresh, sync: shared, collectionRef, initiallyOpen = false }) {
-  const [open, setOpen] = useState(initiallyOpen)
+export default function TrafficSync({ request, refresh, sync: shared, collectionRef, initiallyOpen = false, drawer = false }) {
+  const [open, setOpen] = useState(drawer || initiallyOpen)
   const panel = useRef(null)
   React.useImperativeHandle(collectionRef, () => ({ open() {
     setOpen(true)
@@ -406,12 +406,12 @@ export default function TrafficSync({ request, refresh, sync: shared, collection
   return <section ref={panel} className="panel review-tools traffic-sync" data-expanded={open} aria-labelledby="traffic-heading">
     <div className="traffic-heading"><h2 id="traffic-heading">账号与作品数据</h2>
       <div className="capture-actions">
-        <Action aria-expanded={open} aria-controls="review-collection" onClick={() => setOpen(!open)}>{open ? '收起采集工具' : '展开采集工具'}</Action>
+        {!drawer && <Action aria-expanded={open} aria-controls="review-collection" onClick={() => setOpen(!open)}>{open ? '收起采集工具' : '展开采集工具'}</Action>}
         <CaptureButton sync={sync} />
       </div>
     </div>
     <div id="review-collection" className="traffic-options capture-settings">
-      <SelectControl label="采集策略" choices={strategies} value={strategy} disabled={disabled}
+      <SelectControl label="采集策略" menuClassName={drawer ? 'analytics-collection-menu' : ''} choices={strategies} value={strategy} disabled={disabled}
         onValueChange={strategy => void update({ action: 'settings', strategy })} />
       {strategy === 'smart' && state?.cadence?.length > 0 && <span className="work-sub">北京时间</span>}
     </div>

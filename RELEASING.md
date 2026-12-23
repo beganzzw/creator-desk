@@ -43,3 +43,17 @@ creator-desk
 ```
 
 等活动任务结束、服务成功停止后再更新。沿用原工作区与数据库即可保留作品、计划和回执。使用其他工作目录启动时，可通过 `CREATOR_DESK_WORKSPACE` 指定原工作区。
+
+### 本地开发与部署：临时目录和备份轮换（Python 3.13）
+
+在源码根目录执行，不需要安装后台任务。只管理通过该入口运行的前台命令，不扫描其他临时目录。
+
+```powershell
+python -B scripts/local-maintenance.py status
+python -B tests/local-maintenance.py
+python -B scripts/local-maintenance.py test node --test tests/frontend-cache.test.mjs
+```
+
+`test` 将临时目录、预览库和前端缓存放到本次专属目录，正常退出（含测试失败）后自动清理。测试命令必须自行使用隔离端口、等待子进程结束，不能连接正式服务写入；报告和截图先导出到 `data/qa`。这不是权限沙箱。
+
+正式部署前检查空闲、备份要替换的程序文件，准备一个已审核的前台部署及验收脚本。用 `python -B scripts/local-maintenance.py deploy pwsh -NoProfile -File $验收部署脚本` 执行。入口为本仓库 `data/desk.sqlite` 创建在线快照，传递 `DESK_BACKUP`（只读使用）和 `DESK_RUN_DIR`（仅临时文件）。脚本必须复核服务空闲与数据库身份，保护回滚文件、比对数据、验证正式页面，未通过时以非零退出。成功才清理暂存并将 `data/deployment-backups/managed.json` 中的受管快照轮换至最近三份；不删除手工文件。失败保留现场和额外快照，异常锁与未登记文件需人工核对，不批量删除。前端沿用原有租约回收，运行、预备更新、保护期内构建和上一可用版本均受保护。

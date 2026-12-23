@@ -32,10 +32,11 @@ class RadixControls(unittest.TestCase):
             endpoint = route.request.url.split('/api/')[1].split('?')[0]
             if endpoint == 'work-comments':
                 self.comments.append(route.request.method)
-            route.fulfill(json={'catalog': catalog, 'traffic-sync': {'status': 'idle'}, 'work-comments': {'status': 'empty', 'items': []}}.get(endpoint, {}))
+            route.fulfill(json={'catalog': catalog, 'agent/handoff-bots': {'bots': []}, 'agent/handoffs': {'handoffs': []}, 'traffic-sync': {'status': 'idle'}, 'work-comments': {'status': 'empty', 'items': []}}.get(endpoint, {}))
 
         self.context.route('**/api/**', api)
-        self.page.goto(os.environ['DESK_TEST_URL'] + '/#review')
+        self.page.goto(os.environ['DESK_TEST_URL'] + '/#agent/review/data')
+        expect(self.page).to_have_url(os.environ['DESK_TEST_URL'] + '/#archive?view=analytics')
 
     def test_time_filter_keeps_the_empty_option_and_real_scope(self):
         period = self.page.get_by_role('combobox', name='按发布时间筛选')

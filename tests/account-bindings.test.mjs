@@ -104,3 +104,19 @@ test('removing a login environment preserves the distinct real identities and re
     }, resolve).error, /不一致/)
   } finally { f.db.close() }
 })
+
+import { accountEnvironments } from '../ui/account-options.mjs'
+test('prefer shared environments, respect names, and exclude same-platform collisions', () => {
+  const profiles = [{id:'main'}, {id:'second'}, {id:'last',isDefault:true}]
+  const bindings = [
+    {platform:'douyin',account:'A',profileId:'main'}, {platform:'wechat',account:'B',profileId:'main'},
+    {platform:'douyin',account:'C',profileId:'second'}, {platform:'zhihu',account:'D',profileId:'last'},
+  ]
+  const choose = (platform, name) => accountEnvironments(profiles, bindings, platform, name)
+  assert.equal(choose('xhs','E').recommended, 'main')
+  assert.equal(choose('xhs','C').recommended, 'second')
+  assert.deepEqual(choose('douyin','B').available.map(p => p.id), ['last'])
+  bindings.push({platform:'bilibili',account:'C',profileId:'last'})
+  assert.equal(choose('xhs','C').recommended, '')
+  assert.equal(accountEnvironments([], bindings, 'xhs','C').recommended, '')
+})

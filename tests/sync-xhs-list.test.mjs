@@ -116,3 +116,79 @@ test('native video card without noteType has player and clock', async()=>{
   const {rows}=await collectXhsList(job,fixture({nativeCard:true}))
   assert.equal(rows[0].contentType,'video');assert.equal(rows[0].durationSeconds,45)
 })
+
+test('定时发布与审核中可以同时存在，冲突或时间不明仍不确认',()=>{
+  const card={tags:['审核中','定时发布'],time:'2099-12-20 06:00'}
+  assert.equal(parseXhsCard(card).status,'scheduled')
+  assert.equal(parseXhsCard(card).reviewStatus,'reviewing')
+  const approved=parseXhsCard({...card,tags:['审核通过','定时发布','上传完成']})
+  assert.deepEqual([approved.status,approved.time,approved.reviewStatus,approved.uploadStatus],['scheduled',card.time,'approved','uploaded'])
+  assert.equal(parseXhsCard({tags:['审核未通过']}).reviewStatus,'failed')
+  assert.equal(parseXhsCard({tags:['发布失败']}).reviewStatus,undefined)
+  assert.equal(parseXhsCard({tags:['已发布']}).uploadStatus,undefined)
+  const scheduled = parseXhsCard({...card,tags:[...card.tags,'提交时间：2025-01-01 16:30']})
+  assert.deepEqual([scheduled.status,scheduled.time,scheduled.reviewStatus],['scheduled',card.time,'reviewing'])
+  assert.equal(parseXhsCard({...card,time:''}).status,'unknown')
+  assert.equal(parseXhsCard({tags:['已发布','审核未通过（详情）']}).status,'unknown')
+  for(const extra of ['已发布','审核通过','审核未通过','定时发布已取消','2099-12-20 06:01']) {
+    assert.equal(parseXhsCard({...card,tags:[...card.tags,extra]}).status,'unknown')
+  }
+})
+
+test('手动继续核对接管扫码登录交还的空间，成功后关闭并清理旧登录页', async () => {
+  const calls = [], spaces = []
+  let loggedIn = false, seq = 10
+  const node = (innerText, map = {}) => ({ innerText, getClientRects: () => [1], querySelectorAll: selector => map[selector] || [] })
+  const card = node('', { '.note-card__title': [node('测试笔记')], '.note-card__time': [node('定时发布 2026-01-02 09:00:00')],
+    '[class*="duration"]': [node('01:09')] })
+  card.getAttribute = () => JSON.stringify({ noteTarget: { value: { noteId: cardId, noteType: 'video' } } })
+  const document = node('', { '.user-info .name-box': [node(job.account)],
+    '.notes-container .tab-list .tab-item--active': [node('全部笔记(1)')],
+    '.notes-container .d-tabs-pane > .content': [node('', { '.note-card': [card] })] })
+  const page = {
+    goto: async () => { calls.push('goto') },
+    waitForTimeout: async () => {},
+    waitForFunction: async () => calls.push('wait'),
+    evaluate: async (fn, arg) => {
+      calls.push(fn.name)
+      return runInNewContext(`(${fn})(arg)`, { arg, document, URL, AbortSignal, getComputedStyle: () => ({ visibility: 'visible' }),
+        location: new URL('https://creator.xiaohongshu.com/' + (loggedIn ? 'new/note-manager' : 'login')),
+        fetch: async () => ({ ok: true, json: async () => ({ code: 0, data: { userName: job.account, userId: job.nativeId } }) }) })
+    }
+  }
+  const task = row => ({
+    get spaceId() { return row.id },
+    page: label => { assert.equal(label, 'p1'); return page },
+    handOff: async () => { calls.push('handoff'); row.ownership = 'agentDelegatedToUser' },
+    finish: async options => { assert.deepEqual(options, { keep: [] }); calls.push('finish'); spaces.splice(spaces.indexOf(row), 1) }
+  })
+  const runtime = {
+    profiles: async () => [{ id: 'default', name: 'default', isDefault: true }],
+    listTaskSpaces: async () => spaces.slice(),
+    taskSpace: async (name, { profileId }) => {
+      calls.push('taskSpace')
+      const row = { id: ++seq, name, profileId, ownership: 'agent', createdBy: 'agent' }
+      spaces.push(row)
+      return task(row)
+    },
+    takeOverTaskSpace: async id => {
+      calls.push('takeOver:' + id)
+      const row = spaces.find(s => s.id === id)
+      assert.equal(row.ownership, 'agentDelegatedToUser')
+      row.ownership = 'agent'
+      return task(row)
+    }
+  }
+  await assert.rejects(collectXhsList({ ...job, interactive: true }, runtime), /login_required/)
+  assert.equal(spaces.length, 1)
+  assert.equal(spaces[0].ownership, 'agentDelegatedToUser')
+  // Another handed-off login page from an earlier attempt is also closed once the check succeeds.
+  spaces.push({ id: 3, name: '小红书笔记只读核对 stale', profileId: 'default', ownership: 'agentDelegatedToUser', createdBy: 'agent' })
+  loggedIn = true
+  calls.length = 0
+  const result = await collectXhsList({ ...job, interactive: true }, runtime)
+  assert.equal(result.rows.length, 1)
+  assert.equal(calls.includes('taskSpace'), false)
+  assert.ok(calls.includes('takeOver:' + seq))
+  assert.equal(spaces.length, 0)
+})

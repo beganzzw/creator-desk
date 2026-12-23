@@ -1,5 +1,6 @@
 import React from 'react'
 import { Review } from './Review'
+import { archiveMatches, workStage, workStages } from './work-archive.mjs'
 import { archiveOrder } from './archive-order.mjs'
 import { ArchiveCompare } from './ArchiveAnalytics'
 import * as Menu from '@radix-ui/react-dropdown-menu'
@@ -8,10 +9,11 @@ import { basePlatform } from '../content-key.mjs'
 import { publishAction, nonVideo, materialKind, PlatformMaterial } from './PlatformMaterial'
 import { scheduleLabels } from './publish-schedule.mjs'
 import { PublicationSync } from './PublicationSync'
-import { isBasePlatform, allChannelsAwaitReview, platformStateChoices, StickerListingLink, Cover, WorkChannelPills, Logo, useDesk } from './shared'
-import { Action, FilterSelect, Kpi, PageHead, StickerSyncControl } from './ViewParts'
+import { AdvancedBots, isBasePlatform, allChannelsAwaitReview, platformStateChoices, StickerListingLink, Cover, WorkChannelPills, Logo, useDesk } from './shared'
+import { Action, FilterSelect, PageHead } from './ViewParts'
+import { Calendar } from './Calendar'
 
-export { Calendar } from './Calendar'
+export { Calendar }
 export { AgentQueue } from './AgentQueue'
 
 function Search({ filter, setFilter }) {
@@ -42,6 +44,7 @@ function matchesPlatform(id, filter) {
 }
 
 function WorkMenu({ work, archived, channel }) {
+  const advanced = React.useContext(AdvancedBots)
   const trigger = React.useRef(null)
   const item = (label, action) => <Menu.Item asChild onSelect={() => trigger.current?.focus({ preventScroll: true })}>
     <Action className="filter-select-item" {...action}>{label}</Action>
@@ -51,7 +54,8 @@ function WorkMenu({ work, archived, channel }) {
       <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="currentColor">{[3,9,15].map(x => <circle key={x} cx={x} cy="9" r="1.6" />)}</svg>
     </Action></Menu.Trigger>
     <Menu.Portal><Menu.Content className="filter-select-content work-menu" align="end" sideOffset={4} collisionPadding={8}>
-      {!archived && item('交接给 Bot', { 'data-handoff-work':work.id })}
+      {item('AI 草稿', { 'data-work':work.id, 'data-tab':'drafts' })}
+      {advanced && !archived && item('交接给 Bot', { 'data-handoff-work':work.id })}
       {!archived && item('登记', { 'data-edit':work.id, 'data-channel':channel })}
       {item('数据复盘', { 'data-review-work':work.id })}
       {item('存储管理', { 'data-storage-work':work.id })}
@@ -88,9 +92,8 @@ function MaterialPreview({ work, entries }) {
   </>
 }
 
-function DistributionCard({ work, archived, platformId }) {
-  const { distributionEntries, episodeLabel } = useDesk()
-  const all = distributionEntries(work)
+function DistributionCard({ work, archived, platformId, columns, all }) {
+  const { episodeLabel } = useDesk()
   const entries = all.filter(({ id }) => matchesPlatform(id, platformId))
   const channel = platformId ? entries[0]?.id : work.channels.stickers?.status === 'approved' ? 'stickers' : undefined
   return <article className="distribution-card" aria-label={work.title}>
@@ -102,7 +105,15 @@ function DistributionCard({ work, archived, platformId }) {
       <h2><Action className="work-title-btn" data-work={work.id}>{work.title}</Action></h2>
       <WorkSummary work={work} entries={all} />
     </div>
-    <div className="distribution-card-platforms"><WorkChannelPills work={work} entries={entries} /></div>
+    <div className="distribution-card-platforms">
+      {columns.map(id => {
+        const group = entries.filter(entry => basePlatform(entry.id) === id)
+        return <div key={id} className="matrix-cell" data-platform-column={id}>
+          {group.length ? <WorkChannelPills work={work} entries={group} /> : null}
+        </div>
+      })}
+      {!entries.length && <span className="gpill">暂未关联平台</span>}
+    </div>
     <div className="distribution-card-actions">
       <StickerListingLink work={work} />
       <MaterialPreview work={work} entries={entries} />
@@ -112,26 +123,36 @@ function DistributionCard({ work, archived, platformId }) {
   </article>
 }
 
-export function Distribution({ filter = {}, setFilter, stickerSync, publicationSync, preserveEditingFocus }) {
-  const { catalog, seriesNames, distributionEntries: channelEntries, live, liveCount, platform,
-    matchesWork, byActivity } = useDesk()
+const stages = [
+  ['ready', '待发布', status => ['prepared', 'pending'].includes(status)],
+  ['scheduled', '已排期', status => ['planned', 'booked'].includes(status) || Object.hasOwn(scheduleLabels, status)],
+  ['review', '待审核', status => ['queued', 'review'].includes(status)],
+  ['listing', '待上架', status => status === 'approved'],
+]
+
+export function Distribution({ filter = {}, setFilter, stickerSync, publicationSync, preserveEditingFocus, calendarMonth, setCalendarMonth }) {
+  const { catalog, seriesNames, distributionEntries, live, platform, platformShortNames, matchesWork, byActivity } = useDesk()
+  const calendar = filter.view === 'calendar'
   const all = catalog.works
+  const records = new Map(all.map(work => [work, distributionEntries(work)]))
+  const channelEntries = work => records.get(work)
   const slots = all.flatMap(channelEntries)
   const platforms = catalog.platforms.filter(item => isBasePlatform(item) || slots.some(entry => entry.id === item.id))
-  const ready = status => ['prepared', 'pending'].includes(status)
-  const countWorks = test => all.filter(work => channelEntries(work).some(entry => test(entry.status))).length
+  const stage = stages.find(([id]) => id === filter.stage)?.[2]
+  const matchesEntry = ({ id, status }) => matchesPlatform(id, filter.platform) &&
+    (!filter.status || status === filter.status) && (!stage || stage(status))
   const query = (filter.query ?? '').trim().toLowerCase()
   function setPlatformFilter(next) {
-    if (next.platform && next.platform !== 'stickers' && next.status === 'approved') setFilter({ ...next, status: '' })
-    else setFilter(next)
+    const reset = next.platform && next.platform !== 'stickers'
+    setFilter({ ...next, status: reset && next.status === 'approved' ? '' : next.status,
+      stage: reset && next.stage === 'listing' ? '' : next.stage })
   }
   const archived = filter.scope === 'archived'
-  const matching = all.filter(work => {
+  const showAll = filter.scope === 'all' && !stage
+  const candidates = all.filter(work => {
     if (filter.series && work.series !== filter.series) return false
     const entries = channelEntries(work)
     if (filter.platform && !entries.some(entry => matchesPlatform(entry.id, filter.platform))) return false
-    if (filter.status && !entries.some(({ id, status }) =>
-      matchesPlatform(id, filter.platform) && status === filter.status)) return false
     if (!query) return true
     const channels = entries.map(({ id, channel }) => `${platform(id)?.name ?? id} ${channel.account ?? ''} ${channel.note ?? ''}`).join(' ')
     return matchesWork(work, query, channels)
@@ -140,50 +161,63 @@ export function Distribution({ filter = {}, setFilter, stickerSync, publicationS
     const channels = channelEntries(work)
     return channels.length > 0 && channels.every(({ channel }) => live.has(channel.status))
   }
+  const matching = candidates.filter(work => !filter.status || channelEntries(work).some(entry =>
+    matchesPlatform(entry.id, filter.platform) && entry.status === filter.status))
   const archiveCount = matching.filter(completed).length
-  const works = archiveOrder(matching.filter(work => completed(work) === archived), byActivity)
+  const works = archiveOrder(matching.filter(work => (showAll || completed(work) === archived) &&
+    (!stage || channelEntries(work).some(matchesEntry))), byActivity)
+  const ids = new Set(works.flatMap(channelEntries).filter(entry => matchesPlatform(entry.id, filter.platform)).map(entry => basePlatform(entry.id)))
+  const columns = [...new Set([...platforms.map(item => basePlatform(item.id)), ...ids])].filter(id => ids.has(id))
 
-  return <>
-    <PageHead title="发布计划" actions={<StickerSyncControl stickerSync={stickerSync} preserveEditingFocus={preserveEditingFocus} />} />
-    <PublicationSync sync={publicationSync} preserveEditingFocus={preserveEditingFocus} />
-    <section className="g4 distribution-kpis" aria-label="作品分发统计">
-      <Kpi label="待发布作品" value={countWorks(ready)}>共 {slots.filter(({ status }) => ready(status)).length} 个待发平台槽位</Kpi>
-      <Kpi label="已排期作品" value={countWorks(status => ['planned', 'booked'].includes(status) || Object.hasOwn(scheduleLabels, status))}>
-        {Object.entries({ ...scheduleLabels, booked: catalog.states.booked, planned: '仅计划' }).map(([status, label]) => {
-          const count = countWorks(value => value === status)
-          return count ? `${label} ${count}` : ''
-        }).filter(Boolean).join(' · ')}
-      </Kpi>
-      <Kpi label="待审核作品" value={countWorks(status => ['queued', 'review'].includes(status))} />
-      <Kpi label="待上架作品" value={all.filter(work => work.channels.stickers?.status === 'approved').length} />
-      <Kpi label="已发布作品" value={all.filter(work => liveCount(work) > 0).length}>共 {slots.filter(({ channel }) => live.has(channel.status)).length} 条已发布/上架记录</Kpi>
-    </section>
-    <div className="filters">
+  return <div className="publish-board">
+    <PageHead title="发布" actions={<>
+      <nav className="filter-pills" aria-label="发布视图">
+        <a href="#distribution" className={`filter-pill${calendar ? '' : ' on'}`} aria-current={!calendar ? 'page' : undefined}>列表</a>
+        <a href="#calendar" className={`filter-pill${calendar ? ' on' : ''}`} aria-current={calendar ? 'page' : undefined}>日历</a>
+      </nav>
+      <Action className="btn btn-pill btn-sm" data-add-account="">新增账号</Action>
+      <Action id="new-plan" className="btn btn-primary btn-sm" data-open-plan="">＋ 登记计划</Action>
+    </>} />
+    <PublicationSync sync={publicationSync} stickerSync={stickerSync} preserveEditingFocus={preserveEditingFocus} />
+    <div className="filters publish-filters">
+      <div className="filter-pills" role="group" aria-label="发布计划范围">
+        <Action className={`filter-pill${showAll ? ' on' : ''}`} aria-pressed={showAll}
+          onClick={() => setFilter({ ...filter, stage:'', scope:'all' })}>全部 ({matching.length})</Action>
+        <Action className={`filter-pill${archived || stage || showAll ? '' : ' on'}`} aria-pressed={!archived && !stage && !showAll}
+          onClick={() => setFilter({ ...filter, stage: '', scope: 'active' })}>进行中 ({matching.length - archiveCount})</Action>
+        {stages.map(([id, label, test]) => {
+          const count = candidates.filter(work => !completed(work) && channelEntries(work).some(entry =>
+            matchesPlatform(entry.id, filter.platform) && test(entry.status))).length
+          if (!count && filter.stage !== id) return null
+          return <Action key={id} className={`filter-pill${filter.stage === id ? ' on' : ''}`} aria-pressed={filter.stage === id}
+            onClick={() => setFilter({ ...filter, scope: '', status: '', stage: filter.stage === id ? '' : id })}>{label} ({count})</Action>
+        })}
+        <Action className={`filter-pill${archived ? ' on' : ''}`} aria-pressed={archived}
+          onClick={() => setFilter({ ...filter, stage: '', scope: 'archived' })}>已归档 ({archiveCount})</Action>
+      </div>
       <Search filter={filter} setFilter={setFilter} />
       <FilterSelect filter={filter} setFilter={setFilter} name="series" label="按系列筛选"
         choices={ [['', '全部系列'], ...seriesNames().map(name => [name, name])] } />
       <FilterSelect filter={filter} setFilter={setPlatformFilter} name="platform" label="按包含平台筛选"
         choices={ [['', '全部平台'], ...platforms.map(item => [item.id, item.name])] } />
-      <FilterSelect filter={filter} setFilter={setFilter} name="status" label="按包含状态筛选"
+      <FilterSelect filter={filter} setFilter={next => setFilter({ ...next, stage: '' })} name="status" label="按包含状态筛选"
         choices={ [['', '全部状态'], ...platformStateChoices({ ...catalog.states, planned: '仅计划', ...scheduleLabels }, filter.platform)] } />
-      {(filter.query || filter.platform || filter.status || filter.series) ?
+      {(filter.query || filter.platform || filter.status || filter.series || stage) ?
         <Action className="btn btn-pill btn-sm" data-clear-filter="" onClick={event => {
           event.preventDefault()
-          setFilter(archived ? { scope: 'archived' } : {})
+          setFilter({ view: filter.view, scope: filter.scope })
         }}>清空筛选</Action> : null}
     </div>
-    <div className="filters">
-      <div className="filter-pills" role="group" aria-label="发布计划范围">
-        <Action className={`filter-pill${archived ? '' : ' on'}`} aria-pressed={!archived}
-          onClick={() => setFilter({ ...filter, scope: '' })}>进行中 ({matching.length - archiveCount})</Action>
-        <Action className={`filter-pill${archived ? ' on' : ''}`} aria-pressed={archived}
-          onClick={() => setFilter({ ...filter, scope: 'archived' })}>已归档 ({archiveCount})</Action>
-      </div>
-    </div>
-    <div id="results">{works.length ? <section className="distribution-grid" aria-label={archived ? '已归档作品' : '进行中作品'}>
-      {works.map(work => <DistributionCard key={work.id} work={work} archived={archived} platformId={filter.platform} />)}
-    </section> : <p className="empty-state">没有符合筛选条件的作品。</p>}</div>
-  </>
+    {calendar ? <Calendar calendarMonth={calendarMonth} setCalendarMonth={setCalendarMonth} works={works}
+      entriesFor={work => channelEntries(work).filter(matchesEntry)} /> :
+      <div id="results">{works.length ? <section className="distribution-grid publish-matrix" aria-label={archived ? '已归档作品' : '进行中作品'}
+        style={{ '--platform-count': Math.max(1, columns.length) }}>
+        <div className="matrix-head"><span>作品</span><div className="matrix-columns">
+          {columns.map(id => <span key={id}>{platformShortNames[id] ?? platform(id)?.name ?? id}</span>)}
+        </div><span>操作</span></div>
+        {works.map(work => <DistributionCard key={work.id} work={work} all={channelEntries(work)} archived={completed(work)} platformId={filter.platform} columns={columns} />)}
+      </section> : <p className="empty-state">没有符合筛选条件的作品。</p>}</div>}
+  </div>
 }
 
 function ArchivePlatforms({ entries }) {
@@ -205,10 +239,11 @@ function ArchivePlatforms({ entries }) {
   </span>
 }
 
-function ArchiveCard({ work, singleSeries }) {
-  const { distributionEntries, publishBlocked, episodeLabel } = useDesk()
+export function ArchiveCard({ work, singleSeries }) {
+  const { distributionEntries, publishBlocked, episodeLabel, live } = useDesk()
   const entries = distributionEntries(work)
-  const hasReady = entries.some(({ channel, schedule }) => !schedule && !publishBlocked.has(channel.status))
+  const stage = workStage(work, entries, live)
+  const hasReady = work.deliveryStage !== 'review' && entries.some(({ channel, schedule }) => !schedule && !publishBlocked.has(channel.status))
   const caption = [(!singleSeries || !work.episode) && work.series, work.episode && episodeLabel(work.episode)].filter(Boolean).join(' · ')
   return <article className="archive-card" aria-label={work.title}>
     <div className="archive-cover-wrap">
@@ -219,6 +254,7 @@ function ArchiveCard({ work, singleSeries }) {
     <div className="archive-body">
       <h2><Action className="work-title-btn" data-work={work.id}>{work.title}</Action></h2>
       <div className="archive-foot">
+        <span className="archive-stage">{workStages[stage]}</span>
         <WorkSummary work={work} entries={entries} compact />
         <StickerListingLink work={work} />
         {hasReady && <Action className="text-button launch-btn" {...publishAction(work)}>发布</Action>}
@@ -228,45 +264,47 @@ function ArchiveCard({ work, singleSeries }) {
   </article>
 }
 
-const archiveViews = [['list', '作品列表'], ['analytics', '数据分析'], ['compare', '作品对比']]
-
-export function Archive({ filter = {}, setFilter, request }) {
-  const view = archiveViews.find(([id]) => id === filter.view)?.[0] ?? 'list'
+export function Archive({ filter = {}, setFilter }) {
+  // Legacy callers can still supply a view directly. Workbench routes these hashes to Analytics.
+  if (filter.view === 'analytics') return <Review filter={filter} setFilter={setFilter} />
+  if (filter.view === 'compare') return <ArchiveWorks compare filter={filter} setFilter={setFilter} />
   return <>
-    <PageHead title="作品档案" actions={<Action className="btn btn-primary" data-create="">＋ 新建作品</Action>} />
-    <div className="filter-pills" role="group" aria-label="作品档案视图">
-      {archiveViews.map(([id, label]) => <Action key={id} className={`filter-pill${view === id ? ' on' : ''}`}
-        aria-pressed={view === id} onClick={() => setFilter({ ...filter, view: id })}>{label}</Action>)}
-    </div>
-    {view === 'analytics'
-      ? <Review filter={filter} setFilter={setFilter} />
-      : <ArchiveWorks compare={view === 'compare'} filter={filter} setFilter={setFilter} />}
+    <PageHead title="作品" actions={<Action className="btn btn-primary" data-create="">＋ 新建作品</Action>} />
+    <ArchiveWorks filter={filter} setFilter={setFilter} />
   </>
 }
 
-function ArchiveWorks({ compare, filter, setFilter }) {
-  const { catalog, seriesNames, worksFor, matchesWork, byActivity } = useDesk()
-  const query = (filter.query ?? '').trim().toLowerCase()
-  const matches = worksFor(filter.series).filter(work => matchesWork(work, query))
-  const list = compare ? matches.sort(byActivity) : archiveOrder(matches, byActivity)
+export function ArchiveWorks({ compare, filter = {}, setFilter }) {
+  const desk = useDesk()
+  const { catalog, seriesNames, worksFor } = desk
+  const list = archiveMatches(desk, filter, compare)
+  const layout = filter.layout === 'list' ? 'list' : 'grid'
   const series = [['', '全部', catalog.works.length], ...seriesNames().map(name => [name, name, worksFor(name).length])]
   return <>
     <div className="filters">
       <div className="filter-pills" role="group" aria-label="按系列筛选">
-        {series.map(([name, label, count]) => <Action key={name} data-series-pill={name}
+        {series.map(([name, label, count]) => <Action key={name} data-series-pill={name} aria-pressed={(filter.series ?? '') === name}
           className={`filter-pill${(filter.series ?? '') === name ? ' on' : ''}`} onClick={event => {
             event.preventDefault()
             setFilter({ ...filter, series: name })
           }}>{label} ({count})</Action>)}
       </div>
+      {!compare && <>
+        <FilterSelect name="stage" label="按作品阶段筛选" filter={filter} setFilter={setFilter}
+          choices={[[ '', '全部阶段' ], ...Object.entries(workStages)]} />
+        <div className="filter-pills" role="group" aria-label="作品布局">
+          {['grid', 'list'].map(id => <Action key={id} className={`filter-pill${layout === id ? ' on' : ''}`}
+            aria-pressed={layout === id} onClick={() => setFilter({ ...filter, layout: id })}>{id === 'grid' ? '网格' : '列表'}</Action>)}
+        </div>
+      </>}
       <Search filter={filter} setFilter={setFilter} />
     </div>
-    {compare ? <ArchiveCompare works={list} filter={filter} setFilter={setFilter} /> : <ArchiveList list={list} singleSeries={Boolean(filter.series)} />}
+    {compare ? <ArchiveCompare works={list} filter={filter} setFilter={setFilter} /> : <ArchiveList layout={layout} list={list} singleSeries={Boolean(filter.series)} />}
   </>
 }
 
-function ArchiveList({ list, singleSeries }) {
-  return <div id="results">{list.length ? <section className="archive-grid">
+function ArchiveList({ list, singleSeries, layout }) {
+  return <div id="results">{list.length ? <section className={`archive-${layout}`} aria-label={`作品（${list.length}）`}>
     {list.map(work => <ArchiveCard key={work.id} work={work} singleSeries={singleSeries} />)}
   </section> : <p className="empty-state">没有找到匹配的作品。</p>}</div>
 }

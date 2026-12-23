@@ -87,6 +87,31 @@ with sync_playwright() as pw:
       const zone='<div class="upload-content">拖拽视频到此或点击上传<div style="display:none"><input class="upload-input" type=file name=movie accept=".mp4,.mov"></div></div>'
       const blank=()=>red.checkBlankVideoPage(1,xhs,new AbortController().signal)
       const nativeZone='<div class="creator-tab active">上传视频</div><div class="upload-container"><div class="upload-content"><div class="upload-wrapper"><div class="drag-over"><input class="upload-input" type=file accept=".mp4,.mov,.flv,.f4v,.mkv,.rm,.rmvb,.m4v,.mpg,.mpeg,.ts">拖拽视频到此或点击上传</div></div></div></div>'
+      {
+      const originalFetch=globalThis.fetch
+      const sendVideo=()=>red.uploadCreatorVideo(1,xhs,assets[0],assets[0].href)
+      for (const [length,bytes] of [[2147483649,1],[10,9],[2,3],[0,0]]) {
+        setup(zone,route)
+        globalThis.fetch=async()=>new Response(new Uint8Array(bytes),{headers:{'Content-Length':String(length)}})
+        await refuses(sendVideo())
+        check(!writes.length && !globalThis.__deskVideoState.pending.size,'invalid size released')
+      }
+      setup(zone.replace('点击上传','点击上传 视频大小不超过 1 MB'),route)
+      globalThis.fetch=async()=>new Response(new Uint8Array(1048577))
+      await refuses(sendVideo());check(!writes.length,'native limit without length')
+      setup(zone,route)
+      let received,progress=[]
+      document.querySelector('input').oninput=e=>{received=e.target.files[0]}
+      globalThis.fetch=async()=>new Response(new ReadableStream({start(controller){
+        for (const n of [1,1048576,19]) controller.enqueue(new Uint8Array(n).fill(n%255))
+        controller.close()
+      }}),{headers:{'Content-Length':'1048596'}})
+      await red.uploadCreatorVideo(1,xhs,assets[0],assets[0].href,(...p)=>progress.push(p))
+      const out=new Uint8Array(await received.arrayBuffer())
+      check(out.length===1048596 && out[0]===1 && out[1048576]===1048576%255 && out[1048577]===19,'stream order')
+      check(progress.length===3 && progress[1][1]===1048576 && progress[2].join()==='100,1048596,1048596','progress')
+      globalThis.fetch=originalFetch
+      }
       setup(nativeZone,route)
       check(await blank()==='doc','XHS drag-over without a form')
       setup('',route)
@@ -103,8 +128,73 @@ with sync_playwright() as pw:
       await refuses(red.uploadCreatorVideo(1,xhs,assets[0],assets[0].href));check(!writes.length,'XHS input replaced')
       setup(zone,route);modify=()=>document.body.insertAdjacentHTML('beforeend','<progress></progress>')
       await refuses(red.autoPreparePublish({...options,site:xhs,...verified}));check(!writes.length,'XHS upload race')
+      const wx = await import(URL.createObjectURL(new Blob([source.replaceAll('editor.invalid','wechat.invalid').replaceAll('channels.weixin.qq.com','editor.invalid')], {type:'text/javascript'})))
+      const channels=wx.adaptable.channels, post='/platform/post/create'
+      const markup=`<div class="video-upload">支持上传视频<input hidden type=file accept="video/*"></div><input placeholder="填写短标题有机会获得更多流量"><div class="input-editor" contenteditable="true"></div><button>发表</button>`
+      function mountChannel(){
+        const app=document.createElement('wujie-app');app.style.display='block';document.body.append(app)
+        const root=app.attachShadow({mode:'open'});root.innerHTML=markup
+        root.addEventListener('change',e=>{if(e.target.files)writes.push(e.target.files[0].name)})
+        return root
+      }
+      const inspectChannel=()=>wx.inspectCreatorPage(channels)
+      const prepareChannel=()=>wx.autoPreparePublish({...options,site:channels,draft:{assets,materials:{title:'七个参数',body:'视频简介',topics:'#知识'}}})
+      setup('',post);const app=mountChannel();check(inspectChannel().hasVideoInput,'shadow file')
+      check((await prepareChannel()).ok && writes.join()==='movie.mp4' && app.querySelector('input[placeholder]').value==='七个参数' && app.querySelector('.input-editor').innerText.includes('#知识'),'channel upload title and body')
+      await refuses(prepareChannel());check(writes.length===1 && !submissions,'channels duplicate')
+      setup('',post);mountChannel();mountChannel();await refuses(prepareChannel());check(!reads.length,'two editors')
+      setup('',post);mountChannel().querySelector('input[placeholder]').value='原稿';await refuses(prepareChannel());check(!reads.length,'existing channel draft')
+      setup('',post);const race=mountChannel();modify=()=>race.querySelector('.input-editor').remove();await refuses(prepareChannel());check(!writes.length,'channels body changed')
+      setup('',post+'?draftId=4');mountChannel();await refuses(prepareChannel());check(!reads.length,'channels draft route')
       const other = await import(URL.createObjectURL(new Blob([source.replaceAll('editor.invalid','wechat.invalid').replaceAll('other.invalid','editor.invalid')], {type:'text/javascript'})))
+      const bili = {...other.adaptable.bilibili,origin:location.origin}
+      const biliRoute = '/platform/upload/video/frame'
+      const biliZone = '<div class="video-entrance"><div class="upload-nav"><span class="upload-nav-item active">视频投稿</span></div><div class="upload-wrp"><div class="bcc-upload-wrapper"><div class="upload-area"><div class="upload-btn">上传视频</div></div><input type=file multiple hidden accept=".mp4,.ts,.mov"></div></div></div>'
+      const biliHelper = '<div id="b-uploader-input-container_BUploader_0_test"><input type=file multiple name="buploader" accept=".mp4,.ts,.mov"></div>'
+      const biliBlank = () => other.checkBlankVideoPage(1,bili,new AbortController().signal)
+      setup('',biliRoute);setTimeout(()=>document.body.innerHTML=biliZone+biliHelper,50)
+      check(await biliBlank()==='doc','B站 delayed upload biliZone')
+      await refuses(other.autoPreparePublish({...options,site:bili,fromAutoStart:true}))
+      for(const [html,url] of [[biliZone+biliHelper,biliRoute+'?aid=1'],[biliZone,biliRoute+'#edit'],[biliZone,'/platform/upload/article'],[biliZone.replace('视频投稿','短剧投稿'),biliRoute],[biliZone+biliZone,biliRoute],[biliZone+video,biliRoute],[biliZone+'<dialog open>提示</dialog>',biliRoute],[biliZone+biliHelper+'正在上传',biliRoute],[biliZone+'请先登录',biliRoute]]){
+        setup(html,url);await refuses(biliBlank());check(!writes.length && !reads.length,'B站 incorrect editor')
+      }
+      setup(biliZone+biliHelper,biliRoute);modify=()=>document.body.innerHTML=biliZone+biliHelper
+      await refuses(other.uploadCreatorFile(1,bili,assets[0],assets[0].href,verified));check(!writes.length,'B站 input replaced')
       const legacy = other.adaptable.douyin
+      const dyRoute = '/creator-micro/content/upload'
+      const dyZone = '<div class="tab-item-BcCLTS active-i8Pu0m">发布视频</div><div class="tab-item-BcCLTS">发布图文</div><div class="semi-tabs-pane-active semi-tabs-pane" role="tab-panel"><div class="container-wxcZWs"><div class="container-drag-VAfIfu" role="presentation"><input name="dy" type=file accept="video/x-flv,video/mp4,video/x-m4v,video/*,.flv,.avi,.wmv,.webm,.ts,.mp4,.mpeg4,.mov,.m4v,.mpg,.mkv,.m4">点击上传 或直接将视频文件拖入此区域 上传视频</div></div></div>'
+      const dyBlank = () => other.checkBlankVideoPage(1, legacy, new AbortController().signal)
+      setup(dyZone, dyRoute)
+      check(await dyBlank() === 'doc', 'Douyin drag container without a form')
+      setup('', dyRoute)
+      setTimeout(() => document.body.innerHTML = dyZone, 50)
+      check(await dyBlank() === 'doc', 'delayed Douyin upload zone')
+      document.querySelector('input[type=file]').onchange = () => {
+        history.replaceState(null, '', '/creator-micro/content/post/video?enter_from=publish_page')
+        document.body.innerHTML = '<input placeholder="填写作品标题，为作品获得更多流量"><div class="zone-container" contenteditable="true"></div><button>发布</button>'
+      }
+      const dyPrepared = await other.autoPreparePublish({...options, site:legacy, draft:{assets, materials:{title:'牛马刚下班，AI 又更新了', body:'第一声，装没听见。', topics:'#打工人 #AI'}}, tryCover:false})
+      check(dyPrepared.ok && writes.join() === 'dy=movie.mp4' && document.querySelector('input').value === '牛马刚下班，AI 又更新了' && document.querySelector('.zone-container').innerText.includes('#打工人 #AI'), 'Douyin upload SPA transition then fill')
+      const dyAgain = await other.autoPreparePublish({...options, site:legacy, draft:{assets, materials:{title:'牛马刚下班，AI 又更新了', body:'第一声，装没听见。', topics:'#打工人 #AI'}}, tryCover:false})
+      check(dyAgain.ok && writes.length === 1 && !submissions, 'Douyin skips reupload on ready form and never submits')
+      for (const [html, url] of [
+        [dyZone, '/login'],
+        [dyZone, '/creator-micro/content/manage'],
+        [dyZone, dyRoute + '?item_id=123'],
+        [dyZone.replace('active-i8Pu0m">发布视频', '">发布视频').replace('">发布图文', ' active-i8Pu0m">发布图文'), dyRoute],
+        [dyZone.replace('发布视频', '发布全景视频'), dyRoute],
+        [dyZone.replace('semi-tabs-pane-active', 'semi-tabs-pane-inactive'), dyRoute],
+        [dyZone + dyZone, dyRoute],
+        [dyZone + '<progress></progress>', dyRoute],
+        [dyZone + '<input placeholder="填写作品标题，为作品获得更多流量" value="已有草稿">', dyRoute],
+        [dyZone + '<dialog open>草稿</dialog>', dyRoute],
+      ]) {
+        setup(html, url)
+        await refuses(dyBlank())
+        check(!reads.length && !writes.length, 'Douyin blocked before transfer: ' + url)
+      }
+      setup(dyZone, dyRoute); modify = () => document.body.innerHTML = dyZone
+      await refuses(other.uploadCreatorVideo(1, legacy, assets[0], assets[0].href)); check(!writes.length, 'Douyin input replaced')
       setup(form(),'/creator-micro/content/upload')
       const progress=[]
       check((await other.uploadCreatorVideo(1,legacy,assets[0],assets[0].href,pct=>progress.push(pct))).ok && progress.at(-1)===100,'legacy video')

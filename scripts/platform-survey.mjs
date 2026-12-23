@@ -8,7 +8,7 @@ import { readDomestic } from './traffic-domestic.mjs'
 
 const paths = {
   channels: '/platform/post/list', xhs: '/new/note-manager', douyin: '/creator-micro/content/manage',
-  bilibili: '/platform/upload-manager/article', youtube: '/channel/', kuaishou: '/article/manage/video', zhihu: '/creator/manage/creation/video',
+  bilibili: '/platform/upload-manager/article', youtube: '/channel/', kuaishou: '/article/manage/video', zhihu: '/creator/manage/creation/zvideo',
 }
 const labels = { published: '已发布', scheduled: '定时发布', pending: '审核中', draft: '草稿', uploaded: '已上传素材',
   login: '平台要求登录', mismatch: '实际账号或环境不符', unavailable: '只读检查不可用', unknown: '没有唯一且可核实的匹配，不能排除已有上传' }

@@ -266,7 +266,7 @@ import { dirname, join } from 'node:path'
 const url = name => ${JSON.stringify(new URL('..', import.meta.url).href)} + name
 mock.module('next', { exports: { default: () => ({ prepare() {}, getRequestHandler() {}, close() {} }) } })
 mock.module(url('scripts/prepare-release.mjs'), { exports: { ensureFrontend: app => app, frontendCache: process.env.CREATOR_DESK_WORKSPACE } })
-mock.module(url('agent-models.mjs'), { exports: { agentPiAvailable: () => false, listAgentModels: () => { throw new Error('测试不读取模型') } } })
+mock.module(url('agent-models.mjs'), { exports: { agentPiAvailable: () => false, spawnBotPi: () => { throw new Error('Tests must not launch Bot Pi') }, listAgentModels: () => { throw new Error('测试不读取模型') }, spawnAgentPi: () => { throw new Error('测试不调用模型') } } })
 mock.module(url('agent-runner.mjs'), { exports: {
   createAgentRunner: () => ({ activeTaskId: () => '', checkingReceipt: () => false, start() {}, stop() {}, schedule: () => { throw new Error('测试不执行发布任务') } }),
   cleanupTaskSpaces() { throw new Error('测试不执行发布任务') },

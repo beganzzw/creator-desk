@@ -81,7 +81,7 @@ class BotRepairBrowser(unittest.TestCase):
         return dict(works=self.works, platforms=[dict(id='xhs', name='小红书')], snapshots=[], agentTasks=[],
                     agentVersion='1', states=dict(prepared='已备稿', published='已发布'),
                     handoffSummary=dict(activeCount=0, awaitingReviewCount=0),
-                    agentBots=[dict(id='pi-local', name='Pi 发布 Bot', status='ready', binding=None,
+                    agentBots=[dict(id='pi-local', name='发布 Bot', status='ready', binding=None,
                                     profile=dict(purpose='准备多平台发布页。', resultType='text'))])
 
     def stored(self, ident):
@@ -134,7 +134,9 @@ class BotRepairBrowser(unittest.TestCase):
         return handoff
 
     def open_handoffs(self):
+        self.page.add_init_script("localStorage.setItem('creatorDesk:advancedBots', '1')")
         self.page.goto(self.base + '/?qa=bot-repair#archive')
+        self.page.locator('[data-work-menu=one]').click()
         self.page.locator('[data-handoff-work=one]').click()
         dialog = self.page.get_by_role('dialog')
         expect(dialog).to_have_attribute('id', 'handoff')
@@ -253,23 +255,53 @@ class BotRepairBrowser(unittest.TestCase):
         self.assert_post(0, 'agent/handoffs/quality-from-repair', 'handoff-existing-repair')
         self.assertEqual(self.errors, [])
 
+    def select_session(self, task_id):
+        session = self.page.locator(f'[data-agent-session="{task_id}"]')
+        expect(session).to_be_visible()
+        session.click()
+        expect(session).to_have_attribute('aria-current', 'true')
+
     def test_bot_workbench_repairs_from_the_queue_and_opens_the_returned_handoffs(self):
         self.page.goto(self.base + '/?qa=bot-repair#agent')
-        expect(self.page.get_by_role('heading', name='Bot 工作台', exact=True)).to_be_visible()
-        task = self.page.locator('[data-bot-task="handoff-quality"]')
+        expect(self.page.locator('.agent-session-nav')).to_be_visible()
+        self.select_session('handoff-quality')
+        source = self.page.locator('[data-agent-session="handoff-quality"]')
+        expect(source).to_contain_text('素材质检 Bot')
+        task = self.page.locator('.agent-session-stream [data-bot-task="handoff-quality"]')
         expect(task).to_be_visible()
-        task.locator(':scope > summary').click()
+        expect(task).to_contain_text('整体响度过低。')
         task.get_by_role('button', name='交给修复 Bot', exact=True).click()
-        repaired = self.page.locator('[data-bot-task="handoff-repair-1"]')
+        self.assertEqual([path for path, _ in self.posts], ['agent/handoffs/repair'])
+        self.assert_post(0, 'agent/handoffs/repair', 'handoff-quality')
+
+        repaired_id = self.handoffs[0]['id']
+        self.assertEqual(repaired_id, 'handoff-repair-1')
+        previous = self.page.locator(f'[data-agent-session="{repaired_id}"]')
+        expect(previous).to_contain_text('修复 Bot')
+        expect(previous).to_have_attribute('aria-current', 'true')
+        expect(source).to_be_visible()
+        expect(source).not_to_have_attribute('aria-current', 'true')
+        repaired = self.page.locator(f'.agent-session-stream [data-bot-task="{repaired_id}"]')
         expect(repaired).to_be_visible()
-        expect(repaired).to_have_attribute('open', '')
-        expect(repaired.get_by_role('region', name='素材修复报告', exact=True)).to_be_visible()
+        expect(repaired).not_to_have_attribute('open', '')
+        report = repaired.get_by_role('region', name='素材修复报告', exact=True)
+        expect(report).to_be_visible()
+        expect(report).to_contain_text('将整体响度提升到 -14 LUFS。')
         repaired.get_by_role('button', name='用修复结果重新质检', exact=True).click()
-        expect(self.page.locator('[data-bot-task="handoff-recheck-1"]')).to_be_visible()
         self.assertEqual([path for path, _ in self.posts],
                          ['agent/handoffs/repair', 'agent/handoffs/quality-from-repair'])
-        self.assert_post(0, 'agent/handoffs/repair', 'handoff-quality')
-        self.assert_post(1, 'agent/handoffs/quality-from-repair', 'handoff-repair-1')
+        self.assert_post(1, 'agent/handoffs/quality-from-repair', repaired_id)
+
+        recheck_id = self.handoffs[0]['id']
+        self.assertEqual(recheck_id, 'handoff-recheck-1')
+        recheck = self.page.locator(f'[data-agent-session="{recheck_id}"]')
+        expect(recheck).to_contain_text('素材质检 Bot')
+        expect(recheck).to_have_attribute('aria-current', 'true')
+        expect(recheck).to_contain_text('待接单')
+        expect(source).not_to_have_attribute('aria-current', 'true')
+        expect(previous).to_be_visible()
+        expect(previous).not_to_have_attribute('aria-current', 'true')
+        expect(self.page.locator('.agent-session-stream')).to_contain_text('交接给 素材质检 Bot · 复核修复结果。')
         expect(self.page.locator('[role="tooltip"]')).to_have_count(0)
         self.assertEqual(self.errors, [])
 

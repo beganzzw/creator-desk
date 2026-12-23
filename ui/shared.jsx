@@ -6,6 +6,7 @@ import { editionForPlatform as platformEdition } from '../work-editions.mjs'
 
 export const editionForPlatform = id => platformEdition(basePlatform(id))
 
+export const AdvancedBots = React.createContext(false)
 export const CatalogContext = React.createContext(null)
 
 export const isBasePlatform = ({ id }) => basePlatform(id) === id
@@ -123,7 +124,11 @@ export function useDesk() {
       for (const [id, schedule] of platforms ?? []) {
         const entry = entries.find(item => item.id === id)
         if (!entry) entries.push({ work, id, channel: {}, schedule })
-        else if (!live.has(entry.channel.status) && !entry.channel.publishedAt) entry.schedule = schedule
+        else if (!live.has(entry.channel.status) && !entry.channel.publishedAt) {
+          const previous = originalBooking(entry.channel)
+          if (bookingOutcome(entry.channel) && (!previous || parseTime(previous) === parseTime(schedule.at))) continue
+          entry.schedule = schedule
+        }
       }
       return entries.map(entry => ({ ...entry, status: entry.schedule?.status ?? entry.channel.status }))
     }
@@ -189,6 +194,65 @@ export function Logo({ id, small = false }) {
   return <span className={`lg ${base}${small ? ' sm' : ''}`} aria-hidden="true">{brandSvgs[base] ?? platform(base)?.mark ?? base}</span>
 }
 
+function bookingOutcome(channel) {
+  if (channel.status !== 'pending') return ''
+  if (channel.reviewStatus === 'failed') return 'reviewFailed'
+  if (channel.publicationStatus === 'cancelled') return 'cancelled'
+  return channel.publicationSync?.status === 'failed' ? 'publishFailed' : ''
+}
+
+function originalBooking(channel) {
+  return channel.scheduledAt || (bookingOutcome(channel) && channel.publicationSync?.previousScheduledAt)
+}
+
+const uploadLabels = { not_uploaded: '未上传', uploading: '上传中', uploaded: '已上传', failed: '上传失败' }
+const reviewLabels = { not_submitted: '未送审', reviewing: '审核中', approved: '审核通过' }
+const outcomeLabels = { reviewFailed: '审核失败', publishFailed: '发布失败', cancelled: '已取消预约' }
+const publicationLabels = { unpublished: '未发布', booked: '已预约', published: '已发布' }
+
+export function channelProgress(channel, schedule) {
+  const { status, uploadStatus, reviewStatus, publicationStatus, submittedAt, publishedAt, publicationSync } = channel
+  const scheduledAt = originalBooking(channel)
+  const pending = status === 'pending'
+  const outcome = bookingOutcome(channel)
+  const cancelled = outcome === 'cancelled'
+  const failed = outcome === 'reviewFailed' || outcome === 'publishFailed'
+  const labels = []
+  if (Object.hasOwn(uploadLabels, uploadStatus)) labels.push(uploadLabels[uploadStatus])
+  if (outcome) labels.push(outcomeLabels[outcome])
+  else if (Object.hasOwn(reviewLabels, reviewStatus) && !(pending && reviewStatus === 'approved')) labels.push(reviewLabels[reviewStatus])
+  if (publicationStatus === 'unpublished') {
+    if (labels.length && !cancelled && outcome !== 'publishFailed') labels.push(publicationLabels.unpublished)
+  } else if (!pending && Object.hasOwn(publicationLabels, publicationStatus)) {
+    labels.push(publicationStatus === 'booked' && schedule?.status === 'booked' ? schedule.label : publicationLabels[publicationStatus])
+  }
+
+  const times = []
+  const add = (name, at) => { if (at) times.push(`${name} ${when(at)}`) }
+  if (submittedAt && when(submittedAt) !== when(publishedAt)) add('提交', submittedAt)
+  if (schedule) add(['booked', 'confirmed', 'due', 'checking'].includes(schedule.status) ? '预约' : '计划', schedule.at)
+  if (scheduledAt && (!schedule || parseTime(scheduledAt) !== parseTime(schedule.at))) {
+    add(outcome ? '原预约' : status === 'booked' ? '预约' : status === 'planned' ? '仅计划' : '计划', scheduledAt)
+  }
+  if (failed || cancelled) {
+    if (publicationSync?.observedAt) add('核对', stickerCheckedTime(publicationSync.observedAt))
+    else if (publicationSync?.status === (failed ? 'failed' : 'cancelled')) add(failed ? '失败' : '取消', publicationSync.at)
+  }
+  if (live.has(status)) add(status === 'listed' ? '上架' : '实际公开', publishedAt)
+  const detailed = labels.length > 0 && !(status === 'published' && labels.length === 1 && publicationStatus === 'published')
+  return { labels, times, failed, cancelled, detailed }
+}
+
+export function ChannelStates({ progress }) {
+  return <span className="channel-states">{progress.labels.map(label =>
+    <span key={label} className={label.endsWith('失败') ? 'channel-error' : undefined}>{label}</span>
+  )}</span>
+}
+
+export function ChannelTimes({ progress }) {
+  return progress.times.length > 0 && <span className="channel-times">{progress.times.map(time => <span key={time}>{time}</span>)}</span>
+}
+
 export function StatusChip({ status }) {
   const { catalog } = useDesk()
   return <span className={`st-chip ${status}`}><i>{statusMarks[status] ?? '•'}</i>{catalog.states[status] ?? status}</span>
@@ -242,36 +306,77 @@ export function WorkChannelPills({ work, entries: filtered }) {
   if (!entries.length) return <span className="gpill">暂未关联平台</span>
   return <div className="ch-pills">{entries.map(({ id, channel, schedule }) => {
     const p = platform(id)
-    const kind = materialKind(work,id)
+    const kind = materialKind(work, id)
     const base = platformShortNames[basePlatform(id)] ?? p?.name ?? id
     const suffix = kind === 'image_set' ? `图文${channel.images?.length ? `·${channel.images.length}` : ''}` : kind === 'article' ? '文章' : ''
-    const label = <><Logo id={id} small/><span>{base}{suffix && ` · ${suffix}`}</span></>
-    if (schedule) return <button key={id} type="button" className={`ch-pill is-planned schedule-${schedule.status}`} data-work={work.id} data-edition={editionForPlatform(id)}>
-      {label}<small>{scheduleCaption(schedule)}</small>
-    </button>
+    const titleText = suffix ? `${base} · ${suffix}` : (p?.name ?? base)
+    const kindBadge = kind === 'image_set' ? '图' : kind === 'article' ? '文' : ''
+    const progress = channelProgress(channel, schedule)
     const { status } = channel
-    if (status === 'planned') {
-      return <button key={id} type="button" className="ch-pill is-planned" {...publishAction(work, id)} aria-label={`${p.name}发布 · 计划 ${when(channel.scheduledAt)}`}>
-        {label}<small>仅计划 {shortDate(channel.scheduledAt)}</small>
+    const ready = !schedule && !publishBlocked.has(status)
+    const state = schedule?.label ?? catalog.states[status] ?? ''
+    const isLive = live.has(status)
+    const isQueued = status === 'queued' || status === 'review' || status === 'approved' || status === 'uploaded'
+    const isPlannedOnly = !schedule && status === 'planned'
+
+    let tone = 'is-ready'
+    let dot = ''
+    if (progress.failed) { tone = 'is-failed'; dot = 'failed' }
+    else if (progress.cancelled) { tone = 'is-cancelled' }
+    else if (schedule) { tone = `is-planned schedule-${schedule.status}`; dot = 'booked' }
+    else if (isPlannedOnly) { tone = 'is-planned is-plan-only'; dot = 'booked' }
+    else if (isLive) { tone = 'is-live' }
+    else if (isQueued) { tone = 'is-queued'; dot = 'queued' }
+    else if (status === 'skipped') { tone = 'is-skipped' }
+
+    const action = ready
+      ? publishAction(work, id)
+      : { 'data-work': work.id, 'data-edition': editionForPlatform(id), ...(progress.detailed ? { 'data-tab': 'records' } : {}) }
+
+    const headState = progress.detailed
+      ? (!ready && state && !progress.labels.includes(state) ? state : '')
+      : schedule ? schedule.label
+      : isPlannedOnly ? '仅计划'
+      : ready ? (status === 'prepared' ? '未发布' : (state || '未发布'))
+      : state
+
+    const simpleTime = progress.detailed ? '' :
+      schedule ? `${['booked', 'confirmed', 'due', 'checking'].includes(schedule.status) ? '预约' : '计划'} ${when(schedule.at)}` :
+      isPlannedOnly && channel.scheduledAt ? `计划 ${when(channel.scheduledAt)}` :
+      isLive && channel.publishedAt ? `${status === 'listed' ? '上架' : '发布'} ${when(channel.publishedAt)}` : ''
+
+    const ariaParts = [
+      titleText,
+      headState,
+      ...(progress.detailed ? progress.labels : []),
+      ...(progress.detailed ? progress.times : (simpleTime ? [simpleTime] : [])),
+    ].filter(Boolean)
+    const popoverId = `ch-tip-${work.id}-${id}`
+
+    return <span key={id} className="ch-pill-wrap">
+      <button
+        type="button"
+        className={`ch-pill ${tone}${progress.detailed ? ' channel-progress' : ''}`}
+        aria-label={ariaParts.join(' · ')}
+        aria-describedby={popoverId}
+        {...action}
+      >
+        <Logo id={id} />
+        {kindBadge && <span className="ch-kind" aria-hidden="true">{kindBadge}</span>}
+        {dot && <span className={`ch-dot ${dot}`} aria-hidden="true" />}
       </button>
-    }
-    if (!publishBlocked.has(status)) {
-      return <button key={id} type="button" className="ch-pill is-ready" {...publishAction(work, id)}>
-        {label}<span className="ch-act">发布</span>
-      </button>
-    }
-    const state = catalog.states[status]
-    if (live.has(status)) {
-      return <button key={id} type="button" className="ch-pill is-live" data-work={work.id} data-edition={editionForPlatform(id)} aria-label={`${p.name} · ${state} ${when(channel.publishedAt)} · 作品详情`}>
-        {label}<small>{state}</small>
-      </button>
-    }
-    if (status === 'queued' || status === 'review' || status === 'approved') {
-      return <button key={id} type="button" className="ch-pill is-queued" data-work={work.id} data-edition={editionForPlatform(id)}>
-        {label}<small>{state}</small>
-      </button>
-    }
-    return <button key={id} type="button" className="ch-pill is-skipped" data-work={work.id} data-edition={editionForPlatform(id)}>{label}<small>{state}</small></button>
+      <span id={popoverId} className="channel-popover" role="tooltip">
+        <span className="channel-popover-head">
+          <strong className="channel-popover-name">{titleText}</strong>
+          {headState && <span className={`channel-popover-badge ${tone}`}>{headState}</span>}
+        </span>
+        {progress.detailed && <ChannelStates progress={progress} />}
+        {progress.detailed
+          ? <ChannelTimes progress={progress} />
+          : simpleTime && <span className="channel-times"><span>{simpleTime}</span></span>}
+        {channel.account && <span className="channel-popover-account">{channel.account}</span>}
+      </span>
+    </span>
   })}</div>
 }
 

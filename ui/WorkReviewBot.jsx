@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { contentKind } from '../content-key.mjs'
-import { Logo, latestSnapshots, useDesk } from './shared'
+import { AdvancedBots, Logo, latestSnapshots, useDesk } from './shared'
 import { Action, SelectControl } from './FormControls'
 import ResultContent from './ResultContent'
 import BotAvatar from './BotAvatar'
@@ -160,6 +160,7 @@ export function WorkData({ work, request, refresh }) {
 
 export function WorkAnalysis({ reportId, work, request, refresh, instructions, setInstructions, enabled = true }) {
   const { when } = useDesk()
+  const advanced = React.useContext(AdvancedBots)
   const [reviews, setReviews] = useState([])
   const [readError, setReadError] = useState('')
   const [writeError, setWriteError] = useState('')
@@ -213,8 +214,9 @@ export function WorkAnalysis({ reportId, work, request, refresh, instructions, s
     finally { if (mounted.current) setPending(false) }
   }
   return <div className="work-review-analysis">
-    <div className="row-actions"><Action className="btn btn-soft btn-sm" data-review-chat={work.id}>进入复盘会话</Action></div>
-    <form className="work-review-form" onSubmit={start}>
+    {!advanced && loaded && !readError && !reviews.length && <p className="edition-empty">暂无复盘记录</p>}
+    {(advanced || running) && <div className="row-actions"><Action className="btn btn-soft btn-sm" data-review-chat={work.id}>进入复盘会话</Action></div>}
+    {advanced && <form className="work-review-form" onSubmit={start}>
       <label htmlFor="work-review-instructions">复盘重点<textarea id="work-review-instructions" rows={2} maxLength={2000}
         value={instructions} onChange={event => { setInstructions(event.target.value); attempt.current = null }} disabled={pending || Boolean(running)} /></label>
       <button type="submit" className="btn btn-primary" disabled={pending || Boolean(running) || !loaded || !enabled}>
@@ -222,7 +224,7 @@ export function WorkAnalysis({ reportId, work, request, refresh, instructions, s
       </button>
       {!enabled && <p className="work-sub" role="status">复盘 Bot 已停止</p>}
       {writeError && <p className="form-error" role="alert">{writeError}</p>}
-    </form>
+    </form>}
     {readError && <div><p className="form-error" role="alert">{readError}</p><Action className="btn btn-pill btn-sm" onClick={() => retryRead(value => value + 1)}>重新读取</Action></div>}
     {!loaded && !readError && <p className="work-sub" role="status">正在读取复盘记录…</p>}
     {loaded && reportId && !reviews.some(review => review.id === reportId) && <p className="form-error" role="alert">未找到该作品的指定复盘报告。</p>}

@@ -105,7 +105,9 @@ test('same work ID persists both editions across restart and the publish API, ex
   for (const taskId of created) {
     const output = execFileSync(process.execPath, [join(import.meta.dirname, '../skills/creator-desk-agent/scripts/desk_queue.mjs'), 'show', taskId], { env: { ...process.env, CREATOR_DESK_URL: origin }, encoding: 'utf8' })
     const task = JSON.parse(output)
-    assert.deepEqual(task.details, drafts[task.platform])
+    const { watchEnabled, ...materials } = drafts[task.platform]
+    assert.equal(watchEnabled, true)
+    assert.deepEqual(task.details, materials)
   }
   // An invalid manifest reference stops only the platform that needs its special cut.
   const cut = join(workspace, pack, '小红书版/成片.mp4')

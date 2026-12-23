@@ -66,3 +66,7 @@ export async function removeCache({ root, relativePath, cacheKind, removal, cate
   if (!Array.isArray(manifest?.files) || (!manifest.files.length && cacheKind !== 'project') || manifest.reason !== '') throw new Error('清理清单无效');
   await run({ root, relativePath, cacheKind, removal, category, remaining: manifest, remove: true }, { beforeEach, onRetry, onRemoved });
 }
+
+export function archiveEvidence({ root, relativePath, removal, manifest }) {
+  return run({ root, relativePath, cacheKind: 'project', removal: { ...removal, archiveOnly: true }, remaining: manifest });
+}

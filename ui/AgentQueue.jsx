@@ -100,7 +100,7 @@ export function AgentQueue({ runningSessions, onReport, pendingAgentActions, req
     ...tasks.map(task => {
       const channel = worksById.get(task.workId)?.channels[task.platform]
       const schedule = live.has(channel?.status) || channel?.publishedAt ? null : schedulesByTask.get(task)
-      const label = schedule ? scheduleCaption(schedule) : task.result?.schedule && task.result.receipt?.status === 'published' ? '已发布' : undefined
+      const label = task.issueResolution ? (task.issueResolution.decision==='handled' ? '失败 · 已处理' : '失败 · 已忽略') : schedule ? scheduleCaption(schedule) : task.result?.schedule && task.result.receipt?.status === 'published' ? '已发布' : undefined
       return { id: task.id, workId: task.workId, botId: publishBot(task), group: publishGroup(task), kind: 'publish', task, schedule, label }
     }),
     ...feed.handoffs.map(task => ({ id: task.id, workId: task.workId, botId: task.botId || 'manual', kind: 'handoff', task,
@@ -174,8 +174,12 @@ export function AgentQueue({ runningSessions, onReport, pendingAgentActions, req
     onUpdate: update, onReview: review, onQuality: quality, onRecheck: recheck, onRepair: repair, onRecheckRepair: recheckRepair }
   const checkingIds = new Set(tasks.filter(task => task.receiptChecking).map(task => task.id))
   async function changeHistory(entry, action) {
-    await request('/api/agent/session-history', {id:entry.id,kind:entry.kind,action,previous:historyStates[entry.id] || 'active',updatedAt:entry.task.updatedAt})
-    if (visibleTask.current === entry.id && action !== 'restore') setSessionId('')
+    const items = Array.isArray(entry) ? entry : [entry]
+    const record = item => ({id:item.id,kind:item.kind,previous:historyStates[item.id] || 'active',updatedAt:item.task.updatedAt})
+    const payload = action === 'retention' ? {action,days:entry.days,previous:entry.previous,confirm:true}
+      : Array.isArray(entry) ? {action,items:items.map(record)} : {action,...record(entry)}
+    await request('/api/agent/session-history',payload)
+    if (action !== 'restore' && items.some(item=>item.id===visibleTask.current)) setSessionId('')
     await refresh({quiet:true})
   }
   function selectTask(id) {

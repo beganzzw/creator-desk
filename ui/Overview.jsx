@@ -1,13 +1,14 @@
 import React from 'react'
+import * as Menu from '@radix-ui/react-dropdown-menu'
+import { metricUnits, platformMetrics } from '../traffic-metrics.mjs'
 import { Action, SelectControl } from './FormControls'
 import { basePlatform } from '../content-key.mjs'
-import { editionForPlatform, isBasePlatform, BarSvg, Logo, StickerListingLink, todayBeijing, useDesk } from './shared'
+import { AdvancedBots, editionForPlatform, isBasePlatform, Logo, StickerListingLink, todayBeijing, useDesk } from './shared'
+import { ArchiveCard } from './Views'
 import { publishAction } from './PlatformMaterial'
 import { aliasMap, canonicalAccount } from '../accounts.mjs'
 import { accountOverview, followerReport } from './audience-metrics.mjs'
-import TrafficSync, { useTrafficSync } from './TrafficSync'
-import OverviewMetrics, { videoPlays } from './OverviewMetrics'
-import AudienceCards from './AudienceCards'
+import { useTrafficSync } from './TrafficSync'
 
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 const clock = new Intl.DateTimeFormat('sv-SE', {
@@ -18,27 +19,13 @@ const net = (n, approx) => n == null ? '—' : `${approx ? '约 ' : ''}${n > 0 ?
 const isQueued = ({ channel }) => ['queued', 'review'].includes(channel.status)
 const isPendingRelease = ({ channel }) => ['prepared', 'pending'].includes(channel.status)
 
-function formatClock(value, parseTime) {
-  if (!value) return ''
-  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value.slice(5)
-  const stamp = parseTime(value)
-  return Number.isFinite(stamp) ? clock.format(stamp).slice(5) : value
-}
-
-function itemUnit(platform) {
-  if (platform === 'wechat') return '篇'
-  if (platform === 'stickers') return '套'
-  return '条'
-}
-
 function featuredCandidates(works, liveCount, byRecent) {
-  const prepared = works.filter(work => Object.values(work.channels).some(channel => channel.status === 'prepared'))
-    .sort((a, b) => Object.keys(b.channels).length - Object.keys(a.channels).length)[0]
+  const pending = works.filter(work => Object.values(work.channels).some(channel => channel.status === 'prepared'))
+    .sort((a, b) => (b.videoUpdatedAt || 0) - (a.videoUpdatedAt || 0) || byRecent(a, b))
   const recent = works.filter(work => liveCount(work) > 0).sort(byRecent)
-  const newestDelivery = works.filter(work => work.videoUpdatedAt && !liveCount(work))
-    .sort((a, b) => b.videoUpdatedAt - a.videoUpdatedAt)[0]
+  const newestDelivery = pending.find(work => !liveCount(work))
   const picks = []
-  for (const work of [newestDelivery, prepared, ...recent]) {
+  for (const work of [newestDelivery, ...pending, ...recent]) {
     if (work && !picks.some(item => item.id === work.id)) picks.push(work)
     if (picks.length === 3) break
   }
@@ -73,7 +60,8 @@ function episodeNumber(item) {
 }
 
 function HeroCard({ catalog, heroWorkId, onHeroChange }) {
-  const { liveCount, byRecent, channelEntries, live, portraitCover, episodeLabel, videoTime, releasedAt, when, platform, snapshotFor, publishBlocked } = useDesk()
+  const advanced = React.useContext(AdvancedBots)
+  const { liveCount, byRecent, channelEntries, live, portraitCover, episodeLabel, platform, publishBlocked } = useDesk()
   const remembered = React.useRef(new Map())
   const touch = React.useRef(null)
   const { groups, featured } = React.useMemo(() => {
@@ -88,7 +76,7 @@ function HeroCard({ catalog, heroWorkId, onHeroChange }) {
     return { groups, featured }
   }, [catalog.works, liveCount, byRecent])
   const work = catalog.works.find(item => item.id === heroWorkId) ?? featured.values().next().value
-  if (!work) return <section className="panel"><p className="empty-state">暂无作品</p></section>
+  if (!work) return <section className="panel focus-empty">暂无作品</section>
   const series = seriesName(work)
   const list = groups.get(series)
   const index = list.indexOf(work)
@@ -131,20 +119,7 @@ function HeroCard({ catalog, heroWorkId, onHeroChange }) {
   else if (published) badge = `${published}/${entries.length} 平台已发`
 
   const cover = portraitCover(work)
-  const lastDate = releasedAt(work)
-  const subtitle = [work.series, episodeLabel(work.episode), videoTime(work), lastDate ? `最近更新 ${when(lastDate)}` : `${entries.length} 个关联渠道`].filter(Boolean).join(' · ')
-  const assetCount = new Set([work.video, work.cover, ...(work.covers ?? []), work.copy,
-    ...entries.flatMap(({ channel }) => [channel.video, channel.cover, channel.copyFile, ...(channel.images ?? [])]),
-  ].map(asset => asset?.href).filter(Boolean)).size
-  const playRows = entries.filter(({ channel }) => live.has(channel.status) && (!channel.contentType || channel.contentType === 'video'))
-    .map(({ id }) => videoPlays(id, snapshotFor(work.id, id))).filter(Boolean)
-  const sends = snapshotFor(work.id, 'stickers')
-  const sent = sends?.metrics?.['累计发送']
-  const hasSends = Number.isSafeInteger(sent) && sent >= 0 && (!sends.units?.['累计发送'] || sends.units['累计发送'] === '次')
-  const [metricLabel, metricValue] = playRows.length
-    ? ['已归档播放', fmt(playRows.reduce((sum, row) => sum + row.value, 0), playRows.some(row => row.approximate))]
-    : hasSends ? ['累计发送', fmt(sent, sends.approximateMetrics?.includes('累计发送'))] : ['待发渠道', ready.length]
-  const ratio = entries.length ? published / entries.length : 0
+  const subtitle = [work.series, episodeLabel(work.episode)].filter(Boolean).join(' · ')
 
   return (
     <section className="panel hero" aria-label="焦点作品" onKeyDown={keyStep}>
@@ -181,14 +156,12 @@ function HeroCard({ catalog, heroWorkId, onHeroChange }) {
       </div>
       <div className="inf">
         <h1 aria-live="polite" aria-atomic="true">{work.title}</h1>
-        <p className="subt">{subtitle}</p>
+        {subtitle && <p className="subt">{subtitle}</p>}
         <div className="plats">
           {entries.length === 0 && <span className="gpill">尚未关联渠道</span>}
           {entries.map(({ id, channel }) => {
             const name = platform(id).name
-            const metrics = snapshotFor(work.id, id)?.metrics
-            const firstNumber = Object.entries(metrics ?? {}).find(([, value]) => typeof value === 'number')
-            const detail = firstNumber ? `${number.format(firstNumber[1])} ${firstNumber[0].replace(/数|次数/, '')}` : catalog.states[channel.status] ?? channel.status
+            const detail = catalog.states[channel.status] ?? channel.status
             const isReady = !reviewing && !publishBlocked.has(channel.status)
             const attrs = isReady ? publishAction(work, id) : { 'data-work': work.id, 'data-edition': editionForPlatform(id) }
             return (
@@ -199,18 +172,11 @@ function HeroCard({ catalog, heroWorkId, onHeroChange }) {
           })}
         </div>
         <div className="hero-foot">
-          <div className="nums">
-            <div><div className="lab">已发布 / 上架</div><div className="val-sm">{published} / {entries.length}</div></div>
-            <div><div className="lab">{metricLabel}</div><div className="val-sm">{metricValue}</div></div>
-            <div><div className="lab">归档素材</div><div className="val-sm">{assetCount}</div></div>
-          </div>
-          <div className="hero-actions">
-            <div className="prog-wrap"><div className="prog-label">分发进度 {Math.round(ratio * 100)}%</div><BarSvg ratio={ratio} fill="#0071e3" className="prog-svg" /></div>
-            <div className="hero-btns">
-              <HeroPublishButton work={work} ready={ready} />
-              {!reviewing && <Action className="btn btn-soft btn-sm" data-enqueue-work={work.id} aria-haspopup="dialog">交给发布 Bot</Action>}
-              {!reviewing && <button type="button" className="btn btn-pill btn-sm" data-work={work.id}>查看档案</button>}
-            </div>
+          <div className="hero-btns">
+            <Action className="btn btn-primary btn-sm" data-work={work.id} data-tab="creation" aria-haspopup="dialog">继续创作</Action>
+            <HeroPublishButton work={work} ready={ready} />
+            {advanced && !reviewing && <Action className="btn btn-soft btn-sm" data-enqueue-work={work.id} aria-haspopup="dialog">交给发布 Bot</Action>}
+            {!reviewing && <button type="button" className="btn btn-pill btn-sm" data-work={work.id}>查看档案</button>}
           </div>
         </div>
       </div>
@@ -219,28 +185,21 @@ function HeroCard({ catalog, heroWorkId, onHeroChange }) {
   )
 }
 
-function Sparkline({ values, id }) {
-  const points = values.map((value, index) => [index, value]).filter(([, value]) => typeof value === 'number')
-  if (points.length < 2) return <div className="pac-spark is-empty" aria-hidden="true" />
-  const max = Math.max(...points.map(point => point[1]))
-  const min = Math.min(...points.map(point => point[1]))
-  const span = Math.max(1, max - min)
-  const step = 100 / Math.max(1, values.length - 1)
-  const coords = points.map(([index, value]) => [index * step, 26 - ((value - min) / span) * 22])
-  const line = coords.map(([x, y], i) => `${i ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ')
-  const area = `${line} L${coords.at(-1)[0].toFixed(1)},28 L${coords[0][0].toFixed(1)},28 Z`
-  const gradient = `spark-${id}`
-  return <svg className="pac-spark" viewBox="0 0 100 28" preserveAspectRatio="none" aria-hidden="true">
-    <defs><linearGradient id={gradient} x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stopColor={`var(--p-${id}, #737795)`} stopOpacity="0.24" />
-      <stop offset="100%" stopColor={`var(--p-${id}, #737795)`} stopOpacity="0" />
-    </linearGradient></defs>
-    <path d={area} fill={`url(#${gradient})`} />
-    <path d={line} fill="none" stroke={`var(--p-${id}, #737795)`} strokeWidth="1.4" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
-  </svg>
+function AccountMenu({ id, name }) {
+  const trigger = React.useRef(null)
+  const restore = () => trigger.current?.focus({ preventScroll: true })
+  return <Menu.Root modal={false}>
+    <Menu.Trigger asChild><Action ref={trigger} className="work-more" aria-label={`更多操作 · ${name}`}>
+      <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="currentColor">{[3,9,15].map(x => <circle key={x} cx={x} cy="9" r="1.6" />)}</svg>
+    </Action></Menu.Trigger>
+    <Menu.Portal><Menu.Content className="filter-select-content work-menu" align="end" sideOffset={4} collisionPadding={8}>
+      <Menu.Item asChild onSelect={restore}><Action className="filter-select-item" data-manage-accounts={id}>账号管理</Action></Menu.Item>
+      <Menu.Item asChild onSelect={restore}><Action className="filter-select-item" data-goto="distribution" data-goto-platform={id}>发布计划</Action></Menu.Item>
+    </Menu.Content></Menu.Portal>
+  </Menu.Root>
 }
 
-function PlatformAccounts({ catalog, overview, report, slots, aliases }) {
+function PlatformAccounts({ catalog, overview, report, slots, aliases, login }) {
   const { live, platform, platformShortNames } = useDesk()
   const name = id => platformShortNames[id] ?? platform(id)?.name ?? id
   const accountsByPlatform = new Map()
@@ -252,93 +211,60 @@ function PlatformAccounts({ catalog, overview, report, slots, aliases }) {
     if (!accounts.has(account) || row.platform === base) accounts.set(account, { ...row, account })
     accountsByPlatform.set(base, accounts)
   }
-  const seriesFor = id => report.trend.map(day => day.platforms.find(group => group.platform === id)?.value ?? null)
-  const viewTotal = platformId => overview.rows.filter(row => row.platform === platformId)
-    .reduce((sum, row) => sum + (row.primaryTotal ?? 0), 0)
-  const viewMetric = platformId => overview.rows.find(row => row.platform === platformId)?.primaryMetric ?? ''
-  return (
-    <section aria-label="各平台与账号" className="pac-grid">
-      {catalog.platforms.filter(isBasePlatform).map(item => {
-        const rows = slots.filter(row => basePlatform(row.id) === item.id)
-        const published = rows.filter(({ channel }) => live.has(channel.status)).length
-        const ready = rows.filter(isPendingRelease).length
-        const queued = rows.filter(isQueued).length
-        const approved = item.id === 'stickers' ? rows.filter(({ channel }) => channel.status === 'approved').length : 0
-        const planned = rows.filter(({ channel }) => channel.status === 'planned').length
-        const tone = planned ? ' info' : ready || queued || approved ? ' warn' : ''
-        const badge = approved ? `待上架 ${approved}` : planned ? `排期 ${planned}` : ready ? `待发 ${ready}` : queued ? `待审 ${queued}` : published ? '已发' : '未发'
-        const accounts = [...(accountsByPlatform.get(item.id)?.values() ?? [])]
-        const followers = accounts.length && accounts.every(row => row.followers !== null)
-          ? accounts.reduce((sum, row) => sum + row.followers, 0)
-          : null
-        const followersApprox = accounts.some(row => row.followersApprox)
-        const day = accounts.length && accounts.every(row => row.dayDelta) ? accounts.reduce((sum, row) => sum + row.dayDelta.value, 0) : null
-        const week = accounts.length && accounts.every(row => row.weekDelta) ? accounts.reduce((sum, row) => sum + row.weekDelta.value, 0) : null
-        const deltaTone = value => value == null ? '' : value > 0 ? ' up' : value < 0 ? ' down' : ''
-        const views = viewTotal(item.id)
-        const metric = viewMetric(item.id)
-        const accountLabel = accounts.length === 0 ? '未登记' : accounts.length === 1 ? accounts[0].account : `${accounts.length} 个账号`
-        return (
-          <article key={item.id} className="pac" data-platform={item.id} aria-label={`${name(item.id)} ${accounts.length} 个账号`}>
-            <div className="pac-top">
-              <Logo id={item.id} small />
-              <span className="pac-name">{name(item.id)}</span>
-              <span className="pac-account">{accountLabel}</span>
-              <button type="button" className="pac-manage" data-manage-accounts={item.id} aria-label={`管理${name(item.id)}账号`}>账号</button>
-            </div>
-            <div className="pac-num">{fmt(followers, followersApprox)}<span className="pac-lab">粉丝</span></div>
-            <div className="pac-gains">
-              <span>今日 <b className={deltaTone(day)}>{net(day, accounts.some(row => row.dayDelta?.approximate))}</b></span>
-              <span>7 天 <b className={deltaTone(week)}>{net(week, accounts.some(row => row.weekDelta?.approximate))}</b></span>
-            </div>
-            <Sparkline values={seriesFor(item.id)} id={item.id} />
-            <div className="pac-foot">
-              <span>{item.id === 'stickers' ? '已上架' : '已发'} <b>{published}</b></span>
-              {views > 0 && <span>{(metric === '阅读人数' ? '阅读' : metric.replace(/数|次数|总量|量$/, '') || '播放')} <b>{number.format(views)}</b></span>}
-              <span className={`pac-pending${tone}`}>{badge}</span>
-            </div>
-            <div className="pac-actions">
-              <button type="button" className="text-button" data-goto="review" data-goto-platform={item.id}>复盘</button>
-              <button type="button" className="text-button" data-goto="distribution" data-goto-platform={item.id}>作品</button>
-            </div>
-          </article>
-        )
-      })}
-    </section>
-  )
+  const platforms = catalog.platforms.filter(p => isBasePlatform(p) && accountsByPlatform.has(p.id))
+  const week = report.gains[1]
+  function card(item) {
+    const rows = slots.filter(row => basePlatform(row.id) === item.id)
+    const published = rows.filter(({ channel }) => live.has(channel.status)).length
+    const ready = rows.filter(row => !row.schedule && isPendingRelease(row)).length
+    const queued = rows.filter(row => !row.schedule && isQueued(row)).length
+    const approved = item.id === 'stickers' ? rows.filter(({ channel }) => channel.status === 'approved').length : 0
+    const planned = rows.filter(row => row.schedule || ['planned','booked'].includes(row.status)).length
+    const accounts = [...(accountsByPlatform.get(item.id)?.values() ?? [])]
+    const followers = accounts.length && accounts.every(row => row.followers !== null)
+      ? accounts.reduce((sum, row) => sum + row.followers, 0)
+      : null
+    const followersApprox = accounts.some(row => row.followersApprox)
+    const week = accounts.length && accounts.every(row => row.weekDelta) ? accounts.reduce((sum, row) => sum + row.weekDelta.value, 0) : null
+    const released = item.id === 'stickers' ? '已上架' : '已发'
+    const counts = [[released, published, ''], ['待上架', approved, 'warn'], ['待发', ready, 'warn'], ['排期', planned, 'info'], ['待审', queued, '']]
+    const primary = followers != null ? ['粉丝', followers] : counts.find(([, n]) => n > 0) ?? counts[0]
+    const accountLabel = accounts.length === 1 ? accounts[0].account : `${accounts.length} 个账号`
+    return (
+      <article key={item.id} className="pac" style={{ '--brand': `var(--p-${item.id}, var(--t3))` }} data-platform={item.id} aria-label={`${name(item.id)} ${accounts.length} 个账号`}>
+        <div className="pac-top">
+          <Logo id={item.id} small />
+          <button type="button" className="pac-name" data-goto="review" data-goto-platform={item.id} aria-label={`${name(item.id)} · ${accountLabel} · 复盘`}>{name(item.id)}</button>
+          <AccountMenu id={item.id} name={name(item.id)} />
+        </div>
+        <span className="pac-account">{accountLabel}</span>
+        <div className="focus-numbers">
+          <div className="pac-num">{fmt(primary[1], followers != null && followersApprox)}<span className="pac-lab">{primary[0]}</span></div>
+          {week != null && <span className="focus-gain" data-change={Math.sign(week)}>
+            7 天 {net(week, accounts.some(row => row.weekDelta?.approximate))}
+          </span>}
+        </div>
+        <div className="pac-foot">
+          {counts.map(([label, value, tone]) => label !== primary[0] && (value || label === released) ?
+            <span key={label} className={label === released ? '' : `pac-pending ${tone}`}>{label} <b>{value}</b></span> : null)}
+          {login.has(item.id) && <strong className="pac-login">待登录</strong>}
+        </div>
+      </article>
+    )
+  }
+  return <section aria-label="各平台与账号" className="focus-accounts">
+    <div className="focus-head">
+      <h2>平台账号</h2>
+      <span className="focus-stat">粉丝合计 <b>{fmt(report.latest.total, report.latest.approximate)}</b> · {report.latest.rows.length} 个账号</span>
+      <span className="focus-stat" data-change={Math.sign(week.total)}>近 7 天净增 <b>{net(week.total, week.approximate)}</b> · {week.rows.length} 个可比账号</span>
+      <button type="button" className="text-button" data-add-account="">新增账号</button>
+      <a className="link-more" href="#analytics">运营概况 ›</a>
+    </div>
+    {!!platforms.length && <div className="pac-grid">{platforms.map(card)}</div>}
+  </section>
 }
 
-function BottomStrip({ catalog, slots }) {
-  const { live, shortDate, platform } = useDesk()
-  const latest = slots.filter(({ channel }) => live.has(channel.status) && channel.publishedAt).sort((a, b) => b.channel.publishedAt.localeCompare(a.channel.publishedAt))[0]
-  const platforms = catalog.platforms.filter(p => isBasePlatform(p) || slots.some(row => row.id === p.id))
-  const active = platforms.filter(p => slots.some(({ id, channel }) => id === p.id && live.has(channel.status))).length
-  return (
-    <footer className="strip">
-      <div className="strip-metrics">
-        {catalog.workspace && <span>本地工作区 <strong>{catalog.workspace}</strong></span>}
-        <span>归档作品 <strong>{catalog.works.length}</strong></span>
-        <span>已发渠道 <strong>{active} / {platforms.length}</strong></span>
-        <span>数据快照 <strong>{catalog.snapshots.length}</strong></span>
-      </div>
-      <div className="strip-right">
-        {latest && <span>最近发布：{shortDate(latest.channel.publishedAt)} · {platform(latest.id).name}「{latest.work.title.slice(0, 14)}{latest.work.title.length > 14 ? '…' : ''}」</span>}
-        <a className="strip-link" href="#calendar">分发日历 ›</a>
-        <a className="strip-link" href="#archive?view=analytics">数据复盘 ›</a>
-      </div>
-    </footer>
-  )
-}
-
-export default function Overview({ catalog, heroWorkId, onHeroChange, request, refresh, filter }) {
-  const sync = useTrafficSync(request, refresh)
-  const collection = React.useRef(null)
-  const openCollection = () => collection.current?.open()
-  const showCollection = String(filter?.collection) === '1'
-  React.useEffect(() => {
-    if (showCollection) collection.current?.open()
-  }, [filter, showCollection])
-  const { channelEntries } = useDesk()
+function useAudience(catalog) {
   const [today, setToday] = React.useState(() => todayBeijing().iso)
   React.useEffect(() => {
     const tick = () => setToday(todayBeijing().iso)
@@ -349,17 +275,131 @@ export default function Overview({ catalog, heroWorkId, onHeroChange, request, r
   const aliases = React.useMemo(() => aliasMap(catalog.accountAliases), [catalog.accountAliases])
   const report = React.useMemo(() => followerReport(catalog.followerSnapshots, today, aliases), [catalog.followerSnapshots, today, aliases])
   const overview = React.useMemo(() => accountOverview(catalog, today, report, { aliases }), [catalog, today, report, aliases])
-  const slots = catalog.works.flatMap(channelEntries)
-  return (
-    <>
-      <div className="r1">
-        <HeroCard catalog={catalog} heroWorkId={heroWorkId} onHeroChange={onHeroChange} />
-        <AudienceCards sync={request ? sync : null} onCollection={openCollection} catalog={catalog} report={report} overview={overview} />
+  return { today, aliases, report, overview }
+}
+
+function TaskLink({ href, title, status, ids = [] }) {
+  const { platform } = useDesk()
+  const platforms = [...new Set(ids.filter(Boolean).map(basePlatform))]
+  return <a className="focus-task" href={href}>
+    <b>{title}</b>
+    <span className="task-platforms">{platforms.map(id => <span key={id} role="img" aria-label={platform(id)?.name ?? id}><Logo id={id} small /></span>)}</span>
+    <span>{status}</span><span aria-hidden="true">›</span>
+  </a>
+}
+
+function Agenda({ slots, today, publications, traffic }) {
+  const { platform, parseTime } = useDesk()
+  const start = parseTime(today)
+  const planned = slots.flatMap(({ id, work, schedule, channel }) => {
+    const at = schedule?.at ?? (channel.status === 'planned' ? channel.scheduledAt : null)
+    const stamp = parseTime(at)
+    if (!(stamp >= start && stamp < start + 2 * 86400000)) return []
+    return [{ work, id, stamp, label: schedule?.label ?? '仅计划' }]
+  }).sort((a,b) => a.stamp - b.stamp)
+  const logins = [], conflicts = []
+  for (const { id, last } of publications.state?.platforms ?? []) {
+    if (last?.loginRequired || last?.loginAccounts?.length) logins.push(id)
+    else if (last?.issues?.length || last?.suggestions?.length || last?.materialChanges?.length) conflicts.push(id)
+  }
+  const state = traffic.state
+  const status = state?.batch?.status ?? state?.status
+  const entries = [...(state?.batch?.entries ?? []), ...(state?.waitingBatch?.entries ?? [])]
+  const waiting = entries.filter(e => e.status === 'awaiting_login').map(e => e.platform)
+  const failed = entries.filter(e => e.status === 'failed' || e.report?.followerError).map(e => e.platform)
+  const capture = '#analytics?collection=1'
+  const tasks = []
+  if (publications.error) tasks.push(['#distribution', '发布核对', '状态读取失败'])
+  else {
+    if (logins.length) tasks.push(['#distribution', '发布核对', '待登录', logins])
+    if (conflicts.length) tasks.push(['#distribution', '发布核对', '待核实', conflicts])
+  }
+  if (traffic.error) tasks.push([capture, '数据采集', '状态读取失败'])
+  else {
+    if (waiting.length || status === 'awaiting_login') tasks.push([capture, '数据采集', '处理登录', waiting])
+    if (failed.length || status === 'failed') tasks.push([capture, '数据采集', '查看异常', failed])
+  }
+  return <div className="focus-agenda">
+    <section className="panel" aria-label="待处理">
+      <div className="focus-head"><h2>待处理</h2><a href="#drafts">AI 草稿 ›</a><a href="#distribution">发布计划 ›</a></div>
+      {tasks.map(([href, title, status, ids]) => <TaskLink key={title + status} href={href} title={title} status={status} ids={ids} />)}
+      {!tasks.length && <p>{state && publications.state ? '暂无待处理事项' : '正在读取…'}</p>}
+    </section>
+    <section className="panel" aria-label="今明排期">
+    <div className="focus-head"><h2>今明排期</h2><a href="#calendar">日历 ›</a></div>
+    {!planned.length ? <p>暂无排期</p> : <div className="focus-days">{[0, 1].map(day => {
+      const rows = planned.filter(row => Math.floor((row.stamp - start) / 86400000) === day)
+      if (!rows.length) return null
+      return <div className="focus-day" key={day}>
+        <h3>{day ? '明天' : '今天'} · {clock.format(start + day * 86400000).slice(5,10)}</h3>
+        {rows.map(({ work, id, stamp, label }) => <Action key={`${work.id}/${id}`} className="focus-event" data-work={work.id}>
+          <time>{clock.format(stamp).slice(11)}</time><Logo id={id} small />
+          <span>{work.title}<small>{platform(id)?.name}</small></span><small>{label}</small>
+        </Action>)}
       </div>
-      <OverviewMetrics catalog={catalog} today={today} />
-      {request && <TrafficSync sync={sync} collectionRef={collection} initiallyOpen={showCollection} />}
-      <PlatformAccounts catalog={catalog} overview={overview} report={report} slots={slots} aliases={aliases} />
-      <BottomStrip catalog={catalog} slots={slots} />
-    </>
-  )
+    })}</div>}
+    </section>
+  </div>
+}
+
+function RecentPublications({ slots, aliases }) {
+  const { live, platform, parseTime, snapshotFor } = useDesk()
+  const rows = slots.filter(({ channel }) => live.has(channel.status) && Number.isFinite(parseTime(channel.publishedAt)))
+    .sort((a, b) => parseTime(b.channel.publishedAt) - parseTime(a.channel.publishedAt)).slice(0, 3)
+  if (!rows.length) return null
+  const date = text => clock.format(parseTime(text)).slice(0, text.length === 10 ? 10 : 16)
+  return <section className="panel focus-recent" aria-label="最近发布">
+    <div className="focus-head"><h2>最近发布</h2><a href="#analytics?collection=1">数据采集 ›</a></div>
+    {rows.map(({ work, id, channel }) => {
+      const snap = snapshotFor(work.id, id)
+      const base = basePlatform(id)
+      const account = canonicalAccount(base, channel.account || channel.configuredAccount, aliases)
+      const matches = snap && parseTime(snap.capturedAt) >= parseTime(channel.publishedAt) &&
+        (!channel.platformWorkId || !snap.platformWorkId || channel.platformWorkId === snap.platformWorkId) &&
+        (!channel.contentType || !snap.contentType || channel.contentType === snap.contentType) &&
+        (!account || !snap.account || account === canonicalAccount(base, snap.account, aliases))
+      const key = matches && platformMetrics[base]?.find(k => Number.isSafeInteger(snap.metrics?.[k]) && snap.metrics[k] >= 0 &&
+        metricUnits[k] !== '%' && (!snap.units?.[k] || snap.units[k] === metricUnits[k]))
+      const windowLabel = snap?.window === 'lifetime' ? '累计' : snap?.window || '窗口未标注'
+      return <Action key={`${work.id}/${id}`} className="focus-release" data-work={work.id} data-tab="data">
+        <Logo id={id} small />
+        <span className="release-title"><b>{work.title}</b><small>{platform(id)?.name ?? id} · {channel.status === 'listed' ? '上架' : '发布'} {date(channel.publishedAt)}</small></span>
+        {key && <span className="release-metric">{key} <b>{fmt(snap.metrics[key], snap.approximateMetrics?.includes(key))}</b> {metricUnits[key]}
+          <small>{windowLabel} · 采集 {date(snap.capturedAt)}</small></span>}
+      </Action>
+    })}
+  </section>
+}
+
+export default function Overview({ catalog, heroWorkId, onHeroChange, request, refresh, publicationSync }) {
+  const audience = useAudience(catalog)
+  const { distributionEntries, liveCount, byRecent } = useDesk()
+  const [wide, setWide] = React.useState(false)
+  React.useEffect(() => {
+    const screen = window.matchMedia('(min-width:1800px)')
+    const update = () => setWide(screen.matches)
+    update()
+    screen.addEventListener('change', update)
+    return () => screen.removeEventListener('change', update)
+  }, [])
+  const featuredId = heroWorkId || featuredCandidates(catalog.works, liveCount, byRecent)[0]?.id
+  const ready = !wide ? [] : catalog.works.filter(work => work.id !== featuredId && work.deliveryStage !== 'review' &&
+    distributionEntries(work).some(entry => !entry.schedule && isPendingRelease(entry))).sort((a,b) =>
+      (b.videoUpdatedAt || 0) - (a.videoUpdatedAt || 0) || byRecent(a,b)).slice(0,8)
+  const slots = catalog.works.flatMap(distributionEntries)
+  const traffic = useTrafficSync(request, refresh)
+  const login = new Set((publicationSync.state?.platforms ?? []).filter(p => p.last?.loginRequired || p.last?.loginAccounts?.length).map(p => p.id))
+  for (const entry of [...(traffic.state?.batch?.entries ?? []), ...(traffic.state?.waitingBatch?.entries ?? [])]) if (entry.status === 'awaiting_login') login.add(basePlatform(entry.platform))
+  return <>
+    <div className="focus-main">
+      <HeroCard catalog={catalog} heroWorkId={heroWorkId} onHeroChange={onHeroChange} />
+      <Agenda slots={slots} today={audience.today} publications={publicationSync} traffic={traffic} />
+      <RecentPublications slots={slots} aliases={audience.aliases} />
+    </div>
+    <PlatformAccounts catalog={catalog} {...audience} slots={slots} login={login} />
+    {ready.length > 0 && <section className="focus-ready" aria-label="待发布作品">
+      <div className="focus-head"><h2>待发布作品</h2><Action className="text-button" data-goto="distribution" data-goto-stage="ready">查看全部 ›</Action></div>
+      <div className="archive-grid">{ready.map(work => <ArchiveCard key={work.id} work={work} />)}</div>
+    </section>}
+  </>
 }

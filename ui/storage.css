@@ -699,7 +699,7 @@
 .storage-scope-sub { font-size: 11.5px; font-weight: 600; color: #166534; }
 
 /* 弹窗：删除制作工程 / 深度清理 / 缓存确认 */
-#storage-remove .dialog-body { display: grid; gap: 12px; overflow-wrap: anywhere; line-height: 1.6; }
+:is(#storage-remove, #storage-purge) .dialog-body { display: grid; gap: 12px; overflow-wrap: anywhere; line-height: 1.6; }
 .storage-remove-stat {
   display: flex;
   align-items: baseline;
@@ -720,7 +720,9 @@
   background: var(--st-inset);
   border: 1px solid var(--line);
 }
-#storage-risk { font-size: 13px; font-weight: 650; color: var(--crit); }
+#storage-purge .storage-risk-box label:last-child { display: grid; gap: 6px; white-space: pre-wrap; }
+#storage-purge input[type=text] { min-width: 0; padding: 8px; border: 1px solid var(--line2); border-radius: 8px; }
+:is(#storage-risk, #storage-purge-risk) { font-size: 13px; font-weight: 650; color: var(--crit); }
 .storage-confirm-check {
   display: flex;
   align-items: center;
@@ -775,14 +777,14 @@
   border: 1px solid var(--line);
 }
 #storage-impact > p:not(.storage-path) { font-weight: 600; color: var(--t1); }
-:is(#storage-confirm, #storage-deep, #storage-remove) .dialog-footer {
+:is(#storage-confirm, #storage-deep, #storage-remove, #storage-purge) .dialog-footer {
   position: sticky;
   bottom: 0;
   flex-wrap: wrap;
   background: var(--card);
 }
 #storage-confirm .dialog-footer span { margin-right: auto; color: var(--t2); font-size: 12px; }
-:is(#storage-confirm, #storage-remove) .btn-primary { background: var(--crit); }
+:is(#storage-confirm, #storage-remove, #storage-purge) .btn-primary { background: var(--crit); }
 
 @media (max-width: 800px) {
   .storage-capacity { padding: 14px; gap: 14px; }

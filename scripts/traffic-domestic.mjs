@@ -13,6 +13,8 @@ const creators = {
   douyin: 'https://creator.douyin.com/creator-micro/content/manage',
   xhs: 'https://creator.xiaohongshu.com/new/note-manager',
 }
+export { creators, routeState, readApi, checked, inventory }
+
 const nativeIds = { bilibili: /^BV[0-9A-Za-z]{10}$/, douyin: /^[1-9]\d{0,19}$/, xhs: /^[a-f\d]{24}$/i }
 const metricNames = {
   bilibili: ['播放次数', '点赞数', '评论数', '收藏数', '分享数', '投币数', '弹幕数'],
@@ -43,12 +45,13 @@ function routeState({ entry, platform }) {
   return location.pathname.replace(/\/$/, '') === expected.pathname ? 'ready' : 'creator_page_unverified'
 }
 
-async function readApi({ platform, entry, pageNumber, timeout = 10000 }) {
+async function readApi({ platform, entry, pageNumber, timeout = 10000, syncList }) {
   const expected = new URL(entry)
   if (location.origin !== expected.origin || location.pathname.replace(/\/$/, '') !== expected.pathname ||
       (expected.search && location.href !== entry)) return { error: 'creator_page_unverified' }
   const identityUrl = { bilibili: 'https://api.bilibili.com/x/web-interface/nav', douyin: '/web/api/media/user/info/', xhs: '/api/galaxy/user/info' }
-  const url = pageNumber ? `/x/web/archives?status=pubed&pn=${pageNumber}&ps=50&coop=1` : identityUrl[platform]
+  const status = syncList ? 'is_pubing,pubed,not_pubed' : 'pubed'
+  const url = pageNumber ? `/x/web/archives?status=${status}&pn=${pageNumber}&ps=50&coop=1` : identityUrl[platform]
   const invalid = pageNumber ? 'list_unverified' : 'account_unverified'
   try {
     const response = await fetch(url, { credentials: 'include', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(timeout) })
@@ -66,6 +69,8 @@ async function readApi({ platform, entry, pageNumber, timeout = 10000 }) {
       if (!Array.isArray(records)) return { error: invalid }
       return { total: x.data.page?.count, number: x.data.page?.pn, size: x.data.page?.ps, items: records.map(item => {
         const a = item?.Archive, s = item?.stat
+        if (syncList) return { id: a?.bvid, title: a?.title, owner: a?.mid, state: a?.state,
+          stateText: a?.state_desc, pubdate: a?.pubdate, ptime: a?.ptime, noPublic: a?.no_public, scheduled: a?.dtime, submitted: a?.submit_time }
         return { id: a?.bvid, title: a?.title, owner: a?.mid, excluded: a?.state < 0,
           time: a?.pubdate, values: [s?.view, s?.like, s?.reply, s?.favorite, s?.share, s?.coin, s?.danmaku] }
       }) }
@@ -85,7 +90,7 @@ async function readApi({ platform, entry, pageNumber, timeout = 10000 }) {
 
 // Capture and move within the same verified work list. 'advance' checks the visible IDs
 // again before operating its pager. End markers outside the list can belong to sidebars.
-function creatorList({ platform, entry, advance }) {
+function creatorList({ platform, entry, advance, syncList }) {
   if (location.origin + location.pathname.replace(/\/$/, '') !== entry) return { error: 'creator_page_unverified' }
   const xhs = platform === 'xhs'
   const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden'
@@ -98,6 +103,10 @@ function creatorList({ platform, entry, advance }) {
   const selected = tabs[0]?.innerText.trim().match(tabPattern)
   if (!tabs.length || (!xhs && tabs.length === 1 && tabs[0].innerText.trim() === '作品')) return null
   if (tabs.length !== 1 || !selected || shown(panel, 'input[type="search"],input[placeholder*="搜索"]').some(el => el.value.trim())) return { error: 'list_filter_unverified' }
+  if (syncList) {
+    const filters = shown(panel, '[class*="manage-v2-status-select-"][role="combobox"]')
+    if (filters.length !== 1 || !/^(审核状态|全部)$/.test(filters[0].innerText.trim())) return { error: 'list_filter_unverified' }
+  }
   const lists = shown(panel, xhs ? '.d-tabs-pane .content' : '[class*="list-scroll-"]')
     .filter(el => xhs ? el.parentElement.matches('.d-tabs-pane') : true)
   if (lists.length !== 1) return null
@@ -120,6 +129,21 @@ function creatorList({ platform, entry, advance }) {
       for (let i = 0; fiber && i < 25; i++, fiber = fiber.return) {
         work = Object.values(fiber.memoizedProps || {}).find(p => p && typeof p === 'object' && 'aweme_id' in p && 'desc' in p)
         if (work) break
+      }
+      if (syncList) {
+        if (!work) return { error: 'unreadable_row' }
+        const fields = shown(card, '[class*="creator-work-card__publish-"]')
+        const status = Object.fromEntries(['in_reviewing','is_delete','is_private','private_status','is_prohibited','is_scheduled','is_draft','state']
+          .map(key => [key, work.status?.[key]]))
+        const id = Number.isSafeInteger(work.aweme_id) ? String(work.aweme_id) : work.aweme_id
+        items.push({ id, owner: work.author?.uid, title: work.item_title?.trim() || work.desc?.trim(),
+          photo: Array.isArray(work.images) && work.images.length > 0 || work.aweme_type === 68, video: !!work.video?.play_addr,
+          status, statusValue: work.status_value, publishTime: work.publish_time,
+          created: work.create_time, scheduleLabel: fields.length === 1 && /^20\d{2}年\d{2}月\d{2}日 \d{2}:\d{2}\r?\n定时发布$/.test(fields[0].innerText.trim()),
+          scheduled: work.schedule_time ?? work.scheduled_time, submitted: work.submit_time,
+          statusText: shown(card, '[class*="status-"],[class*="statusText"],[class*="status-text"]').map(el => el.innerText.trim()).join(' '),
+          publishedText: fields.length === 1 ? fields[0].innerText.trim().split(/\r?\n/u)[0] : '' })
+        continue
       }
       if (!work?.status) return { error: 'unreadable_row' }
       const s = work.statistics, time = work.publish_time || work.create_time
@@ -220,7 +244,7 @@ function target(work, platform) {
   return linked && nativeIds[platform].test(linked) && (!id || id === linked) ? { id: linked } : null
 }
 
-async function inventory(page, ctx, identity, wantedIds) {
+async function inventory(page, ctx, identity, wantedIds, normalizeRow = normalize) {
   const { platform } = ctx, byId = new Map(), seen = new Set()
   let total = null, previous = null, previousKind = null
   for (let pn = 1; pn <= 500; pn++) {
@@ -255,7 +279,7 @@ async function inventory(page, ctx, identity, wantedIds) {
     for (const item of state.items) {
       if (state.kind === 'pager' && seen.has(item.id)) fail('duplicate_id')
       seen.add(item.id)
-      const row = normalize(item, platform, identity)
+      const row = normalizeRow(item, platform, identity)
       if (row) byId.set(row.id, row)
       else byId.delete(item.id)
     }

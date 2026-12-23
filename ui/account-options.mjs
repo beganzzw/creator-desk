@@ -10,3 +10,18 @@ export function receiptAccountChoices(data, platform, channel = {}) {
   if (selected) values.add(selected)
   return { choices: [...values].sort((a, b) => a.localeCompare(b, 'zh-CN')), selected }
 }
+
+// Recommendations only. The platform still verifies its own account before binding.
+export function accountEnvironments(profiles, bindings, platform, account) {
+  const occupied = new Set(bindings.filter(b => b.platform === platform && b.account !== account).map(b => b.profileId))
+  const available = profiles.filter(p => !p.archived && !occupied.has(p.id))
+  const usage = new Map(available.map(p => [p.id, bindings.filter(b => b.profileId === p.id && b.platform !== platform)]))
+  const sameName = available.filter(p => usage.get(p.id).some(b => b.account === account))
+  const dedicated = available.filter(p => p.name === `洞察 ${platform} ${account}`.slice(0, 60).trim())
+  const count = p => usage.get(p.id).length
+  const shared = available.filter(count).sort((a,b) => count(b) - count(a) || Number(b.isDefault) - Number(a.isDefault))
+  const matches = sameName.length ? sameName : dedicated
+  const preferred = matches.length ? (matches.length === 1 ? matches[0] : null) :
+    available.find(p => p.preferred) ?? shared[0] ?? available.find(p => p.isDefault) ?? (available.length === 1 ? available[0] : null)
+  return { available, usage, recommended: preferred?.id ?? '' }
+}

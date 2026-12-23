@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { scanContentChannels } from './content-catalog.mjs'
+import { fillContentCover, scanContentChannels } from './content-catalog.mjs'
 import { inspectMaterial } from './work-edition-assets.mjs'
 import { readdirSync, statSync } from 'node:fs'
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -143,8 +143,10 @@ export function scanAiDeliveries({ root, directories, read, link, normalizeStatu
     Object.assign(channels, content)
     const title = receipt?.title || activeManifest?.title || ((materials === dir && review) || markdown).match(/^#[ \t]+(?:第\s*\d+\s*期\s*·\s*)?(.+)$/m)?.[1]?.trim() || Object.values(content).find(channel => channel.title)?.title || match[2]
     const source = receipt ? link(receiptFile, '原始发布记录') : materials === dir && review ? link(reviewFile, '审看说明') : null
-    works.push({ id, episode, title, topic: match[2], deliveryStage: reviewing ? 'review' : undefined, channels, ...coverLinks(root, materials, link),
-      video: link(video, reviewing ? '审看版视频（待定稿）' : '视频成片'), source, copy: link(copyFile, '分平台发布文案') })
+    const work = { id, episode, title, topic: match[2], deliveryStage: reviewing ? 'review' : undefined, channels, ...coverLinks(root, materials, link),
+      video: link(video, reviewing ? '审看版视频（待定稿）' : '视频成片'), source, copy: link(copyFile, '分平台发布文案') }
+    fillContentCover(work, root, link, resolve(root, dir))
+    works.push(work)
   }
   return works
 }

@@ -3,13 +3,14 @@ import { Action, FilterSelect, PageHead } from './ViewParts'
 import { Modal, DialogHeader, Cancel } from './DialogParts'
 import { useDesk } from './shared'
 import { indexProjects, size } from './WorkStorage'
-import { Confirmation, JobReport, ProjectConfirmation, isProject, states, sum, time } from './StorageJobs'
+import { Confirmation, JobReport, ProjectConfirmation, PurgeConfirmation, isProject, isPurge, states, sum, time } from './StorageJobs'
 import useStorage from './useStorage'
 
-const labels = { ready: '可预检', removable: '可删工程', blocked: '已阻止', unsupported: '未适配', empty: '无缓存' }
-const statusChoices = { ready: '可预检', removable: '可删工程', blocked: '已阻止', unsupported: '未适配', empty: '无缓存' }
+const labels = { ready: '可预检', removable: '可删工程', purge: '可删作品', blocked: '已阻止', unsupported: '未适配', empty: '无缓存' }
+const statusChoices = { ready: '可预检', removable: '可删工程', purge: '可删作品', blocked: '已阻止', unsupported: '未适配', empty: '无缓存' }
 
 function status(project) {
+  if (!project.supported && project.purge) return project.purge.reason ? 'blocked' : 'purge'
   if (!project.supported) return 'unsupported'
   if (project.reason && project.reason !== '无缓存') return 'blocked'
   if (!project.bytes || project.reason) return 'empty'
@@ -132,8 +133,8 @@ function SeriesTotals({ projects, activeSeries, choose }) {
   </details>
 }
 
-function ProjectDetails({ project, busy, preview }) {
-  const { removal } = project
+function ProjectDetails({ project, busy, preview, submit }) {
+  const { removal, purge } = project
   return <div className="storage-detail">
     <dl className="storage-detail-grid">
       <div><dt>工程目录</dt><dd><code>{project.relativePath}</code></dd></div>
@@ -154,8 +155,20 @@ function ProjectDetails({ project, busy, preview }) {
     {removal && <div className="storage-detail-footer">
       <div className="storage-detail-actions">
         {removal.reason && <span className="storage-block-reason">{removal.reason}</span>}
+        {project.duplicateQuality && <Action className="btn" disabled={busy} onClick={event => {
+          if (!event.isTrusted) return
+          const { id, key } = project.duplicateQuality
+          submit('cancel-duplicate-quality', { projectId: project.projectId, id, key })
+        }}>取消重复质检</Action>}
         <Action className="btn btn-danger-subtle" disabled={busy || !!removal.reason}
           onClick={() => preview([project.projectId], 'project')}>删除制作工程</Action>
+      </div>
+    </div>}
+    {purge && <div className="storage-detail-footer">
+      <div className="storage-detail-actions">
+        {purge.reason && <span className="storage-block-reason">{purge.reason}</span>}
+        <Action className="btn btn-danger-subtle" disabled={busy || !!purge.reason}
+          onClick={() => preview([project.projectId], 'purge')}>彻底删除作品</Action>
       </div>
     </div>}
   </div>
@@ -199,7 +212,7 @@ function Chevron({ open }) {
   </svg>
 }
 
-function Projects({ rows, selected, change, busy, openDeep, preview }) {
+function Projects({ rows, selected, change, busy, openDeep, preview, submit }) {
   const { episodeLabel } = useDesk()
   const [expanded, expand] = useState([])
   const ids = rows.filter(eligible).map(row => row.projectId)
@@ -256,17 +269,18 @@ function Projects({ rows, selected, change, busy, openDeep, preview }) {
             {project.cacheKind === 'webpack' && !!project.deep?.length && <Action className="btn btn-pill storage-deep-action"
               disabled={busy} onClick={() => openDeep(id)}>深度清理</Action>}
           </div>
-          {reason && labels[state] !== reason && !deletedProject && <div className="work-sub storage-reason">{reason}</div>}
+          {project.purge && !project.supported ? (project.purge.reason && <div className="work-sub storage-reason">{project.purge.reason}</div>) :
+            reason && labels[state] !== reason && !deletedProject && <div className="work-sub storage-reason">{reason}</div>}
           {deletedProject && <div className="work-sub">{reason}</div>}
         </td>
-      </tr>{open && <tr className="storage-detail-row"><td colSpan={7}><ProjectDetails project={project} busy={busy} preview={preview} /></td></tr>}</Fragment>
+      </tr>{open && <tr className="storage-detail-row"><td colSpan={7}><ProjectDetails submit={submit} project={project} busy={busy} preview={preview} /></td></tr>}</Fragment>
     })}</tbody></table>
   </div>
 }
 
-export default function Storage({ filter, setFilter, request }) {
+export default function Storage({ filter, setFilter, request, refresh: refreshCatalog }) {
   const { projects, history, historyOpen, setHistoryOpen, scan, target, job, active, busy, pending,
-    error, taskError, cancelling, submit, refresh, dismiss } = useStorage(request)
+    error, taskError, cancelling, submit, refresh, dismiss } = useStorage(request, refreshCatalog)
   const [selection, select] = useState(null)
   const [query, setQuery] = useState('')
   const data = projects.data
@@ -284,9 +298,9 @@ export default function Storage({ filter, setFilter, request }) {
   const ids = chosen.map(row => row.projectId)
   const [deepId, openDeep] = useState(null)
   const deepProject = all.find(row => row.projectId === deepId && row.deep?.length)
-  const [removalId, setRemovalId] = useState(null)
+  const previewProject = all.find(row => row.projectId === target?.projectId)
   function preview(projectIds, category) {
-    setRemovalId(category === 'project' ? projectIds[0] : null)
+    if (category === 'purge' && projectIds.length !== 1) return
     return submit('preview', category ? { projectIds, category } : { projectIds })
   }
   const scanning = scan?.status === 'running'
@@ -323,8 +337,11 @@ export default function Storage({ filter, setFilter, request }) {
     {projects.error && <Action onClick={refresh}>重新读取</Action>}
     {active && !job && <div className="panel storage-current"><div className="storage-line" role="status">正在读取任务…{cancel(target.id, '取消任务')}</div></div>}
     {deepProject && <DeepCleanup project={deepProject} close={openDeep} preview={preview} busy={busy} />}
-    {confirm && !pending && (removalId != null || job.items.some(isProject)
-      ? <ProjectConfirmation key={job.id} job={job} project={all.find(row => row.projectId === removalId)} close={cancelPreview}
+    {confirm && !pending && (target.category === 'purge' || job.items.some(isPurge)
+      ? <PurgeConfirmation key={job.id} job={job} project={target.category === 'purge' ? previewProject : null} close={cancelPreview}
+          confirm={(planId, title) => submit('cleanup', { planId, confirm: true, deleteWork: true, title })} />
+      : target.category === 'project' || job.items.some(isProject)
+      ? <ProjectConfirmation key={job.id} job={job} project={target.category === 'project' ? previewProject : null} close={cancelPreview}
           confirm={planId => submit('cleanup', { planId, confirm: true, deleteProject: true })} />
       : <Confirmation key={job.id} job={job} close={cancelPreview}
           confirm={planId => submit('cleanup', { planId, confirm: true })} />)}
@@ -342,6 +359,7 @@ export default function Storage({ filter, setFilter, request }) {
       {history.error ? <p role="alert" className="form-error">{history.error} <Action onClick={refresh}>重试</Action></p>
         : history.loading ? <p role="status">正在读取记录…</p> : !history.data?.jobs.length ? <p className="empty-state">暂无清理记录</p>
           : history.data.jobs.map(record => {
+            const purge = record.items.some(isPurge)
             const removal = record.items.some(isProject)
             const tone = record.status === 'done' && !record.items.some(i => ['failed', 'partial', 'readback_failed'].includes(i.status)) ? 'good'
               : record.status === 'failed' || record.items.some(i => ['failed', 'partial', 'readback_failed'].includes(i.status)) ? 'warn' : ''
@@ -349,9 +367,10 @@ export default function Storage({ filter, setFilter, request }) {
               <summary>
                 <span className="storage-history-left">
                   <span className={`gpill ${tone}`}>{states[record.status]}</span>
+                  {purge && <span className="gpill danger">彻底删除作品</span>}
                   {removal && <span className="gpill danger">删除制作工程</span>}
                   <span className="storage-history-time">{time(record.at)}</span>
-                  <span className="storage-history-count">{record.items.length} 个工程</span>
+                  <span className="storage-history-count">{record.items.length} 个{purge ? '作品' : '工程'}</span>
                 </span>
                 <span className="storage-history-right">已移除 {size(sum(record.items, 'removedBytes'))}</span>
               </summary>
@@ -400,7 +419,7 @@ export default function Storage({ filter, setFilter, request }) {
           </div>
         </div>
       </div>
-      {rows.length ? <Projects rows={rows} selected={ids} change={select} busy={busy} openDeep={openDeep} preview={preview} /> : <p className="empty-state">
+      {rows.length ? <Projects submit={submit} rows={rows} selected={ids} change={select} busy={busy} openDeep={openDeep} preview={preview} /> : <p className="empty-state">
         {work ? linked === null ? '工程关联冲突' : '未找到关联工程' : '暂无符合条件的工程'}
       </p>}
     </section>}

@@ -54,6 +54,7 @@ class ResultContentBrowser(unittest.TestCase):
             route.fulfill(json=data)
 
         context.route('**/api/**', api)
+        page.add_init_script("localStorage.setItem('creatorDesk:advancedBots', '1')")
         page.goto(os.environ['DESK_TEST_URL'].rstrip('/') + '/?work=one#archive')
         page.locator('#detail [data-handoff-work]').click()
         report = page.get_by_role('region', name='处理结果', exact=True)

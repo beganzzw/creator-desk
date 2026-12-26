@@ -2076,8 +2076,11 @@ function updateAgentTask(id, body, token) {
     body = { ...body, taskSpaceId: result.checkpoint.taskSpaceId, pageLabel: result.checkpoint.pageLabel }
   }
   if (nextStatus === 'running' || (row.mode === 'prepare' && nextStatus === 'awaiting_user')) {
-    const details = publishDetails(row.work_id, row.platform, undefined, JSON.parse(row.result_json))
-    if (!details || details.materialError) return { errorStatus: 409, error: details?.materialError || '找不到该作品或平台。' }
+    const details = publishDetails(row.work_id, row.platform, undefined, result)
+    // The plan may have changed since preflight or while the browser session was verified.
+    if (!details || details.blocked || details.materialError) {
+      return { errorStatus: 409, error: details?.blocked || details?.materialError || '找不到该作品或平台。' }
+    }
     if (isWritten(result.contentType)) {
       const issue = imageFilesProblem(details)
       if (issue || result.imageSet?.materialKey !== details.materialKey) return {errorStatus:409,error:issue || changedImages}

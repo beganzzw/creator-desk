@@ -4,3 +4,12 @@
 !creator-desk-agent/scripts/
 !creator-desk-agent/scripts/desk_queue.mjs
 !creator-desk-agent/scripts/channels_receipt.mjs
+!creator-desk-agent/scripts/preflight.mjs
+!creator-desk-agent/scripts/account-identity.mjs
+!creator-desk-agent/references/
+!creator-desk-agent/references/non-video.md
+!creator-desk-agent/references/recovery.md
+!creator-desk-agent/references/schedule.md
+!creator-desk-agent/references/stickers.md
+!creator-desk-agent/references/video.md
+!creator-desk-agent/references/wechat-image.md

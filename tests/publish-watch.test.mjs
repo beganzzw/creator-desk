@@ -769,7 +769,11 @@ test('conversational Shorts link wakes the original receipt task and rejects ano
     assert.equal(r.data.task.result.chatRequested.tool, 'planning')
   }
   await attempt(`麻烦去后台查一下 https://www.youtube.com/shorts/${videoId} 现在公开了没`, '11111111111')
-  await waitRecovery(() => result(id).receiptChecks?.at(-1)?.outcome === 'write_rejected')
+  // The reader appends the observation before recording the final message and task version.
+  await waitRecovery(() => {
+    const current = result(id), last = current.receiptChecks?.at(-1)
+    return last?.outcome === 'write_rejected' && last.detail && current.message === last.detail
+  })
   assert.equal(row(id).status,'awaiting_user')
   assert.equal(result(id).receiptVideoId, videoId)
   await attempt('你进行核对啊',videoId)

@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs'
+import { validAccountIdentity, validAccountText } from './account-identity.mjs'
+import { basePlatform, beijingMinute, channelsHandoffProblem, nonempty, preflight } from './preflight.mjs'
 
 const base = (process.env.CREATOR_DESK_URL ?? 'http://127.0.0.1:8789').replace(/\/$/, '')
 
@@ -20,18 +22,27 @@ function parseArgs(argv) {
   return { command: positionals[0] ?? 'help', rest: positionals.slice(1), flags }
 }
 
-async function api(path, body) {
+async function request(path, body) {
   const res = await fetch(`${base}${path}`, body ? {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...(process.env.CREATOR_DESK_RUN_TOKEN ? { 'x-desk-run': process.env.CREATOR_DESK_RUN_TOKEN } : {}) },
     body: JSON.stringify(body),
-  } : {})
-  const data = await res.json().catch(() => ({}))
-  if (!res.ok) {
-    console.error(`HTTP ${res.status}: ${data.error ?? res.statusText}`)
-    process.exit(1)
-  }
+  } : { redirect: 'error' })
+  const data = await res.json().catch(() => null)
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${data?.error ?? res.statusText}`)
+  if (!data) throw new Error('工作台未返回有效的 JSON。')
   return data
+}
+
+async function api(path, body) {
+  try { return await request(path, body) } catch (err) { reject(err.message) }
+}
+
+async function readTask(id) {
+  if (!nonempty(id) || id === '.' || id === '..') throw new Error('请提供有效的任务 ID。')
+  const { task } = await request('/api/agent/tasks/' + encodeURIComponent(id))
+  if (task?.id !== id || !nonempty(task.platform) || !nonempty(task.status)) throw new Error('工作台返回的任务 ID 不符或缺少平台、状态。')
+  return task
 }
 
 function printTasks(tasks) {
@@ -50,19 +61,21 @@ function printTasks(tasks) {
 
 const { command, rest, flags } = parseArgs(process.argv.slice(2))
 
-function nonempty(value) {
-  return typeof value === 'string' && value.trim().length > 0
-}
-
-function beijingMinute(value) {
-  if (!nonempty(value) || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)) return false
-  const date = new Date(`${value}Z`)
-  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 16) === value
+function preflightFailure(code, message) {
+  console.log(JSON.stringify({ ok: false, taskId: rest[0] ?? null, next: 'stop', errors: [{ code, message }], warnings: [] }, null, 2))
+  process.exitCode = 1
 }
 
 function reject(message) {
   console.error(message)
   process.exit(1)
+}
+
+function checkPreparation(task, phase) {
+  const report = preflight(task, { phase })
+  if (!report.ok) reject(JSON.stringify(report, null, 2))
+  for (const warning of report.warnings) console.error(`${warning.field} ${warning.message}`)
+  return report
 }
 
 function imageFile(flag) {
@@ -74,15 +87,22 @@ function imageFile(flag) {
   reject(`--${flag} 无法读取有效的 JSON 对象。`)
 }
 
-function basePlatform(key) {
-  return key.replace(/__(image_set|article)$/, '')
+function receiptIdentity() {
+  const { 'native-type': nativeType, 'native-id': nativeId, 'profile-id': profileId } = flags
+  if ([nativeType, nativeId, profileId].every(value => value == null)) return
+  // Check format locally. The desk also compares all three values to the task's frozen binding.
+  if (!nonempty(nativeType) || !validAccountIdentity(nativeType.split('.')[0], { nativeType, nativeId }) ||
+      !validAccountText(profileId)) {
+    reject('回执须同时传入有效的 --native-type、--native-id 和 --profile-id，原生账号 ID 须符合对应平台格式。')
+  }
+  return { nativeType, nativeId, profileId }
 }
 
 function checkContent(value) {
-  const { platform,contentType,nativeType,accountIdentity } = value
+  const { platform, contentType, nativeType, accountIdentity } = value
   if (!['image_set','article'].includes(contentType) || !nonempty(platform) || !nonempty(nativeType) ||
-      !nativeType.startsWith(platform + '.') || ![accountIdentity?.nativeType, accountIdentity?.nativeId, accountIdentity?.profileId].every(nonempty) ||
-      !accountIdentity.nativeType.startsWith(platform + '.')) reject('非视频证据缺少平台、原生类型或账号身份。')
+      !nativeType.startsWith(platform + '.') || !validAccountIdentity(platform, accountIdentity) ||
+      !validAccountText(accountIdentity.profileId)) reject('非视频证据的平台、原生类型或账号身份缺失或格式不符。')
 }
 
 function readImageReadback() {
@@ -112,23 +132,38 @@ function readImageProof() {
   return { contentType, platformWorkId, imageProof }
 }
 
-if (flags['image-readback'] != null && command !== 'await-user') reject('--image-readback 仅适用于 await-user。')
-if (flags['image-proof'] != null && command !== 'complete') reject('--image-proof 仅适用于 complete。')
-
 const videoProof = flags['content-type'] != null || flags['work-id'] != null
-if (videoProof && (command !== 'complete' || flags['content-type'] !== 'video' || !nonempty(flags['work-id']) ||
-    !/^[\w:-]{1,128}$/.test(flags['work-id']) || flags['image-proof'] != null)) {
-  reject('complete 须成对传入 --content-type video --work-id <原生作品ID>，不能与 --image-proof 混用。')
+if (command !== 'preflight') {
+  if (flags['image-readback'] != null && command !== 'await-user') reject('--image-readback 仅适用于 await-user。')
+  if (flags['image-proof'] != null && command !== 'complete') reject('--image-proof 仅适用于 complete。')
+  if (videoProof && (command !== 'complete' || flags['content-type'] !== 'video' || !nonempty(flags['work-id']) ||
+      !/^[\w:-]{1,128}$/.test(flags['work-id']) || flags['image-proof'] != null)) {
+    reject('complete 须成对传入 --content-type video --work-id <原生作品ID>，不能与 --image-proof 混用。')
+  }
 }
 
-const receiptPhase = process.env.CREATOR_DESK_PHASE === 'receipt'
-const phaseCommands = receiptPhase ? ['show', 'confirm-schedule', 'complete'] : ['show', 'schedule-phase', 'checkpoint', 'checkpoint-page', 'await-login', 'await-user', 'fail']
-if (process.env.CREATOR_DESK_TASK && (!phaseCommands.includes(command) || rest[0] !== process.env.CREATOR_DESK_TASK)) {
-  console.error('当前自动会话只可在本次分配的任务和执行阶段内操作。')
-  process.exit(1)
-}
-
-if (command === 'list') {
+const phase = process.env.CREATOR_DESK_PHASE
+const receiptPhase = phase === 'receipt'
+const phaseCommands = receiptPhase ? ['show', 'preflight', 'confirm-schedule', 'complete'] : ['show', 'preflight', 'schedule-phase', 'checkpoint', 'checkpoint-page', 'await-login', 'await-user', 'fail']
+const assigned = process.env.CREATOR_DESK_TASK
+if (assigned && (!phaseCommands.includes(command) || rest[0] !== assigned)) {
+  const message = '当前自动会话只可在本次分配的任务和执行阶段内操作。'
+  if (command !== 'preflight') reject(message)
+  preflightFailure('wrong_task', message)
+} else if (command === 'preflight') {
+  if (rest.length !== 1 || Object.keys(flags).some(key => key !== 'json')) {
+    preflightFailure('usage', '用法: desk_queue.mjs preflight <taskId>')
+  } else if (phase && !['prepare', 'preparation', 'receipt'].includes(phase)) {
+    preflightFailure('wrong_phase', '当前阶段不能预检发布任务。')
+  } else {
+    try {
+      const task = await readTask(rest[0])
+      const report = preflight(task, { phase: phase || (assigned ? 'prepare' : undefined) })
+      console.log(JSON.stringify(report, null, 2))
+      if (!report.ok) process.exitCode = 1
+    } catch (err) { preflightFailure('task_unavailable', err.message) }
+  }
+} else if (command === 'list') {
   const query = new URLSearchParams()
   if (flags.active) query.set('active', '1')
   if (typeof flags.status === 'string') query.set('status', flags.status)
@@ -169,6 +204,8 @@ if (command === 'list') {
 } else if (command === 'claim') {
   const id = rest[0]
   if (!id) { console.error('用法: desk_queue.mjs claim <taskId> [--message "..."]'); process.exit(1) }
+  const report = checkPreparation(await readTask(id).catch(err => reject(err.message)))
+  if (report.next !== 'claim') reject(report.next === 'start_bot' ? '请由工作台启动发布 Bot 核实账号环境。' : '只能手动接取待接单任务。')
   const data = await api('/api/agent/tasks/update', {
     id,
     status: 'running',
@@ -229,6 +266,13 @@ if (command === 'list') {
     console.error('用法: desk_queue.mjs await-user <taskId> [--image-readback <JSON文件路径>] [--schedule-readback <北京时间 YYYY-MM-DDTHH:mm> [--account <实读账号>]] [--space <id>] [--page <label>] [--message "..."]')
     process.exit(1)
   }
+  // The task, not a caller-provided platform flag, determines the handoff protocol.
+  const task = await readTask(id).catch(err => reject(err.message))
+  if (task.status !== 'running') reject('只能交还仍在填写中的任务。')
+  checkPreparation(task, 'prepare')
+  const problem = channelsHandoffProblem(task, flags.message, flags.account)
+  if (problem) reject(problem)
+  if (readback !== task.result?.schedule?.at) reject('定时回读须与任务的北京时间一致，非定时任务不可提交定时回读。')
   const data = await api('/api/agent/tasks/update', {
     id,
     status: 'awaiting_user',
@@ -243,11 +287,9 @@ if (command === 'list') {
   console.log(JSON.stringify(data.task, null, 2))
 } else if (command === 'confirm-schedule') {
   const id = rest[0]
-  const { at, account, evidence, 'native-type': nativeType, 'native-id': nativeId, 'profile-id': profileId,
-    'video-id': videoId, 'channel-id': channelId } = flags
-  const identity = [nativeType, nativeId, profileId]
+  const { at, account, evidence, 'video-id': videoId, 'channel-id': channelId } = flags
+  const accountIdentity = receiptIdentity()
   if (!id || !beijingMinute(at) || ![account, evidence].every(nonempty) ||
-      (identity.some(value => value != null) && !identity.every(nonempty)) ||
       ((videoId != null || channelId != null) && ![videoId, channelId].every(nonempty))) {
     console.error('用法: desk_queue.mjs confirm-schedule <taskId> --at <北京时间 YYYY-MM-DDTHH:mm> --account <账号> --evidence <平台定时证据> [--native-type <类型> --native-id <账号ID> --profile-id <环境ID>] [--video-id <作品ID> --channel-id <频道ID>]')
     process.exit(1)
@@ -255,7 +297,7 @@ if (command === 'list') {
   const data = await api('/api/agent/tasks/update', {
     id, status: 'awaiting_user', scheduleConfirmation: {
       at, account: account.trim(), evidence: evidence.trim(),
-      ...(nativeType && { accountIdentity: { nativeType, nativeId, profileId } }),
+      ...(accountIdentity && { accountIdentity }),
       ...(videoId && { videoId, channelId }),
     },
   })
@@ -266,10 +308,10 @@ if (command === 'list') {
     console.error('核对回执须填写平台账号 --account 和平台核对依据 --message。')
     process.exit(1)
   }
-  if (!id || !flags.status || !flags.time) {
-    console.error('用法: desk_queue.mjs complete <taskId> --status <published|listed|queued> --time <YYYY-MM-DDTHH:mm> [--content-type video --work-id <原生作品ID>] [--url <url>] [--account <acc>]')
-    process.exit(1)
-  }
+  const accountIdentity = receiptIdentity()
+  if (!id) reject('complete 须提供任务 ID。')
+  if (!['published', 'listed', 'queued'].includes(flags.status)) reject('--status 仅支持 published、listed 或 queued。')
+  if (!beijingMinute(flags.time)) reject('--time 须为真实有效的北京时间，格式为 YYYY-MM-DDTHH:mm。')
   const data = await api('/api/agent/tasks/update', {
     id,
     status: 'done',
@@ -278,9 +320,7 @@ if (command === 'list') {
       status: flags.status,
       ...(videoProof && { contentType: 'video', platformWorkId: flags['work-id'] }),
       ...(flags['image-proof'] != null && readImageProof()),
-      ...(typeof flags['native-type'] === 'string' && typeof flags['native-id'] === 'string' && typeof flags['profile-id'] === 'string' && {
-        accountIdentity: { nativeType: flags['native-type'], nativeId: flags['native-id'], profileId: flags['profile-id'] },
-      }),
+      ...(accountIdentity && { accountIdentity }),
       submittedAt: flags.time,
       url: typeof flags.url === 'string' ? flags.url : '',
       account: typeof flags.account === 'string' ? flags.account : '',
@@ -310,6 +350,7 @@ if (command === 'list') {
 用法:
   list [--active] [--status <st>] [--json]
   show <taskId>
+  preflight <taskId>  只读检查任务，输出 JSON，退出码 0 表示无阻断，1 表示停止。
   accounts [--platform <id>] [--json]
   enqueue --work <workId> --platforms <p1,p2> [--accounts <platform=bindingId,...>] [--note "..."]
   claim <taskId> [--message "..."]
@@ -318,9 +359,11 @@ if (command === 'list') {
   checkpoint-page <taskId> --space <空间ID> --page <实际上传页标签>
   await-login <taskId> [--reason upload|schedule|images] --space <正整数> --page <label> --message "..."
   await-user <taskId> [--image-readback <JSON文件路径>] [--space <id>] [--page <label>] [--screenshot <path>] [--message "..."] [--schedule-readback <北京时间 YYYY-MM-DDTHH:mm> [--account <实读账号>]]
+    视频号视频 --message 须以「微信视频号 <账号名> 的发布页已填好。」开头。
     定时任务未绑定账号且无 configuredAccount 和 expectedAccount 时必须传 --account。
   confirm-schedule <taskId> --at <北京时间 YYYY-MM-DDTHH:mm> --account <账号> --evidence <平台定时证据> [--native-type <类型> --native-id <账号ID> --profile-id <环境ID>] [--video-id <作品ID> --channel-id <频道ID>]
   complete <taskId> --status <published|listed|queued> --time <YYYY-MM-DDTHH:mm> [--content-type video --work-id <原生作品ID>] [--url <url>] [--account <acc>] [--message <核对依据>]
+    --time 须为有效北京时间。原生身份 --native-type <类型> --native-id <账号ID> --profile-id <环境ID> 须成组提供。
   complete <taskId> --image-proof <JSON文件路径> --status published --time <YYYY-MM-DDTHH:mm> --account <账号> --message <核对依据> --native-type <类型> --native-id <账号ID> --profile-id <环境ID> [--url <url>]
   fail <taskId> --message "..."
   cancel <taskId> [--message "..."]`)

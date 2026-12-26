@@ -1,21 +1,9 @@
 import { randomUUID } from 'node:crypto'
 
-export const accountBindingPlatforms = ['douyin', 'bilibili', 'xhs', 'youtube', 'channels', 'wechat', 'kuaishou', 'zhihu']
-const nativeTypes = { douyin: 'douyin.uid', bilibili: 'bilibili.mid', xhs: 'xhs.user', youtube: 'youtube.channel', channels: 'channels.finder', wechat: 'wechat.original', kuaishou: 'kuaishou.user', zhihu: 'zhihu.user' }
-const valueText = (value, max = 128) => typeof value === 'string' && value.trim() === value && value.length > 0 && value.length <= max && !/[\u0000-\u001f\u007f]/u.test(value)
+import { accountBindingPlatforms, validAccountBinding, validAccountIdentity, validAccountText as valueText } from './skills/creator-desk-agent/scripts/account-identity.mjs'
+
+export { accountBindingPlatforms, validAccountBinding, validAccountIdentity }
 const failure = (error, errorStatus = 409) => ({ error, errorStatus })
-
-export function validAccountIdentity(platform, identity) {
-  if (!Object.hasOwn(nativeTypes, platform) || !identity || identity.nativeType !== nativeTypes[platform] || !valueText(identity.nativeId, 128)) return false
-  const patterns = { douyin: /^[1-9]\d{0,19}$/, bilibili: /^[1-9]\d{0,19}$/, xhs: /^[a-f\d]{24}$/i, youtube: /^UC[\w-]{22}$/, wechat: /^gh_[\w-]{1,100}$/ }
-  return !patterns[platform] || patterns[platform].test(identity.nativeId)
-}
-
-export function validAccountBinding(binding, platform) {
-  return binding?.version === 1 && binding.platform === platform && valueText(binding.id) && valueText(binding.account) &&
-    valueText(binding.profileId) && valueText(binding.profileName) && valueText(binding.displayName) &&
-    Number.isSafeInteger(binding.revision) && binding.revision > 0 && valueText(binding.verifiedAt) && validAccountIdentity(platform, binding)
-}
 
 export function receiptIdentityProblem(binding, platform, identity) {
   if (!validAccountBinding(binding, platform)) return '任务的账号环境记录不完整，不能自动执行。'

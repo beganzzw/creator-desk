@@ -8,7 +8,7 @@ const tables = {
   agent_tasks: ['queued','running','awaiting_login','awaiting_user'],
   bot_handoffs: ['manual','queued','running'],
   agent_collaboration: ['waiting','scheduled','queued','running','awaiting_review'],
-  work_reviews: ['running'], plans: [], work_editions: [],
+  work_reviews: ['running'], plans: [], work_platform_materials: [], publish_titles: [], publish_copies: [],
 }
 
 // Connection-local locks cover writes from HTTP, the internal runner and handoff workers.
@@ -20,8 +20,11 @@ export function taskGuards(db, root, executing) {
     if (!exists.get(table)) continue
     for (const op of ['INSERT','UPDATE','DELETE']) {
       const ref = op === 'DELETE' ? 'OLD' : 'NEW'
+      // Any work can point a new override at a file in the locked tree.
+      const crossWork = table === 'work_platform_materials' && op !== 'DELETE'
+      const scope = crossWork ? '' : `WHERE id=${ref}.work_id ${op === 'UPDATE' ? 'OR id=OLD.work_id' : ''}`
       db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS storage_${table}_${op} BEFORE ${op} ON main.${table}
-        WHEN EXISTS(SELECT 1 FROM cleaning_works WHERE id=${ref}.work_id ${op === 'UPDATE' ? 'OR id=OLD.work_id' : ''})
+        WHEN EXISTS(SELECT 1 FROM cleaning_works ${scope})
         BEGIN SELECT RAISE(ABORT,'storage_locked'); END`)
     }
     checks.push({ table, active, read: db.prepare(`SELECT * FROM ${table} ORDER BY rowid`) })
@@ -83,9 +86,9 @@ export function taskGuards(db, root, executing) {
           const running = (active.length > 0 && !['done','cancelled','failed','stopped'].includes(row.status)) || (table === 'agent_tasks' && executing().includes(row.id))
           if (related && running) return { reason:`关联任务尚未结束 · ${row.id || row.request_id}`,
             ...(table==='bot_handoffs' && row.status==='queued' && row.bot_id==='local-quality' && {qualityId:row.id}) }
-          if (purge && related) return {reason:`存在关联任务、计划或版本记录，禁止彻底删除（${table}）`}
+          if (purge && related) return {reason:`存在关联任务、计划或平台素材记录，禁止彻底删除（${table}）`}
           if (purge && (references(row) || [...shared].some(href=>JSON.stringify(row).includes(href)))) return {reason:'其他任务或记录正在引用此目录的素材'}
-          if ((running || table === 'work_editions' || table === 'plans') && references(row)) return { reason:removing?'制作目录被任务或版本资源引用':'缓存被任务或版本资源引用' }
+          if ((running || table === 'work_platform_materials' || table === 'plans') && references(row)) return { reason:removing?'制作目录被任务或平台素材引用':'缓存被任务或平台素材引用' }
           if (related && removing && !purge && catalog.coverlessDeliveries?.[row.work_id] &&
               !catalog.data.works.find(w=>w.id===row.work_id)?.cover &&
               ['agent_tasks','bot_handoffs','plans'].includes(table))
@@ -95,7 +98,7 @@ export function taskGuards(db, root, executing) {
       }
       const works = catalog.data.works.filter(w => ids.has(w.id))
       if (!ids.size || works.length !== ids.size) return { reason:'关联作品不完整' }
-      return { digest:digest([states,purge ? works : works.map(w => [w.id,w.channels,w.editions])]) }
+      return { digest:digest([states,purge ? works : works.map(w => [w.id,w.channels,w.platformMaterials])]) }
     },
   }
 }

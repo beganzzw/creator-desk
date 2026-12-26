@@ -2,12 +2,14 @@ import React from 'react'
 import * as Menu from '@radix-ui/react-dropdown-menu'
 import { metricUnits, platformMetrics } from '../traffic-metrics.mjs'
 import { Action, SelectControl } from './FormControls'
+import { SegmentedControl } from './ViewParts'
+import { InlineSkeleton } from './LoadingSkeleton'
 import { basePlatform } from '../content-key.mjs'
-import { AdvancedBots, editionForPlatform, isBasePlatform, Logo, StickerListingLink, todayBeijing, useDesk } from './shared'
+import { AdvancedBots, isBasePlatform, Logo, StickerListingLink, todayBeijing, useDesk } from './shared'
 import { ArchiveCard } from './Views'
 import { publishAction } from './PlatformMaterial'
 import { aliasMap, canonicalAccount } from '../accounts.mjs'
-import { accountOverview, followerReport } from './audience-metrics.mjs'
+import { fanReport, fanSummary } from './fan-report.mjs'
 import { useTrafficSync } from './TrafficSync'
 
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
@@ -163,7 +165,7 @@ function HeroCard({ catalog, heroWorkId, onHeroChange }) {
             const name = platform(id).name
             const detail = catalog.states[channel.status] ?? channel.status
             const isReady = !reviewing && !publishBlocked.has(channel.status)
-            const attrs = isReady ? publishAction(work, id) : { 'data-work': work.id, 'data-edition': editionForPlatform(id) }
+            const attrs = isReady ? publishAction(work, id) : { 'data-work': work.id, 'data-channel': id }
             return (
               <button key={id} type="button" className={`pl${live.has(channel.status) ? ' is-live' : isReady ? ' is-ready' : ''}`} {...attrs}>
                 <Logo id={id} small /><b>{name}</b><small>{detail}</small>
@@ -199,20 +201,211 @@ function AccountMenu({ id, name }) {
   </Menu.Root>
 }
 
-function PlatformAccounts({ catalog, overview, report, slots, aliases, login }) {
-  const { live, platform, platformShortNames } = useDesk()
-  const name = id => platformShortNames[id] ?? platform(id)?.name ?? id
-  const accountsByPlatform = new Map()
-  for (const row of overview.rows) {
-    const base = basePlatform(row.platform)
-    const accounts = accountsByPlatform.get(base) ?? new Map()
-    const account = canonicalAccount(base, row.account, aliases)
-    // Follower data belongs to the base account, even with multiple content types.
-    if (!accounts.has(account) || row.platform === base) accounts.set(account, { ...row, account })
-    accountsByPlatform.set(base, accounts)
+const fanPeriods = [['today', '今日'], ['yesterday', '昨日'], ['7d', '近 7 天'], ['30d', '近 30 天']]
+const periodKey = 'creatorDesk:overviewFanPeriod'
+const fansHref = '#analytics?view=fans'
+const fanMetrics = [['total', '粉丝合计', 'count'], ['net', '净增', 'netCount'], ['gained', '新增', 'gainedCount'], ['lost', '取关', 'lostCount']]
+
+function ChevronRight({ className = 'fan-chevron' }) {
+  return <svg className={className} viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
+    <path d="M4.5 2.5L8 6L4.5 9.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+}
+
+function FanTrend({ trend = [], tone = 'flat', activeDate, onScrub, primary }) {
+  const gradId = React.useId()
+  const svgRef = React.useRef(null)
+  const points = trend.filter(point => point.total != null)
+  const start = trend.length ? Date.parse(trend[0].date) : NaN
+  const span = trend.length ? Date.parse(trend.at(-1).date) - start : 0
+
+  if (points.length < 2 || !(span > 0)) {
+    if (!primary) return null
+    const single = points.length === 1 && span > 0 ? 6 + 148 * (Date.parse(points[0].date) - start) / span : null
+    return <div className="fan-spark-slot is-minimal" aria-hidden="true">
+      <svg className={`fan-spark tone-${tone}`} viewBox="0 0 160 30">
+        <line x1="4" y1="26" x2="156" y2="26" className="fan-spark-base" />
+        {single != null && <circle cx={single} cy="16" r="2.6" className="fan-spark-dot" />}
+      </svg>
+    </div>
   }
-  const platforms = catalog.platforms.filter(p => isBasePlatform(p) && accountsByPlatform.has(p.id))
-  const week = report.gains[1]
+
+  const totals = points.map(point => point.total)
+  const low = Math.min(...totals), range = Math.max(...totals) - low
+  const coords = points.map((point, i) => {
+    const stamp = Date.parse(point.date)
+    const prevStamp = i > 0 ? Date.parse(points[i - 1].date) : NaN
+    return {
+      point,
+      x: 6 + 148 * (stamp - start) / span,
+      y: range ? 24 - 18 * (point.total - low) / range : 15,
+      join: stamp - prevStamp === 86400000,
+    }
+  })
+
+  const runs = []
+  for (const item of coords) {
+    if (!item.join || !runs.length) runs.push([item])
+    else runs.at(-1).push(item)
+  }
+
+  const strokePath = coords.map(({ x, y, join }) => `${join ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)}`).join(' ')
+  const areaPaths = runs.filter(run => run.length >= 2).map(run =>
+    `M${run[0].x.toFixed(1)} 28 ` + run.map(({ x, y }) => `L${x.toFixed(1)} ${y.toFixed(1)}`).join(' ') +
+    ` L${run.at(-1).x.toFixed(1)} 28 Z`
+  )
+  const active = activeDate ? coords.find(c => c.point.date === activeDate) : null
+  const anchor = active ?? coords.at(-1)
+  const effectiveTone = tone === 'flat' && range > 0 ? 'accent' : tone
+
+  function handleMove(event) {
+    if (!onScrub || !svgRef.current) return
+    const rect = svgRef.current.getBoundingClientRect()
+    if (!rect.width) return
+    const x = ((event.clientX - rect.left) / rect.width) * 160
+    let nearest = coords[0], best = Infinity
+    for (const item of coords) {
+      const dist = Math.abs(item.x - x)
+      if (dist < best) { best = dist; nearest = item }
+    }
+    onScrub(nearest.point)
+  }
+
+  return <div className="fan-spark-slot" onPointerMove={handleMove} onPointerLeave={() => onScrub?.(null)}>
+    <svg ref={svgRef} className={`fan-spark tone-${effectiveTone}`} viewBox="0 0 160 30" role="img"
+      aria-label={`粉丝总量趋势 ${totals[0]} 至 ${totals.at(-1)}`}>
+      <defs>
+        <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="currentColor" stopOpacity="0.18" />
+          <stop offset="100%" stopColor="currentColor" stopOpacity="0" />
+        </linearGradient>
+      </defs>
+      <line x1="4" y1="28" x2="156" y2="28" className="fan-spark-base" />
+      {areaPaths.map((d, i) => <path key={i} d={d} fill={`url(#${gradId})`} />)}
+      <path d={strokePath} fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+      {coords.map(({ x, y, join }, i) => (!join && !coords[i + 1]?.join) &&
+        <circle key={i} cx={x} cy={y} r="2.2" className="fan-spark-dot" />)}
+      {active && <line x1={active.x} y1="2" x2={active.x} y2="28" className="fan-spark-cursor" />}
+      {anchor && <circle cx={anchor.x} cy={anchor.y} r={active ? 3.5 : 2.7} className={`fan-spark-dot${active ? ' is-active' : ''}`} />}
+    </svg>
+  </div>
+}
+
+function platformFans(accounts, parseTime) {
+  if (accounts.length === 1) return accounts[0]
+  const days = Map.groupBy(accounts.flatMap(row => row.trend ?? []), point => point.date)
+  // Only connect dates with the same complete set of accounts.
+  const trend = [...days.keys()].sort().map(date => {
+    const points = days.get(date)
+    const complete = points.length === accounts.length
+    const total = complete && points.every(point => point.total != null)
+      ? points.reduce((sum, point) => sum + point.total, 0) : null
+    const allFlows = complete && points.every(p => p.gained != null && p.lost != null)
+    const allNet = complete && points.every(p => p.net != null)
+    return {
+      date, total,
+      ...(allNet && { net: points.reduce((sum, p) => sum + p.net, 0), approximate: points.some(p => p.approximate) }),
+      ...(allFlows && { gained: points.reduce((sum, p) => sum + p.gained, 0), lost: points.reduce((sum, p) => sum + p.lost, 0) }),
+    }
+  })
+  const latest = accounts.map(row => row.capturedAt).filter(value => Number.isFinite(parseTime(value)))
+    .sort((a, b) => parseTime(b) - parseTime(a))[0]
+  return { ...fanSummary(accounts), trend, capturedAt: latest }
+}
+
+function FanFigures({ data, size, primary, period, platform }) {
+  const { parseTime } = useDesk()
+  const [scrub, setScrub] = React.useState(null)
+  React.useEffect(() => { setScrub(null) }, [period, platform])
+  const stamp = parseTime(data.capturedAt)
+  const coverage = key => size > 1 && data[key] < size ? <small> ({data[key]}/{size})</small> : null
+  const daily = !scrub && period === 'today' && data.gained == null && data.lost == null
+    ? data.trend?.findLast(p => p.gained != null && p.lost != null) : null
+  const shownTotal = scrub ? scrub.total : data.total
+  const shownNet = scrub ? scrub.net : data.net
+  const shownApprox = scrub ? Boolean(scrub.approximate) : Boolean(data.approximate)
+  const shownGained = scrub ? scrub.gained : (daily?.gained ?? data.gained)
+  const shownLost = scrub ? scrub.lost : (daily?.lost ?? data.lost)
+  const dayChip = scrub ? scrub.date.slice(5) : daily ? daily.date.slice(5) : null
+  const tone = shownNet > 0 ? 'up' : shownNet < 0 ? 'down' : 'flat'
+  const href = `${fansHref}&platform=${encodeURIComponent(platform)}&period=${period}${scrub ? `&date=${scrub.date}` : ''}`
+  const metaText = scrub
+    ? `${scrub.date} 单日`
+    : Number.isFinite(stamp)
+      ? `${size > 1 ? '最近更新' : '更新'} ${clock.format(stamp).slice(5)}`
+      : data.date ? `${data.date} · 更新时间缺失` : '暂无更新记录'
+
+  return <a className={`fan-figures${scrub ? ' is-scrubbing' : ''}`} href={href}>
+    <div className="focus-numbers">
+      {primary ? <div className="pac-num">{fmt(shownTotal)}<span className="pac-lab">粉丝</span>{!scrub && coverage('count')}</div>
+        : <span>粉丝 {fmt(shownTotal)}</span>}
+      <span className="focus-gain" data-change={shownNet == null ? undefined : Math.sign(shownNet)}>
+        净增 {net(shownNet, shownApprox)}{!scrub && coverage('netCount')}
+      </span>
+    </div>
+    <div className="fan-flows">
+      {dayChip && <span className={`fan-day-chip${scrub ? ' is-scrub' : ''}`}>{dayChip}</span>}
+      <span className="fan-flow" data-tone={shownGained > 0 ? 'gain' : shownGained == null ? 'miss' : undefined}>
+        新增 <b>{fmt(shownGained)}</b>{!scrub && !daily && coverage('gainedCount')}
+      </span>
+      <span className="fan-flow" data-tone={shownLost > 0 ? 'loss' : shownLost == null ? 'miss' : undefined}>
+        取关 <b>{fmt(shownLost)}</b>{!scrub && !daily && coverage('lostCount')}
+      </span>
+    </div>
+    <FanTrend trend={data.trend} tone={tone} activeDate={scrub?.date} onScrub={primary ? setScrub : undefined} primary={primary} />
+    <span className="fan-meta"><span>{metaText}</span><ChevronRight /></span>
+  </a>
+}
+
+function FanSubAccount({ row, platform, period }) {
+  const daily = period === 'today' && row.gained == null && row.lost == null
+    ? row.trend?.findLast(p => p.gained != null && p.lost != null) : null
+  const gained = daily?.gained ?? row.gained
+  const lost = daily?.lost ?? row.lost
+  const href = `${fansHref}&platform=${encodeURIComponent(platform)}&account=${encodeURIComponent(row.account)}&period=${period}`
+  return <a className="fan-sub-row" href={href}>
+    <div className="fan-sub-top">
+      <b>{row.account}</b>
+      <span className="fan-sub-total">{fmt(row.total)}</span>
+      <span className="focus-gain" data-change={row.net == null ? undefined : Math.sign(row.net)}>净增 {net(row.net, row.approximate)}</span>
+    </div>
+    <div className="fan-sub-bottom">
+      {daily && <span className="fan-day-chip">{daily.date.slice(5)}</span>}
+      <span className="fan-flow" data-tone={gained > 0 ? 'gain' : gained == null ? 'miss' : undefined}>新增 <b>{fmt(gained)}</b></span>
+      <span className="fan-flow" data-tone={lost > 0 ? 'loss' : lost == null ? 'miss' : undefined}>取关 <b>{fmt(lost)}</b></span>
+      <ChevronRight />
+    </div>
+  </a>
+}
+
+function PlatformAccounts({ catalog, today, slots, aliases, login }) {
+  const { live, platform, platformShortNames, parseTime } = useDesk()
+  const [period, setPeriod] = React.useState('today')
+  React.useEffect(() => {
+    try {
+      const saved = localStorage.getItem(periodKey)
+      if (fanPeriods.some(([id]) => id === saved)) setPeriod(saved)
+    } catch { /* session only */ }
+  }, [])
+  function choosePeriod(id) {
+    setPeriod(id)
+    try { localStorage.setItem(periodKey, id) } catch { /* session only */ }
+  }
+  const report = React.useMemo(() => fanReport(catalog, today, period), [catalog, today, period])
+  const name = id => platformShortNames[id] ?? platform(id)?.name ?? id
+  const accountsByPlatform = Map.groupBy(report.rows, row => basePlatform(row.platform))
+  // Keep publication controls for platforms with only a work account and no fan report.
+  const workAccounts = new Map()
+  for (const { id, channel } of slots) {
+    const base = basePlatform(id)
+    if (base === 'zsz' || accountsByPlatform.has(base)) continue
+    const account = canonicalAccount(base, channel.account || channel.configuredAccount, aliases)
+    if (!account) continue
+    if (!workAccounts.has(base)) workAccounts.set(base, new Set())
+    workAccounts.get(base).add(account)
+  }
+  const platforms = catalog.platforms.filter(p => isBasePlatform(p) && (accountsByPlatform.has(p.id) || workAccounts.has(p.id)))
+  const summary = report.summary ?? fanSummary(report.rows)
   function card(item) {
     const rows = slots.filter(row => basePlatform(row.id) === item.id)
     const published = rows.filter(({ channel }) => live.has(channel.status)).length
@@ -220,30 +413,34 @@ function PlatformAccounts({ catalog, overview, report, slots, aliases, login }) 
     const queued = rows.filter(row => !row.schedule && isQueued(row)).length
     const approved = item.id === 'stickers' ? rows.filter(({ channel }) => channel.status === 'approved').length : 0
     const planned = rows.filter(row => row.schedule || ['planned','booked'].includes(row.status)).length
-    const accounts = [...(accountsByPlatform.get(item.id)?.values() ?? [])]
-    const followers = accounts.length && accounts.every(row => row.followers !== null)
-      ? accounts.reduce((sum, row) => sum + row.followers, 0)
-      : null
-    const followersApprox = accounts.some(row => row.followersApprox)
-    const week = accounts.length && accounts.every(row => row.weekDelta) ? accounts.reduce((sum, row) => sum + row.weekDelta.value, 0) : null
+    const accounts = [...(accountsByPlatform.get(item.id) ?? [])]
+      .sort((a, b) => (b.total ?? -1) - (a.total ?? -1) || a.account.localeCompare(b.account, 'zh-CN'))
+    const names = accounts.length ? accounts.map(row => row.account) : [...workAccounts.get(item.id)]
+    const fans = accounts.length ? platformFans(accounts, parseTime) : null
     const released = item.id === 'stickers' ? '已上架' : '已发'
     const counts = [[released, published, ''], ['待上架', approved, 'warn'], ['待发', ready, 'warn'], ['排期', planned, 'info'], ['待审', queued, '']]
-    const primary = followers != null ? ['粉丝', followers] : counts.find(([, n]) => n > 0) ?? counts[0]
-    const accountLabel = accounts.length === 1 ? accounts[0].account : `${accounts.length} 个账号`
+    const primary = fans ? ['粉丝', fans.total] : counts.find(([, n]) => n > 0) ?? counts[0]
+    const accountLabel = names.length === 1 ? names[0] : `${names.length} 个账号`
     return (
-      <article key={item.id} className="pac" style={{ '--brand': `var(--p-${item.id}, var(--t3))` }} data-platform={item.id} aria-label={`${name(item.id)} ${accounts.length} 个账号`}>
+      <article key={item.id} className={`pac${fans ? ' has-fans' : ''}`} style={{ '--brand': `var(--p-${item.id}, var(--t3))` }} data-platform={item.id} aria-label={`${name(item.id)} ${names.length} 个账号`}>
         <div className="pac-top">
           <Logo id={item.id} small />
           <button type="button" className="pac-name" data-goto="review" data-goto-platform={item.id} aria-label={`${name(item.id)} · ${accountLabel} · 复盘`}>{name(item.id)}</button>
           <AccountMenu id={item.id} name={name(item.id)} />
         </div>
         <span className="pac-account">{accountLabel}</span>
-        <div className="focus-numbers">
-          <div className="pac-num">{fmt(primary[1], followers != null && followersApprox)}<span className="pac-lab">{primary[0]}</span></div>
-          {week != null && <span className="focus-gain" data-change={Math.sign(week)}>
-            7 天 {net(week, accounts.some(row => row.weekDelta?.approximate))}
-          </span>}
-        </div>
+        {!fans && <div className="pac-num">{fmt(primary[1])}<span className="pac-lab">{primary[0]}</span></div>}
+        {fans && <FanFigures platform={item.id} period={period} data={fans} size={accounts.length} primary />}
+        {accounts.length > 1 && <details className="fan-details">
+          <summary>
+            <span>账号明细</span>
+            <span className="fan-count-pill">{accounts.length}</span>
+            <ChevronRight className="fan-details-arrow" />
+          </summary>
+          <div className="fan-sub-list">
+            {accounts.map(row => <FanSubAccount key={row.account} row={row} platform={item.id} period={period} />)}
+          </div>
+        </details>}
         <div className="pac-foot">
           {counts.map(([label, value, tone]) => label !== primary[0] && (value || label === released) ?
             <span key={label} className={label === released ? '' : `pac-pending ${tone}`}>{label} <b>{value}</b></span> : null)}
@@ -255,11 +452,25 @@ function PlatformAccounts({ catalog, overview, report, slots, aliases, login }) 
   return <section aria-label="各平台与账号" className="focus-accounts">
     <div className="focus-head">
       <h2>平台账号</h2>
-      <span className="focus-stat">粉丝合计 <b>{fmt(report.latest.total, report.latest.approximate)}</b> · {report.latest.rows.length} 个账号</span>
-      <span className="focus-stat" data-change={Math.sign(week.total)}>近 7 天净增 <b>{net(week.total, week.approximate)}</b> · {week.rows.length} 个可比账号</span>
+      <SegmentedControl label="粉丝动态周期" options={fanPeriods} value={period} onChange={choosePeriod} />
       <button type="button" className="text-button" data-add-account="">新增账号</button>
       <a className="link-more" href="#analytics">运营概况 ›</a>
     </div>
+    <a href={fansHref} className="fan-summary" aria-live="polite">
+      <div className="fan-rail-metrics">
+        {fanMetrics.map(([key, label, count], i) => {
+          const val = summary[key]
+          const tone = key === 'gained' && val > 0 ? 'gain' : key === 'lost' && val > 0 ? 'loss' : val == null ? 'miss' : undefined
+          return <span key={key} className="focus-stat" data-change={key === 'net' && val != null ? Math.sign(val) : undefined}
+            data-tone={tone} aria-label={`${label} ${(key === 'net' ? net : fmt)(val, key === 'net' && summary.approximate)}，覆盖 ${summary[count]}/${report.rows.length} 个账号`}>
+            <span className="focus-stat-label">{label}</span>
+            <b>{(key === 'net' ? net : fmt)(val, key === 'net' && summary.approximate)}</b>
+            <small className="focus-stat-cov"><span className="sr-only">覆盖 </span>{summary[count]}/{report.rows.length}{i === 0 ? ' 账号' : ''}</small>
+          </span>
+        })}
+      </div>
+      <strong className="fan-rail-cta"><span>粉丝动态</span><ChevronRight /></strong>
+    </a>
     {!!platforms.length && <div className="pac-grid">{platforms.map(card)}</div>}
   </section>
 }
@@ -273,9 +484,7 @@ function useAudience(catalog) {
     return () => clearTimeout(timer)
   }, [today])
   const aliases = React.useMemo(() => aliasMap(catalog.accountAliases), [catalog.accountAliases])
-  const report = React.useMemo(() => followerReport(catalog.followerSnapshots, today, aliases), [catalog.followerSnapshots, today, aliases])
-  const overview = React.useMemo(() => accountOverview(catalog, today, report, { aliases }), [catalog, today, report, aliases])
-  return { today, aliases, report, overview }
+  return { today, aliases }
 }
 
 function TaskLink({ href, title, status, ids = [] }) {
@@ -323,7 +532,7 @@ function Agenda({ slots, today, publications, traffic }) {
     <section className="panel" aria-label="待处理">
       <div className="focus-head"><h2>待处理</h2><a href="#drafts">AI 草稿 ›</a><a href="#distribution">发布计划 ›</a></div>
       {tasks.map(([href, title, status, ids]) => <TaskLink key={title + status} href={href} title={title} status={status} ids={ids} />)}
-      {!tasks.length && <p>{state && publications.state ? '暂无待处理事项' : '正在读取…'}</p>}
+      {!tasks.length && (state && publications.state ? <p>暂无待处理事项</p> : <InlineSkeleton label="正在读取待处理事项…" rows={1} compact />)}
     </section>
     <section className="panel" aria-label="今明排期">
     <div className="focus-head"><h2>今明排期</h2><a href="#calendar">日历 ›</a></div>

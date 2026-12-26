@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { DialogHeader, FormError, Modal } from './DialogParts'
+import { InlineSkeleton } from './LoadingSkeleton'
 import { Action, SelectControl } from './FormControls'
 import { Logo, StickerListingLink, todayBeijing, useDesk } from './shared'
 
@@ -211,7 +212,8 @@ export function MessageCenter({ data, close, run, openItem, error, busy, running
           <Action data-message-clear-read="" disabled={busy} onClick={clearRead}>清空已读消息</Action>
         </div>}
         {historyOpen && history.map(renderGroup)}
-        {filter !== 'running' && !visible.length && <p className="mc-empty">{!data ? (error ? '' : '加载中…') : filter === 'pending' ? '暂无待处理消息' : filter === 'notice' ? '暂无通知' : '暂无消息'}</p>}
+        {filter !== 'running' && !data && !error && <InlineSkeleton label="正在读取消息…" rows={3} card />}
+        {filter !== 'running' && data && !visible.length && <p className="mc-empty">{filter === 'pending' ? '暂无待处理消息' : filter === 'notice' ? '暂无通知' : '暂无消息'}</p>}
       </div>
     </>}
   </Modal>

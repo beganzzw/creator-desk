@@ -1,0 +1,1052 @@
+/* Accounts dialog: macOS System Settings dual-column master-detail with consolidated environment & login flows. */
+#accounts.acc-modal.business-dialog {
+  width: min(920px, calc(100vw - 32px));
+  max-width: 920px;
+  height: min(606px, calc(100dvh - 48px));
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+  border-radius: 20px;
+  overflow: hidden;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  background: var(--card);
+}
+
+#accounts .acc-shell {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 0;
+  height: 100%;
+  margin: 0;
+}
+
+/* Split topbar matching sidebar + detail columns */
+#accounts .acc-topbar {
+  display: grid;
+  grid-template-columns: 224px minmax(0, 1fr);
+  align-items: stretch;
+  padding: 0;
+  margin: 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--card);
+  min-height: 58px;
+}
+
+#accounts .acc-topbar-brand {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  padding: 12px 18px;
+  background: #f5f5f7;
+  border-right: 1px solid var(--line);
+  min-width: 0;
+}
+
+#accounts .acc-topbar-brand h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 680;
+  letter-spacing: -.018em;
+  color: var(--t1);
+  line-height: 1.2;
+}
+
+#accounts .acc-topbar-stat {
+  font-size: 11.5px;
+  color: var(--t3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#accounts .acc-topbar-detail {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 18px 10px 22px;
+  min-width: 0;
+  background: var(--card);
+}
+
+#accounts .acc-platform-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+#accounts .acc-platform-title h3 {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 660;
+  letter-spacing: -.015em;
+  color: var(--t1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#accounts .acc-platform-count {
+  font-size: 12px;
+  color: var(--t3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+#accounts .acc-crumb-sep {
+  color: var(--t3);
+  font-size: 13px;
+}
+
+#accounts .acc-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px 5px 6px;
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 580;
+  min-height: 30px;
+  transition: background 140ms ease, transform 100ms ease;
+}
+
+#accounts .acc-back-btn:hover:not(:disabled) { background: rgba(0, 113, 227, .1); }
+#accounts .acc-back-btn:active:not(:disabled) { transform: scale(.97); }
+
+#accounts .acc-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+#accounts .acc-head-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--line2);
+  background: var(--card);
+  color: var(--t1);
+  font-size: 12.5px;
+  font-weight: 560;
+  white-space: nowrap;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease, transform 100ms ease;
+}
+
+#accounts .acc-head-btn:hover:not(:disabled) {
+  background: var(--bg);
+  border-color: rgba(0, 0, 0, .14);
+}
+
+#accounts .acc-head-btn:active:not(:disabled) { transform: scale(.97); }
+
+#accounts .acc-head-btn.is-active {
+  background: rgba(0, 113, 227, .1);
+  border-color: rgba(0, 113, 227, .28);
+  color: var(--accent);
+}
+
+#accounts .acc-head-btn:disabled { opacity: .48; cursor: default; }
+
+#accounts .acc-ico { flex: none; display: block; }
+
+/* Master-Detail Body */
+#accounts .acc-body {
+  display: grid;
+  grid-template-columns: 224px minmax(0, 1fr);
+  min-height: 0;
+  overflow: hidden;
+}
+
+#accounts .acc-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 12px 10px 16px;
+  background: #f5f5f7;
+  border-right: 1px solid var(--line);
+  overflow-y: auto;
+  min-height: 0;
+  scrollbar-width: thin;
+}
+
+#accounts .acc-nav-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 38px;
+  padding: 7px 11px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--t2);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 130ms ease, color 130ms ease, box-shadow 130ms ease, transform 90ms ease;
+}
+
+#accounts .acc-nav-item .lg.sm {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  flex: none;
+}
+
+#accounts .acc-nav-item .lg.sm svg { width: 12px; height: 12px; }
+
+#accounts .acc-nav-item:hover:not(:disabled):not(.is-active) {
+  background: rgba(0, 0, 0, .045);
+  color: var(--t1);
+}
+
+#accounts .acc-nav-item:active:not(:disabled) { transform: scale(.985); }
+
+#accounts .acc-nav-item.is-selected:not(.is-active) {
+  background: rgba(0, 0, 0, .035);
+  color: var(--t1);
+}
+
+#accounts .acc-nav-item.is-active {
+  background: #fff;
+  color: var(--t1);
+  font-weight: 620;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .07), 0 0 0 1px rgba(0, 0, 0, .045);
+}
+
+#accounts .acc-nav-item.is-active::before {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+#accounts .acc-nav-item:disabled { opacity: .55; cursor: default; }
+
+#accounts .acc-nav-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#accounts .acc-nav-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #f59e0b;
+  flex: none;
+}
+
+#accounts .acc-nav-count {
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, .055);
+  color: var(--t2);
+  font-size: 11.5px;
+  font-weight: 560;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  flex: none;
+}
+
+#accounts .acc-nav-item.is-active .acc-nav-count {
+  background: rgba(0, 113, 227, .1);
+  color: var(--accent);
+}
+
+#accounts .acc-nav-count.is-zero {
+  background: transparent;
+  color: var(--t3);
+  font-weight: 450;
+}
+
+/* Right Detail Pane */
+#accounts .acc-main {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  min-width: 0;
+  min-height: 0;
+  background: var(--card);
+}
+
+#accounts .acc-scroll {
+  overflow-y: auto;
+  min-height: 0;
+  padding: 18px 22px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* Consolidated Add Account Composer + Reuse Suggestion Chips */
+#accounts .acc-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: #f7f7f9;
+  border: 1px solid var(--line);
+}
+
+#accounts .acc-composer-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+#accounts .acc-composer-field {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+  min-height: 38px;
+  border-radius: 10px;
+  background: #fff;
+  border: 1px solid var(--line2);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+#accounts .acc-composer-field:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, .12);
+}
+
+#accounts .acc-composer-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--t3);
+  white-space: nowrap;
+  user-select: none;
+}
+
+#accounts .acc-composer-field input {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  border: 0;
+  outline: 0;
+  padding: 7px 0;
+  background: transparent;
+  font-size: 13.5px;
+  color: var(--t1);
+  box-shadow: none;
+}
+
+#accounts .acc-composer-field input:focus { box-shadow: none; }
+
+#accounts .acc-add-btn {
+  min-height: 38px;
+  padding: 7px 16px;
+  flex: none;
+  border-radius: 10px;
+  font-size: 13px;
+}
+
+#accounts .acc-reuse-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+#accounts .acc-reuse-label {
+  flex: none;
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--t3);
+  white-space: nowrap;
+}
+
+#accounts .acc-reuse-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+#accounts .acc-reuse-chip {
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line2);
+  background: #fff;
+  color: var(--t2);
+  font-size: 12px;
+  font-weight: 520;
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease, transform 90ms ease;
+}
+
+#accounts .acc-reuse-chip:hover:not(:disabled) {
+  border-color: rgba(0, 113, 227, .35);
+  color: var(--accent);
+  background: rgba(0, 113, 227, .04);
+}
+
+#accounts .acc-reuse-chip.is-selected {
+  border-color: var(--accent);
+  background: rgba(0, 113, 227, .1);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+#accounts .acc-reuse-chip:active:not(:disabled) { transform: scale(.96); }
+#accounts .acc-reuse-chip:disabled { opacity: .45; cursor: default; }
+
+/* Compact Account Cards */
+#accounts .accounts-groups {
+  display: grid;
+  gap: 12px;
+}
+
+#accounts .acc-card {
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--line2);
+  border-radius: 15px;
+  background: var(--card);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .025);
+  overflow-wrap: anywhere;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+#accounts .acc-card.is-migrating {
+  border-color: rgba(0, 113, 227, .35);
+  box-shadow: 0 2px 10px rgba(0, 113, 227, .07);
+}
+
+#accounts .acc-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 12px;
+}
+
+#accounts .acc-card-ident {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+#accounts .acc-card-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+#accounts .acc-card-title-row h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 660;
+  letter-spacing: -.015em;
+  color: var(--t1);
+  line-height: 1.3;
+}
+
+#accounts .acc-alias-pill,
+#accounts .acc-display-tag {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 560;
+  white-space: nowrap;
+}
+
+#accounts .acc-alias-pill { background: var(--bg); color: var(--t2); }
+#accounts .acc-display-tag { background: rgba(0, 113, 227, .08); color: var(--accent); }
+
+#accounts .acc-sources {
+  margin: 0;
+  font-size: 12px;
+  color: var(--t3);
+  line-height: 1.4;
+}
+
+#accounts .acc-card-head-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+#accounts .acc-unsupported-chip {
+  background: var(--bg);
+  color: var(--t3);
+}
+
+#accounts .acc-more-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--t2);
+  cursor: pointer;
+  transition: background 130ms ease, color 130ms ease, border-color 130ms ease;
+}
+
+#accounts .acc-more-btn:hover:not(:disabled),
+#accounts .acc-more-btn[data-state="open"] {
+  background: var(--bg);
+  border-color: var(--line);
+  color: var(--t1);
+}
+
+#accounts .acc-more-btn:disabled { opacity: .45; cursor: default; }
+
+/* Alias List (only shown in merge mode or when >1 aliases) */
+#accounts .accounts-aliases {
+  margin: 10px 0 0;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--line);
+  list-style: none;
+  display: grid;
+  gap: 5px;
+}
+
+#accounts .accounts-aliases li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-height: 28px;
+  font-size: 13px;
+}
+
+#accounts .acc-alias-name { font-weight: 540; color: var(--t1); }
+#accounts .acc-reset-btn { font-size: 12px; }
+
+/* Consolidated Inset Environment + Verification Panel */
+#accounts .acc-card-panel {
+  margin-top: 12px;
+  border-radius: 12px;
+  background: #fafafa;
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+
+#accounts .acc-env-line {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  align-items: start;
+  gap: 6px 12px;
+  padding: 10px 12px;
+}
+
+#accounts .acc-row-label {
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--t2);
+  line-height: 34px;
+  white-space: nowrap;
+}
+
+#accounts .acc-env-control {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+#accounts .acc-env-trigger {
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 5px 11px;
+  justify-content: space-between;
+  background: #fff;
+  font-size: 13px;
+  border-radius: 9px;
+}
+
+#accounts .acc-env-trigger > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+#accounts .acc-env-trigger.is-empty { color: var(--t3); }
+
+#accounts .acc-env-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+#accounts .acc-env-meta .account-profile-id {
+  font-size: 11.5px;
+  color: var(--t3);
+}
+
+#accounts .acc-migrate-hint {
+  font-size: 11.5px;
+  font-weight: 580;
+  color: var(--accent);
+}
+
+#accounts .acc-foot-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 9px 12px;
+  border-top: 1px solid var(--line);
+  background: #fff;
+}
+
+#accounts .acc-meta-col {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+#accounts .acc-verified-meta,
+#accounts .acc-unverified-meta {
+  font-size: 12px;
+  color: var(--t3);
+  font-variant-numeric: tabular-nums;
+}
+
+#accounts .acc-id-details {
+  margin-top: 0;
+  font-size: 12px;
+  width: auto;
+}
+
+#accounts .acc-id-details[open] { width: 100%; }
+
+#accounts .acc-id-details > summary {
+  min-height: 26px;
+  padding: 2px 8px;
+  margin-left: 0;
+  font-size: 12px;
+  color: var(--t2);
+  border-radius: 7px;
+}
+
+#accounts .acc-id-details > summary:hover { background: var(--bg); color: var(--t1); }
+
+#accounts .acc-id-details .account-native-data {
+  margin-top: 8px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--bg);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px 0;
+}
+
+#accounts .acc-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  margin-left: auto;
+}
+
+#accounts .acc-act-btn {
+  min-height: 32px;
+  padding: 5px 13px;
+  font-size: 12.5px;
+  border-radius: 999px;
+}
+
+/* Login / Verify Result Strip */
+#accounts .account-login-result {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: #f5f8fc;
+  border: 1px solid rgba(0, 113, 227, .14);
+  font-size: 12.5px;
+}
+
+#accounts .account-login-result.is-ok {
+  background: #f2fbf5;
+  border-color: rgba(21, 128, 61, .16);
+}
+
+#accounts .account-login-result.is-warn {
+  background: #fff8f3;
+  border-color: rgba(217, 119, 6, .2);
+}
+
+#accounts .acc-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+#accounts .acc-result-head > strong {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 620;
+  color: var(--t1);
+}
+
+#accounts .account-login-result .account-result-data {
+  margin-top: 6px;
+}
+
+/* Popover / Dropdown Menus */
+.acc-env-menu { max-width: min(380px, calc(100vw - 16px)); }
+.acc-env-menu-empty { padding: 8px 12px; font-size: 12.5px; color: var(--t3); }
+.acc-menu-sep { height: 1px; background: var(--line); margin: 4px 6px; }
+.acc-menu-action { color: var(--accent) !important; font-weight: 560; }
+.acc-more-menu { min-width: 136px; padding: 5px; z-index: 54; }
+.acc-more-menu .filter-select-item {
+  display: flex;
+  align-items: center;
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.acc-more-menu .acc-menu-danger { color: #d70015; }
+.acc-more-menu .acc-menu-danger[data-highlighted] { background: #fdecee; color: #b91c1c; }
+
+/* In-place Environment Manager Sheet */
+#accounts .acc-env-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+#accounts .acc-env-list {
+  display: grid;
+  gap: 10px;
+}
+
+#accounts .acc-env-card {
+  padding: 13px 15px;
+  border-radius: 14px;
+  border: 1px solid var(--line2);
+  background: var(--card);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+#accounts .acc-env-card.is-archived {
+  background: #fafafa;
+  border-style: dashed;
+}
+
+#accounts .acc-env-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+#accounts .acc-env-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+#accounts .acc-env-title-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+#accounts .acc-env-title-line h4 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 650;
+  color: var(--t1);
+}
+
+#accounts .acc-id-chip {
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--t2);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+}
+
+#accounts .acc-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--t2);
+  font-size: 11px;
+  font-weight: 560;
+}
+
+#accounts .acc-badge.is-preferred {
+  background: rgba(0, 113, 227, .1);
+  color: var(--accent);
+}
+
+#accounts .acc-badge.is-muted { color: var(--t3); }
+
+#accounts .acc-env-origin {
+  font-size: 11.5px;
+  color: var(--t3);
+}
+
+#accounts .acc-env-card .env-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 0;
+  border-top: 0;
+}
+
+#accounts .acc-env-rename-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+#accounts .acc-env-rename-row input {
+  flex: 1 1 180px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--accent);
+  font-size: 13px;
+}
+
+#accounts .acc-mini-btn {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+#accounts .acc-env-members {
+  border-radius: 10px;
+  background: #f7f7f9;
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+
+#accounts .acc-env-members .env-member {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 11px;
+  font-size: 13px;
+  border-top: 1px solid var(--line);
+}
+
+#accounts .acc-env-members .env-member:first-child { border-top: 0; }
+
+#accounts .acc-env-member-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--t2);
+  overflow-wrap: anywhere;
+}
+
+#accounts .acc-env-member-text strong { color: var(--t1); font-weight: 580; }
+
+#accounts .acc-env-empty {
+  margin: 0;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: #fafafa;
+  color: var(--t3);
+  font-size: 12px;
+}
+
+#accounts .acc-archived-box {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+
+#accounts .acc-archived-box > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 580;
+  color: var(--t2);
+  padding: 4px 2px;
+  user-select: none;
+}
+
+#accounts .acc-archived-box .acc-env-list { margin-top: 10px; }
+
+/* Right Pane Footer */
+#accounts .acc-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 22px;
+  border-top: 1px solid var(--line);
+  background: var(--card);
+}
+
+#accounts .acc-merge-count {
+  font-size: 12px;
+  font-weight: 580;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Mobile & Compact Viewport Responsive Collapse */
+@media (max-width: 740px) {
+  #accounts.acc-modal.business-dialog {
+    width: calc(100vw - 16px);
+    max-width: calc(100vw - 16px);
+    height: min(88dvh, 760px);
+    border-radius: 18px;
+  }
+
+  #accounts .acc-topbar {
+    position: relative;
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+  }
+
+  #accounts .acc-topbar-brand {
+    flex-direction: row;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 12px 48px 10px 14px;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  #accounts .acc-topbar .close-button {
+    position: absolute;
+    top: 8px;
+    right: 10px;
+  }
+
+  #accounts .acc-topbar-detail {
+    padding: 8px 12px;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  #accounts .acc-platform-count { display: none; }
+
+  #accounts .acc-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  #accounts .acc-sidebar {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 12px;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+
+  #accounts .acc-sidebar::-webkit-scrollbar { display: none; }
+
+  #accounts .acc-nav-item {
+    width: auto;
+    flex: none;
+    min-height: 36px;
+    padding: 6px 10px;
+    border-radius: 999px;
+    font-size: 13px;
+  }
+
+  #accounts .acc-nav-item.is-active::before { display: none; }
+
+  #accounts .acc-scroll { padding: 12px 12px 16px; gap: 12px; }
+  #accounts .acc-composer-row { flex-wrap: wrap; }
+  #accounts .acc-composer-field { flex: 1 1 180px; }
+  #accounts .acc-add-btn { width: 100%; min-height: 40px; }
+  #accounts .acc-card { padding: 12px 13px; }
+  #accounts .acc-env-line { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  #accounts .acc-row-label { line-height: 1.3; }
+  #accounts .acc-id-details .account-native-data { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  #accounts .acc-id-details .account-native-data > div { padding-left: 0; border-left: 0; }
+  #accounts .acc-card-actions { width: 100%; justify-content: flex-end; margin-left: 0; }
+  #accounts .acc-act-btn { min-height: 38px; }
+  #accounts .acc-footer { padding: 10px 12px; }
+  #accounts .acc-head-btn { min-height: 34px; padding: 5px 9px; font-size: 12px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #accounts .acc-nav-item,
+  #accounts .acc-head-btn,
+  #accounts .acc-back-btn,
+  #accounts .acc-reuse-chip,
+  #accounts .acc-card,
+  #accounts .acc-more-btn,
+  #accounts .acc-composer-field {
+    transition: none;
+  }
+}
+
+#accounts .acc-confirm { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-top:10px; font-size:13px; }
+#accounts .acc-scroll > * { flex-shrink:0; min-width:0; }
+#accounts .acc-display-tag { white-space:normal; overflow-wrap:anywhere; }
+#accounts .acc-topbar { gap:0; }
+#accounts .acc-topbar-actions { flex-wrap:wrap; max-width:100%; }
+#accounts .acc-card, #accounts .acc-env-card { overflow-wrap:anywhere; }
+#accounts .acc-scroll { --t3:#707078; }
+@media(max-width:900px){ #accounts .acc-platform-count {display:none} #accounts .acc-topbar-detail {flex-wrap:wrap} }
+@media(max-width:740px){ #accounts .acc-topbar-detail .acc-platform-title:has(.lg) {display:none} #accounts .acc-head-btn {padding-inline:7px} #accounts .acc-topbar-actions {gap:5px} #accounts .acc-nav-item,#accounts .acc-act-btn,#accounts .acc-env-trigger {min-height:44px} }

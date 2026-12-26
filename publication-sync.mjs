@@ -136,16 +136,21 @@ export function reconcileWechat({plan,title,draft,rows,now,duplicateTitle,reserv
   const matches=rows.filter(r=>r.contentType===kind && (ids.length ? r.id===ids[0] :
     r.title ? plain(r.title)===plain(title) : !wx && caption.length>=12 && [caption,withTags].includes(plain(r.body))))
   // Channels can replace the scheduled export ID on publication. Require the original
-  // platform booking, same owner, exact minute, unique short title and full caption.
+  // booking (synced or unverified manual with export ID), exact minute, unique short title and full caption.
   const prior=plan.publicationSync, exportId=id=>/^export\/[\w-]{20,120}$/.test(id)
-  if(!wx && !matches.length && plan.status==='booked' && prior?.status==='booked' && exportId(prior.id) &&
-    !plan.verified && !plan.platformWorkId && !plan.receiptEvidence && !plan.url && !duplicateTitle &&
+  const syncedBooking=Boolean(prior?.status==='booked' && exportId(prior.id) &&
     prior.nativeId && prior.nativeId===plan.accountIdentity?.nativeId && prior.contentType==='video' &&
-    title && plain(prior.title)===plain(title) && time(prior.at)===time(plan.scheduledAt) &&
-    !reserved.has(prior.id) && !rows.some(row=>row.id===prior.id) && caption.length>=12) {
+    plain(prior.title)===plain(title) && time(prior.at)===time(plan.scheduledAt))
+  const manualBooking=Boolean(!prior && plan.source==='manual' && exportId(plan.reportedWorkId) &&
+    (!plan.contentType || plan.contentType==='video') && Number.isFinite(time(plan.scheduledAt)))
+  const bookingId=syncedBooking ? prior.id : manualBooking ? plan.reportedWorkId : ''
+  if(!wx && !matches.length && plan.status==='booked' && bookingId &&
+    !plan.verified && !plan.platformWorkId && !plan.receiptEvidence && !plan.url && !duplicateTitle &&
+    title && !reserved.has(bookingId) && !rows.some(row=>row.id===bookingId) && caption.length>=12) {
+    const scheduledMs=time(plan.scheduledAt)
     const candidates=rows.filter(row=>row.contentType==='video' && (plain(row.title)===plain(title) || [caption,withTags].includes(plain(row.body))))
     const [row]=candidates
-    if(candidates.length===1 && row.status==='published' && exportId(row.id) && time(row.at)===time(prior.at) &&
+    if(candidates.length===1 && row.status==='published' && exportId(row.id) && time(row.at)===scheduledMs &&
       plain(row.title)===plain(title) && [caption,withTags].includes(plain(row.body))) matches.push(row)
   }
   if(matches.length!==1) throw Error(matches.length?'同类型作品不唯一':'列表中没有匹配的同类型作品')
@@ -178,7 +183,7 @@ export function reconcileWechat({plan,title,draft,rows,now,duplicateTitle,reserv
   const next={...plan,platformTitle:r.title||title,publicationSync:{id:r.id||'',status:r.status,at:r.at,title:r.title||title,contentType:kind}}
   next.status=r.status
   if(r.status==='published') {
-    if(prior?.id && prior.id!==r.id) next.publicationSync.bookingId=prior.id
+    if(bookingId && bookingId!==r.id) next.publicationSync.bookingId=bookingId
     next.publishedAt=r.at.replace('T',' ');next.platformWorkId=r.id
     if(r.url) next.url=r.url
     next.receiptEvidence=`${wx?'公众号':'视频号'}已发表 · ${next.platformTitle} · ${r.id} · ${next.publishedAt} 北京时间`

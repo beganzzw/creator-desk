@@ -1,14 +1,16 @@
 import React from 'react'
-import { editionForPlatform } from '../work-editions.mjs'
+import { videoAssets } from '../publish-material.mjs'
 import { Logo, useDesk } from './shared'
 import { Action } from './ViewParts'
 
 function CalendarEvent({ event }) {
   const { catalog, portraitCover, platformShortNames, platform } = useDesk()
-  const { work, platforms, status, time, stateLabel, edition } = event
-  const thumb = portraitCover(work)
+  const { work, platforms, status, time, stateLabel } = event
+  const single = platforms.length === 1 && platforms[0]
+  const thumb = single && (work.platformMaterials?.[single] || work.channels[single]?.cover)
+    ? videoAssets(work, single).covers[0] : portraitCover(work)
   const label = platforms.map(id => platformShortNames[id] ?? platform(id)?.name ?? id).join(' / ')
-  return <Action className="cal-e" data-work={work.id} data-edition={edition}>
+  return <Action className="cal-e" data-work={work.id} data-channel={single || undefined}>
     {thumb ? <img src={thumb.href} alt="" decoding="async" /> : <Logo id={platforms[0]} />}
     <div className="cal-e-body">
       <b>{work.title}</b>
@@ -47,9 +49,8 @@ export function Calendar({ calendarMonth, setCalendarMonth, works, entriesFor })
         if (date.startsWith(prefix)) monthEvents++
         if (!byDay.has(date)) byDay.set(date, new Map())
         const day = byDay.get(date)
-        const edition = editionForPlatform(id)
-        const key = `${work.id}/${edition}/${time}/${status}`
-        if (!day.has(key)) day.set(key, { key, work, edition, platforms: [], status, stateLabel, time })
+        const key = `${work.id}/${time}/${status}`
+        if (!day.has(key)) day.set(key, { key, work, platforms: [], status, stateLabel, time })
         day.get(key).platforms.push(id)
       }
     }

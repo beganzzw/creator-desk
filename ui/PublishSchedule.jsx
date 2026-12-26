@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { Cancel, DialogHeader, FormError, Modal } from './DialogParts'
 import { AdvancedBots, Cover, useDesk } from './shared'
 import { nonVideo } from './PlatformMaterial'
+import { videoAssets } from '../publish-material.mjs'
 
 // Keep wall-clock values in Beijing time, independent of the browser's zone.
 const beijing = (offset = 0) => new Date(Date.now() + 8 * 3600000 + offset * 86400000).toISOString().slice(0, 16)
@@ -43,7 +44,7 @@ export function ScheduleIcon({ name }) {
   return <svg className="ps-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.7" aria-hidden="true"><path d={icons[name]} /></svg>
 }
 
-export function SchedulePreview({ work, schedule, selected }) {
+export function SchedulePreview({ work, schedule, selected, previewId }) {
   const { episodeLabel } = useDesk()
   const { timed } = schedule.plan
   const groups = new Map()
@@ -52,8 +53,8 @@ export function SchedulePreview({ work, schedule, selected }) {
     if (!groups.has(key)) groups.set(key, [])
     groups.get(key).push(schedule.channelName(id))
   }
-  const single = selected.length === 1 ? work.channels[selected[0]] : null
-  const cover = single?.cover ?? work.cover ?? work.covers?.[0]
+  const singleId = previewId || (selected.length === 1 ? selected[0] : '')
+  const cover = singleId ? videoAssets(work, singleId).covers[0] : work.cover ?? work.covers?.[0]
   const slots = [...groups.keys()].sort()
   return <aside className="ps-preview">
     <div className="ps-work">

@@ -22,6 +22,41 @@
         <p id="timing" hidden></p>
       </header>
 
+      <section id="copy-source-bar" hidden>
+        <div class="auto-head">
+          <h2>文案来源</h2>
+          <span id="copy-source-badge"></span>
+        </div>
+        <div class="copy-source-controls">
+          <select id="copy-source" aria-label="文案来源"></select>
+          <button id="edit-copy" type="button">编辑正文</button>
+          <button id="reset-copy" type="button" hidden>恢复原稿</button>
+        </div>
+        <div id="copy-editor" hidden>
+          <label>正文<textarea id="publish-body" rows="5"></textarea></label>
+          <label id="topics-field" hidden>话题 / 标签<input id="publish-topics" maxlength="1000" autocomplete="off"></label>
+          <div class="actions">
+            <button id="save-copy" class="primary" type="button">保存文案</button>
+            <button id="cancel-copy" type="button">取消</button>
+          </div>
+        </div>
+        <p id="copy-feedback" role="status" hidden></p>
+      </section>
+
+      <section id="title-editor" hidden>
+        <div class="auto-head">
+          <h2><label for="publish-title">发布标题</label></h2>
+          <span id="title-count" aria-live="polite"></span>
+        </div>
+        <input id="publish-title" aria-describedby="title-count" autocomplete="off">
+        <div class="actions">
+          <button id="save-title" class="primary" type="button">保存标题</button>
+          <button id="reset-title" type="button">恢复原题</button>
+          <button id="cancel-title" type="button" hidden>取消</button>
+        </div>
+        <p id="title-feedback" role="status" hidden></p>
+      </section>
+
       <section id="auto-box" hidden>
         <div class="auto-head">
           <h2>自动准备</h2>
@@ -78,6 +113,7 @@
       <section id="receipt">
         <div class="auto-head"><h2 id="receipt-heading">后台回执核对</h2><button type="button" id="read-result">重新读取平台结果</button></div>
         <p id="read-feedback" role="status" hidden></p>
+        <label id="match-title-label" hidden>平台实际标题<input id="match-title" maxlength="256" autocomplete="off"></label>
         <p id="watch-feedback" role="status" aria-live="polite" hidden></p>
         <details class="manual-tools">
           <summary>手动登记</summary>

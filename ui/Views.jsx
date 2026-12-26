@@ -4,7 +4,7 @@ import { archiveMatches, workStage, workStages } from './work-archive.mjs'
 import { archiveOrder } from './archive-order.mjs'
 import { ArchiveCompare } from './ArchiveAnalytics'
 import * as Menu from '@radix-ui/react-dropdown-menu'
-import { DialogHeader, Modal } from './DialogParts'
+import { defaultChannelForBase, DialogHeader, Modal, publishPlatforms } from './DialogParts'
 import { basePlatform } from '../content-key.mjs'
 import { publishAction, nonVideo, materialKind, PlatformMaterial } from './PlatformMaterial'
 import { scheduleLabels } from './publish-schedule.mjs'
@@ -45,7 +45,9 @@ function matchesPlatform(id, filter) {
 
 function WorkMenu({ work, archived, channel }) {
   const advanced = React.useContext(AdvancedBots)
+  const desk = useDesk()
   const trigger = React.useRef(null)
+  const canPublish = work.deliveryStage !== 'review' && publishPlatforms(work, desk).length > 0
   const item = (label, action) => <Menu.Item asChild onSelect={() => trigger.current?.focus({ preventScroll: true })}>
     <Action className="filter-select-item" {...action}>{label}</Action>
   </Menu.Item>
@@ -56,7 +58,8 @@ function WorkMenu({ work, archived, channel }) {
     <Menu.Portal><Menu.Content className="filter-select-content work-menu" align="end" sideOffset={4} collisionPadding={8}>
       {item('AI 草稿', { 'data-work':work.id, 'data-tab':'drafts' })}
       {advanced && !archived && item('交接给 Bot', { 'data-handoff-work':work.id })}
-      {!archived && item('登记', { 'data-edit':work.id, 'data-channel':channel })}
+      {canPublish && item('发布到其他平台', publishAction(work))}
+      {item('登记', { 'data-edit':work.id, 'data-channel':channel })}
       {item('数据复盘', { 'data-review-work':work.id })}
       {item('存储管理', { 'data-storage-work':work.id })}
     </Menu.Content></Menu.Portal>
@@ -93,7 +96,8 @@ function MaterialPreview({ work, entries }) {
 }
 
 function DistributionCard({ work, archived, platformId, columns, all }) {
-  const { episodeLabel } = useDesk()
+  const desk = useDesk()
+  const { episodeLabel, platform } = desk
   const entries = all.filter(({ id }) => matchesPlatform(id, platformId))
   const channel = platformId ? entries[0]?.id : work.channels.stickers?.status === 'approved' ? 'stickers' : undefined
   return <article className="distribution-card" aria-label={work.title}>
@@ -108,8 +112,15 @@ function DistributionCard({ work, archived, platformId, columns, all }) {
     <div className="distribution-card-platforms">
       {columns.map(id => {
         const group = entries.filter(entry => basePlatform(entry.id) === id)
-        return <div key={id} className="matrix-cell" data-platform-column={id}>
-          {group.length ? <WorkChannelPills work={work} entries={group} /> : null}
+        if (group.length) {
+          return <div key={id} className="matrix-cell" data-platform-column={id}>
+            <WorkChannelPills work={work} entries={group} />
+          </div>
+        }
+        const quick = defaultChannelForBase(work, id, desk)
+        return <div key={id} className={`matrix-cell${quick ? ' is-addable' : ''}`} data-platform-column={id}>
+          {quick && <Action className="matrix-add" aria-label={`发布《${work.title}》到${platform(quick)?.name ?? id}`}
+            {...publishAction(work, quick)}>＋</Action>}
         </div>
       })}
       {!entries.length && <span className="gpill">暂未关联平台</span>}
@@ -240,10 +251,12 @@ function ArchivePlatforms({ entries }) {
 }
 
 export function ArchiveCard({ work, singleSeries }) {
-  const { distributionEntries, publishBlocked, episodeLabel, live } = useDesk()
+  const desk = useDesk()
+  const { distributionEntries, publishBlocked, episodeLabel, live } = desk
   const entries = distributionEntries(work)
   const stage = workStage(work, entries, live)
   const hasReady = work.deliveryStage !== 'review' && entries.some(({ channel, schedule }) => !schedule && !publishBlocked.has(channel.status))
+  const canDistribute = work.deliveryStage !== 'review' && publishPlatforms(work, desk).length > 0
   const caption = [(!singleSeries || !work.episode) && work.series, work.episode && episodeLabel(work.episode)].filter(Boolean).join(' · ')
   return <article className="archive-card" aria-label={work.title}>
     <div className="archive-cover-wrap">
@@ -257,7 +270,8 @@ export function ArchiveCard({ work, singleSeries }) {
         <span className="archive-stage">{workStages[stage]}</span>
         <WorkSummary work={work} entries={entries} compact />
         <StickerListingLink work={work} />
-        {hasReady && <Action className="text-button launch-btn" {...publishAction(work)}>发布</Action>}
+        {hasReady ? <Action className="text-button launch-btn" {...publishAction(work)}>发布</Action>
+          : canDistribute && <Action className="text-button launch-btn" {...publishAction(work)}>分发</Action>}
         <WorkMenu work={work} />
       </div>
     </div>

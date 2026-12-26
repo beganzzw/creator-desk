@@ -56,6 +56,29 @@ test('a privately imported account without works is refreshed once in a batch an
   assert.deepEqual(service.followerSnapshots(), previous)
 })
 
+test('change-only accounts remain eligible across platforms without synthetic totals', async t => {
+  const db = new DatabaseSync(':memory:')
+  let registry = [['douyin', 'a'], ['douyin', 'b'], ['xhs', 'a']].map(([platform, account]) => ({ platform, account, canonical: account }))
+  const jobs = []
+  const service = createTrafficSync({ db, catalog: () => ({ data: { works: [], snapshots: [] } }), registry: () => registry,
+    async probe({ platform, account, mode }) {
+      jobs.push([platform, account, mode])
+      return { status: 'ok', platform, account, accountId: `${platform}-${account}`, complete: true, rows: [],
+        followerChanges: [{ platform, account, date: point.date, capturedAt: point.capturedAt, source: 'chart', gained: jobs.length }] }
+    } })
+  t.after(() => { service.stop(); db.close() })
+  for (const count of [3, 6]) {
+    service.request({ action: 'start', scope: 'all', mode: 'works' })
+    await setImmediate()
+    assert.equal(jobs.length, count)
+    const followers = service.state().batch.entries.filter(e => e.mode === 'followers')
+    assert.deepEqual(followers.map(e => e.status), ['done', 'done', 'done'])
+    registry = []
+  }
+  assert.deepEqual(service.followerSnapshots(), [])
+  assert.deepEqual(service.followerChanges().map(p => [p.platform, p.account]), [['douyin', 'a'], ['douyin', 'b'], ['xhs', 'a']])
+})
+
 function fixturePage(answer) {
   let location
   const fetch = async path => ({ ok: true, json: () => answer(path) })

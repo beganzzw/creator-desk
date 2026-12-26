@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { isImageSet } from './PlatformMaterial'
-import { editionForPlatform } from '../work-editions.mjs'
 import * as Menu from '@radix-ui/react-dropdown-menu'
 import { Modal, DialogHeader } from './DialogParts'
+import { InlineSkeleton, WorkbenchLoadError, WorkbenchSkeleton } from './LoadingSkeleton'
 import { PreferencesDialog } from './WorkSessions'
 import { Analytics } from './Analytics'
 import { DraftBoard } from './CreativeDrafts'
@@ -18,6 +18,7 @@ import { registerPublishWatch, watchSkipped, fetchDraft } from '../chrome-extens
 
 const views = { overview: '总览', archive: '作品', distribution: '发布', analytics: '数据分析' }
 const sections = { overview: Overview, distribution: Distribution, analytics: Analytics, archive: Archive, storage: Storage, drafts: DraftBoard, agent: AgentQueue }
+const useIsoLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
 
 async function request(path, body, signal) {
   const res = await fetch(path, body === undefined ? { cache: 'no-store', signal } : {
@@ -88,14 +89,14 @@ function ServiceVersion({ close, disconnected }) {
     <DialogHeader id="about" titleId="service-version-title" title="关于与更新" />
     <section className="dialog-body desk-about">
       <strong>本地服务 {disconnected ? '连接异常' : '运行中'}</strong>
-      {status && <dl>
+      {status ? <dl>
           <dt>运行版本</dt><dd>{version(status.currentVersion)}</dd>
           <dt>自动更新</dt><dd>{source ? '源码部署' : status.enabled ? '已开启' : '已关闭'}</dd>
           <dt>npm 最新版</dt><dd>{status.latestVersion ? version(status.latestVersion) : '暂无记录'}</dd>
           {status.readyVersion && <><dt>已就绪</dt><dd>{version(status.readyVersion)}</dd></>}
           <dt>上次检查</dt><dd>{status.checkedAt ? <time dateTime={status.checkedAt}>{new Date(status.checkedAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}（北京时间）</time> : '尚未检查'}</dd>
-      </dl>}
-      <p role="status" className="service-feedback">{feedback || (!checking && status?.message) || (!status && !checking ? '正在读取…' : '')}</p>
+      </dl> : !feedback && <InlineSkeleton label="正在读取版本信息…" rows={3} compact />}
+      {(feedback || (!checking && status?.message)) && <p role="status" className="service-feedback">{feedback || (!checking && status?.message) || ''}</p>}
       <button type="button" className="btn btn-pill" disabled={checking} onClick={() => load(true)}>{checking ? '检查中…' : '检查更新'}</button>
     </section>
   </Modal>
@@ -113,6 +114,7 @@ export default function Workbench() {
   }
   const [settings, setSettings] = useState('')
   const publishFilter = useRef({})
+  const [routeReady, setRouteReady] = useState(false)
   const [view, setView] = useState('overview')
   const [filter, setFilter] = useState({})
   const [dialog, updateDialog] = useState(null)
@@ -120,7 +122,7 @@ export default function Workbench() {
   const setDialog = useCallback(next => updateDialog(previous => {
     const target = typeof next === 'function' ? next(previous) : next
     if (!target) return previous?.parent ?? null
-    if (target.type === 'detail' && !target.edition && previous?.parent?.type === 'detail' && previous.parent.workId === target.workId) return previous.parent
+    if (target.type === 'detail' && !target.platformId && previous?.parent?.type === 'detail' && previous.parent.workId === target.workId) return previous.parent
     if (target === previous || target.type === 'detail') return target
     if (previous?.type === 'detail' || previous?.type === 'publish') return { ...target, parent: previous }
     return target
@@ -196,7 +198,7 @@ export default function Workbench() {
     if (kind==='publish' || kind==='handoff') go('agent',{messageTask:{id,kind}})
   }
 
-  useEffect(() => {
+  useIsoLayoutEffect(() => {
     function navigate() {
       reportError('')
       const [route, query] = location.hash.slice(1).split('?')
@@ -212,7 +214,9 @@ export default function Workbench() {
       const botChat = route === 'agent' && ['pi-local', 'local-quality', 'local-repair'].includes(bot)
       const name = legacyData || collection ? 'analytics' : legacyReport ? 'archive' : review ? 'agent' : route === 'calendar' ? 'distribution' : route
       const tab = legacyReport ? 'review' : params.get('tab')
-      const analyticsView = mode === 'compare' ? 'compare' : mode === 'performance' || (legacyData && route !== 'archive' && !collection) ? 'performance' : 'overview'
+      const analyticsView = route === 'analytics' && mode === 'fans' ? 'fans'
+        : mode === 'compare' ? 'compare'
+        : mode === 'performance' || (legacyData && route !== 'archive' && !collection) ? 'performance' : 'overview'
       if (legacyReport || legacyData || (collection && route !== 'analytics')) {
         const target = legacyReport ? `archive?work=${encodeURIComponent(workId)}&tab=review` : collection ? 'analytics?collection=1' : analyticsView === 'overview' ? 'analytics' : `analytics?view=${analyticsView}`
         history.replaceState(null, '', `${location.pathname}${location.search}#${target}`)
@@ -226,7 +230,10 @@ export default function Workbench() {
       setView(Object.hasOwn(sections, name) ? name : 'overview')
       setFilter({ ...(nextFilter.current ?? (name === 'distribution' ? (route === 'calendar' && !publishFilter.current.view ? { scope:'all' } : publishFilter.current) : {})),
         ...(name === 'distribution' && { view: route === 'calendar' || mode === 'calendar' ? 'calendar' : 'list' }),
-        ...(name === 'analytics' && { view: analyticsView }),
+        ...(name === 'analytics' && { view: analyticsView, ...(analyticsView === 'fans' && {
+          fanPlatform: params.get('platform'), fanAccount: params.get('account'),
+          fanPeriod: params.get('period'), fanDate: params.get('date'),
+        }) }),
         ...(collection && { collection: '1' }),
         ...(review && { bot: 'local-review', reviewView: route.endsWith('/chat') ? 'chat' : '', reviewWork: workId || '' }),
         ...(botChat && { bot, botChat: true, conversationWork: workId || '' }) })
@@ -234,12 +241,17 @@ export default function Workbench() {
       window.scrollTo(0, 0)
     }
     navigate()
+    setRouteReady(true)
     const linked = new URLSearchParams(location.search).get('work')
     if (linked && !location.hash.includes('?work=') && !location.hash.startsWith('#agent')) setDialog({ type: 'detail', workId: linked })
+    window.addEventListener('hashchange', navigate)
+    return () => { window.removeEventListener('hashchange', navigate) }
+  }, [setDialog])
+
+  useEffect(() => {
     void refresh()
     if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {})
-    window.addEventListener('hashchange', navigate)
-    return () => { window.removeEventListener('hashchange', navigate); generation.current++ }
+    return () => { generation.current++ }
   }, [refresh])
 
   useEffect(() => {
@@ -343,7 +355,7 @@ export default function Workbench() {
   const setAnalyticsFilter = useCallback(next => {
     setFilter(next)
     const params = new URLSearchParams()
-    if (['performance','compare'].includes(next.view)) params.set('view', next.view)
+    if (['performance','compare','fans'].includes(next.view)) params.set('view', next.view)
     if (next.collection === '1') params.set('collection','1')
     const hash = `#analytics${params.size ? `?${params}` : ''}`
     if (location.hash !== hash) history.replaceState(null, '', `${location.pathname}${location.search}${hash}`)
@@ -391,16 +403,16 @@ export default function Workbench() {
       go('agent/review/chat', { reviewWork: data.reviewChat })
     }
     else if (data.reviewWork) openReport(data.reviewWork)
-    else if (data.work) setDialog({ type: 'detail', workId: data.work, edition: data.edition, tab: data.tab, draftId: data.draftId })
+    else if (data.work) setDialog({ type: 'detail', workId: data.work, platformId: data.channel, tab: data.tab, draftId: data.draftId })
     else if (data.edit || 'openPlan' in data) setDialog({ type: 'plan', workId: data.edit, platformId: data.channel || data.defaultPlatform, returnDetail: dialog?.type === 'detail' })
     else if ('openReminders' in data) setDialog({ type: 'reminders' })
     else if ('addAccount' in data) setDialog({ type: 'accounts', add:true })
     else if (data.manageAccounts) setDialog({ type: 'accounts', platform: data.manageAccounts })
     else if ('create' in data) setDialog({ type: 'work' })
-    else if (data.choosePublish) setDialog({ type: 'publish', workId: data.choosePublish, edition: data.edition, platformId: data.channel })
+    else if (data.choosePublish) setDialog({ type: 'publish', workId: data.choosePublish, platformId: data.channel })
     else if (data.launch) setDialog({ type: 'help', workId: data.launch, platformId: data.channel, method: data.method, scheduledAt: data.schedule, materialKey: data.materialKey })
     else if (data.enqueueWork) setDialog({ type: 'enqueue', workId: data.enqueueWork, platformId: data.channel, method: data.method })
-    else if (data.agentPick || data.handoffWork) setDialog({ type: 'handoff', workId: data.handoffWork || data.agentPick, edition: data.edition })
+    else if (data.agentPick || data.handoffWork) setDialog({ type: 'handoff', workId: data.handoffWork || data.agentPick })
     else if ('manageHandoffBots' in data) setDialog({ type: 'handoff-bots' })
     else if (data.agentRetry) setDialog({ type: 'retry', id: data.agentRetry })
     else if (data.agentBindBot) await act(data.agentBindBot, '/api/agent/bots/bind', {})
@@ -422,12 +434,12 @@ export default function Workbench() {
       let text
       if (data.copy) {
         const work = catalog.works.find(item => item.id === data.copyWork)
-        const config = work?.editions?.[editionForPlatform(data.copy)]
+        const config = work?.platformMaterials?.[data.copy]
         if (!isImageSet(work?.channels[data.copy]) && (config?.paths?.copy || config?.copy)) {
           try {
             const query = new URLSearchParams({ workId: work.id, platform: data.copy })
             const draft = await request(`/api/publish?${query}`)
-            if (!draft.materials?.sourceText || draft.materialError) throw new Error(draft.materialError || '当前版本缺少平台文案。')
+            if (!draft.materials?.sourceText || draft.materialError) throw new Error(draft.materialError || '当前平台缺少文案。')
             text = draft.materials.sourceText
           } catch (error) { reportError(error.message); return }
         } else text = work?.channels[data.copy]?.copyText
@@ -444,6 +456,7 @@ export default function Workbench() {
   async function syncManually() {
     setSyncing(true)
     reportError('')
+    if (!current.current) setError('')
     try { await refresh() }
     finally { setSyncing(false) }
   }
@@ -504,7 +517,11 @@ export default function Workbench() {
                 <Section toggleAdvanced={toggleAdvanced} dialogOpen={!!dialog} runningSessions={running} catalog={catalog} filter={filter} setFilter={view === 'agent' ? setAgentFilter : view === 'analytics' ? setAnalyticsFilter : setFilter} calendarMonth={calendarMonth}
                   setCalendarMonth={setCalendarMonth} heroWorkId={heroWorkId} onHeroChange={setHero}
                   onReport={openReport} pendingAgentActions={pendingAgentActions} publicationSync={publicationSync} stickerSync={stickerSync} request={request} refresh={refresh} preserveEditingFocus={preserveEditingFocus} />
-              ) : <p className="empty-state">{error || '正在读取工作区记录…'}</p>}
+              ) : error ? (
+                <WorkbenchLoadError error={error} syncing={syncing} onRetry={syncManually} />
+              ) : (
+                <WorkbenchSkeleton view={view} filter={filter} routeReady={routeReady} />
+              )}
             </div>
           </main>
         </div>

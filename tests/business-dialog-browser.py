@@ -291,7 +291,7 @@ class BusinessDialogs(unittest.TestCase):
         expect(dialog).to_have_count(0)
         self.assertEqual(self.posts, [('agent/tasks', dict(workId='one', platforms=['xhs'], autoStart=True, model=None, note='保留定时设置'))])
 
-    def test_handoff_entry_points_and_edition_context(self):
+    def test_handoff_includes_all_platforms_and_restores_preview(self):
         self.page.add_init_script("localStorage.setItem('creatorDesk:advancedBots', '1')")
         self.platforms.append(dict(id='youtube', name='YouTube'))
         self.catalog['agentBots'][0]['binding'] = dict(account='测试频道', channelId='UC' + 'a' * 22)
@@ -346,11 +346,9 @@ class BusinessDialogs(unittest.TestCase):
 
         self.page.locator('.archive-card .work-title-btn[data-work=one]').click()
         detail = self.dialog('detail')
-        for edition in ('domestic', 'overseas'):
-            detail.locator(f'[name=work-edition][value={edition}]').check()
-            expect(detail.locator('[data-handoff-work]')).to_have_count(1)
-            expect(detail.locator('[data-handoff-work]')).to_have_attribute('data-edition', edition)
-            expect(detail.locator('[data-agent-pick]')).to_have_count(0)
+        detail.locator('[name=material-platform][value=youtube]').check()
+        expect(detail.locator('[data-handoff-work]')).to_have_count(1)
+        expect(detail.locator('[data-agent-pick]')).to_have_count(0)
         detail.locator('[data-handoff-work]').click()
         handoff = self.dialog('handoff')
         handoff.get_by_role('combobox', name='接收 Bot', exact=True).click()
@@ -358,17 +356,62 @@ class BusinessDialogs(unittest.TestCase):
         handoff.get_by_role('button', name='选择发布平台', exact=True).click()
         enqueue = self.dialog('agent-enqueue')
         expect(enqueue).to_have_accessible_name('交接给 发布 Bot')
-        expect(enqueue.locator('[name=platforms]')).to_have_count(1)
-        expect(enqueue.locator('[name=platforms]')).to_have_value('youtube')
+        expect(enqueue.locator('[name=platforms]')).to_have_count(3)
+        expect(enqueue.locator('[value=xhs]')).to_be_enabled()
+        expect(enqueue.locator('[value=douyin]')).to_be_disabled()
         expect(enqueue.locator('[name=note]')).to_have_value('')
         expect(enqueue.locator('[type=submit]')).to_be_disabled()
         enqueue.locator('[value=youtube]').check()
         enqueue.locator('[type=submit]').click()
         detail = self.dialog('detail')
         expect(detail).to_have_attribute('data-work-id', 'one')
-        expect(detail.locator('[name=work-edition][value=overseas]')).to_be_checked()
+        expect(detail.locator('[name=material-platform][value=youtube]')).to_be_checked()
         self.assertEqual(self.posts, [('agent/tasks', dict(workId='one', platforms=['youtube'], note='',
                                                          autoStart=True, model=None))])
+
+    def test_platform_materials_preview_reset_and_conflict(self):
+        self.work['video'] = dict(href='/asset/base', title='通用成片')
+        self.work['cover'] = dict(href='/asset/shared', title='封面')
+        self.work['channels']['xhs'].update(video=dict(href='/asset/cut', title='专剪'))
+        paths = dict(video='文件/视频.mp4', cover='文件/图片.png', copy='文件/文案.md')
+        self.work['platformMaterials'] = dict(xhs=dict(paths=paths,
+            video=dict(href='/asset/selected'), cover=dict(href='/asset/cover'),
+            copy=dict(href='/asset/copy'), copyText='标题：选定的标题\n正文：选定的文案'))
+        self.context.route('**/asset/**', lambda r: r.fulfill(status=204))
+        self.visit('archive')
+        self.page.locator('.archive-card .work-title-btn[data-work=one]').click()
+        detail = self.dialog('detail')
+        expect(detail.get_by_role('group', name='作品版本')).to_have_count(0)
+        for site,video,cover in [('xhs','selected','cover'),('douyin','base','shared'),('xhs','selected','cover')]:
+            detail.locator(f'[name=material-platform][value={site}]').check()
+            expect(detail.locator('.material-files')).to_have_count(1)
+            expect(detail.locator('video')).to_have_attribute('src', '/asset/'+video)
+            expect(detail.locator('video')).to_have_attribute('poster', '/asset/'+cover)
+        expect(detail.locator('.platform-body')).to_have_text('选定的文案')
+
+        def save(route):
+            body = route.request.post_data_json
+            self.posts.append(('work-materials',body))
+            files = self.work['platformMaterials']['xhs']
+            if len(self.posts) == 1:
+                files['paths'] = dict(paths, cover='已更换.png')
+                return route.fulfill(status=409,json={'error':'素材已更新'})
+            files.update(paths=body['paths'],video=None)
+            route.fulfill(json=self.catalog)
+        self.context.route('**/api/work-materials', save)
+        detail.get_by_role('button', name='设置素材路径').click()
+        form = self.dialog('material-paths')
+        expect(form.get_by_role('button',name='保存素材路径')).to_be_disabled()
+        form.get_by_role('button', name='成片恢复默认').click()
+        form.get_by_role('button', name='保存素材路径').click()
+        expect(form.get_by_role('button', name='保存素材路径')).to_be_disabled()
+        form.get_by_role('button', name='放弃草稿，载入最新路径').click()
+        expect(form.locator('[name=cover]')).to_have_value('已更换.png')
+        form.get_by_role('button', name='成片恢复默认').click()
+        form.get_by_role('button', name='保存素材路径').click()
+        expect(self.dialog('detail').locator('video')).to_have_attribute('src','/asset/cut')
+        self.assertEqual(self.posts, [('work-materials',dict(workId='one',platform='xhs',
+            paths=dict(old,video=''),expectedPaths=old)) for old in (paths,dict(paths,cover='已更换.png'))])
 
     def test_help_cancel_and_escape_pop_one_level(self):
         self.visit('archive')

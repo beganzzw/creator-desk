@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { planPhaseChoices } from '../chrome-extension/publication-state.mjs'
 import { canSyncPublication, basePlatform } from '../content-key.mjs'
 import { platformStateChoices, useDesk, workPlatforms } from './shared'
+import { hasNonVideo } from './PlatformMaterial'
 import { Cancel, DialogHeader, FormError, Modal, useDialogSave } from './DialogParts'
 import { AccountSelect, Action } from './FormControls'
 import { receiptAccountChoices } from './account-options.mjs'
@@ -104,7 +105,7 @@ export function PlanDialog({ dialog, ...props }) {
   const works = [...catalog.works].sort(byRecent)
   const [workId, selectWork] = useState(workById(dialog.workId)?.id ?? works[0].id)
   const work = workById(workId)
-  const platforms = workPlatforms(work, catalog.platforms)
+  const platforms = workPlatforms(work, catalog.platforms, { includeStickers: !work || !hasNonVideo(work) })
   const [choice, selectPlatform] = useState(dialog.platformId)
   const platformId = platforms.find(item => item.id === choice)?.id ?? platforms.find(item => work?.channels[item.id])?.id ?? platforms[0]?.id ?? ''
   const channel = work?.channels[platformId] ?? {}

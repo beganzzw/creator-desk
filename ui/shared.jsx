@@ -1,16 +1,26 @@
 import React from 'react'
-import { basePlatform } from '../content-key.mjs'
+import { basePlatform, contentKind } from '../content-key.mjs'
+import { workCapabilities } from '../publish-material.mjs'
 import { materialKind, publishAction } from './PlatformMaterial'
 import { scheduleStore, scheduleCaption } from './publish-schedule.mjs'
-import { editionForPlatform as platformEdition } from '../work-editions.mjs'
-
-export const editionForPlatform = id => platformEdition(basePlatform(id))
 
 export const AdvancedBots = React.createContext(false)
 export const CatalogContext = React.createContext(null)
 
 export const isBasePlatform = ({ id }) => basePlatform(id) === id
-export const workPlatforms = (work, platforms) => platforms.filter(item => isBasePlatform(item) || work?.channels[item.id])
+export function workPlatforms(work, platforms, { includeStickers = false } = {}) {
+  if (!work) return platforms.filter(isBasePlatform)
+  const caps = workCapabilities(work)
+  return platforms.filter(item => {
+    if (work.channels?.[item.id]) return true
+    if (item.id === 'stickers') return caps.stickers || includeStickers
+    const kind = contentKind(item.id)
+    if (kind === 'video') return caps.video
+    if (kind === 'image_set') return caps.image_set
+    if (kind === 'article') return caps.article
+    return false
+  })
+}
 
 const platformShortNames = {
   douyin: '抖音', xhs: '小红书', channels: '视频号', wechat: '公众号', stickers: '微信表情',
@@ -284,16 +294,16 @@ export function StickerListingLink({ work, className = 'text-button' }) {
   return <a className={className} href={href} target="_blank" rel="noopener noreferrer">去上架</a>
 }
 
-export function WorkProgressTag({ work, edition }) {
+export function WorkProgressTag({ work }) {
   const { distributionEntries } = useDesk()
-  const entries = distributionEntries(work).filter(({ id }) => !edition || editionForPlatform(id) === edition)
+  const entries = distributionEntries(work)
   if (entries.length && entries.every(entry => entry.schedule)) {
     const labels = new Set(entries.map(entry => entry.schedule.label))
     return <span className="work-progress todo">{labels.size === 1 ? entries[0].schedule.label : '定时发布'}</span>
   }
   if (entries.length === 1 && entries[0].id === 'stickers' && entries[0].channel.status === 'approved') return <span className="work-progress todo">待上架</span>
   if (entries.length && entries.every(({ channel }) => channel.status === 'queued' || channel.status === 'review')) return <span className="work-progress">已提交</span>
-  if (edition && !entries.length) return <span className="work-progress">未关联平台</span>
+  if (!entries.length) return <span className="work-progress">未关联平台</span>
   const done = entries.filter(({ channel }) => live.has(channel.status)).length
   const hasTodo = entries.some(({ channel }) => !publishBlocked.has(channel.status))
   const tone = entries.length && done === entries.length ? 'done' : hasTodo ? 'todo' : ''
@@ -331,7 +341,7 @@ export function WorkChannelPills({ work, entries: filtered }) {
 
     const action = ready
       ? publishAction(work, id)
-      : { 'data-work': work.id, 'data-edition': editionForPlatform(id), ...(progress.detailed ? { 'data-tab': 'records' } : {}) }
+      : { 'data-work': work.id, 'data-channel': id, ...(progress.detailed ? { 'data-tab': 'records' } : {}) }
 
     const headState = progress.detailed
       ? (!ready && state && !progress.labels.includes(state) ? state : '')

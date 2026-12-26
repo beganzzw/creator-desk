@@ -1,7 +1,11 @@
+import { titleLimit, titleLength } from './title-limits.js'
 import { editorSite } from './manual.js'
 import { adaptable, allowCreatorPage, hasCreatorPermission } from './creator-page.js'
 import { readPlatformResult, managerRows, studioRows, studioResult } from './read-result.js'
 import { fillExtraFields } from './extra-fields.js'
+
+export const supportsWechatHome = (platform, type = 'video') =>
+  platform === 'wechat' && ['video', 'image_set', 'article'].includes(type)
 
 const byId = id => document.getElementById(id)
 const receipt = byId('receipt-form')
@@ -11,6 +15,9 @@ const account = () => receipt.elements.account.value
 
 export function publishingTools({ context, feedback, setStep, updateReceipt }) {
   let version = 0, preferenceKey = '', preferenceLoad, dirty = false, reading = false, detected = null
+  const matchTitle = byId('match-title')
+  const matchLabel = byId('match-title-label')
+  const matchValue = () => matchLabel.hidden ? '' : matchTitle.value.trim()
   const touched = new Set()
   let evidence = null
   const scope = () => {
@@ -126,6 +133,20 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
     dirty = true
     version++
   }
+  // Editing a lookup must invalidate in-flight reads and any previously populated receipt.
+  matchTitle.addEventListener('input', () => {
+    version++
+    dirty = true
+    if (detected) {
+      for (const k of ['status','submittedAt','url','reportedWorkId','scheduledAt']) {
+        if (!touched.has(k)) receipt.elements[k].value = ''
+      }
+      evidence = detected = null
+    }
+    byId('read-result').textContent = matchValue() ? '重新匹配' : '重新读取平台结果'
+    feedback('read-feedback','')
+    updateReceipt()
+  })
   receipt.addEventListener('input', edited)
   receipt.addEventListener('change', edited)
   function reset() {
@@ -142,6 +163,9 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
     feedback('extra-feedback','')
     feedback('read-feedback','')
     byId('receipt').querySelector('details').open = false
+    matchTitle.value = ''
+    matchLabel.hidden = true
+    byId('read-result').textContent = '重新读取平台结果'
     byId('read-result').hidden = !context().task?.startedAt || !['wechat','xhs','channels','douyin','bilibili','youtube','zhihu','kuaishou'].includes(context().draft?.platform.id)
   }
   async function read(explicit) {
@@ -157,48 +181,54 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
     const button = byId('read-result')
     reading = button.disabled = true
     try {
-      if (explicit) evidence = null
+      const actual = explicit ? matchValue() : ''
+      const limit = titleLimit(task.platform)
+      if (explicit) { evidence = null; updateReceipt() }
+      if (actual && ((limit && titleLength(actual)>limit) || titleLength(actual)>256)) throw Error(`平台实际标题超过 ${limit || 256} 字`)
+      const lookupTitle = actual || draft.channel?.platformTitle || draft.materials.title
       const site = editorSite(draft)
       const kind = draft.contentType || 'video'
       if (site.id === 'zhihu' && kind === 'article') site.origin = 'https://www.zhihu.com'
       if (site.id === 'zhihu' && !['article','video'].includes(kind) || site.id === 'kuaishou' && kind !== 'video') throw Error(`${site.name}暂不支持读取此作品类型。`)
       if (explicit) await allowCreatorPage(site)
       else if (!await hasCreatorPermission(site)) return
-      const wxHome = explicit && site.id === 'wechat' && ['video','image_set'].includes(draft.contentType || 'video')
+      const wxHome = explicit && supportsWechatHome(site.id, kind)
       const bili = explicit && site.id === 'bilibili' && (draft.contentType || 'video') === 'video'
       const yt = site.id === 'youtube' && (draft.contentType || 'video') === 'video'
       const domestic = ['zhihu','kuaishou','douyin','channels'].includes(site.id)
-      const lookupToday = explicit && (wxHome || bili || yt || domestic) && !draft.scheduledAt
-      const lookupHistory = lookupToday && site.id === 'douyin' && !task.scheduledAt
-      const manager = explicit && (domestic || bili || yt || site.id === 'xhs' && kind === 'video')
+      const lookupToday = explicit && (wxHome || bili || yt || domestic || site.id === 'xhs') && !draft.scheduledAt
+      const wxArticle = wxHome && kind === 'article'
+      const lookupHistory = lookupToday && (site.id === 'douyin' || wxArticle) && !task.scheduledAt
+      const manager = explicit && (domestic || bili || yt || site.id === 'xhs' && ['video','image_set'].includes(kind))
       if (task.materialKey && draft.materialKey !== task.materialKey) throw Error('工作台备稿已变化，请从工作台重新打开这期作品，只读取结果。')
       if (manager) feedback('read-feedback','')
       const tabId = await resultTab(task, site, manager, valid)
       if (!valid()) return
-      const args = {origin:site.origin,platform:site.id,contentType:draft.contentType || 'video',title:draft.materials.title, body:draft.materials.body || '', topics:draft.materials.topics || '',
+      const args = {origin:site.origin,platform:site.id,contentType:draft.contentType || 'video',title:lookupTitle, body:draft.materials.body || '', topics:draft.materials.topics || '',
         account:account(),accounts:choices,scheduledAt:draft.scheduledAt || '',startedAt:task.startedAt}
       let result, documentId
       for (let i=0; ; i++) {
         const target=documentId ? {tabId,documentIds:[documentId]} : {tabId}
         let projections = null
-        if (domestic && site.id !== 'zhihu') {
-          let projection
-          try {
-            [projection] = await chrome.scripting.executeScript({target,world:'MAIN',func:managerRows})
-          } catch (error) {
-            // A newly opened manager can briefly have an uncommitted main frame.
-            if (!manager || documentId || i >= 3 || !/Frame with ID 0 is showing error page/.test(error.message)) throw error
-            await new Promise(resolve => setTimeout(resolve,400))
-            const tab = await chrome.tabs.get(tabId)
-            if (!valid() || !tab.active || tab.windowId !== task.windowId || new URL(tab.url).origin !== site.origin) throw error
-            continue
+        let frame
+        try {
+          if (domestic && site.id !== 'zhihu') {
+            const [projection] = await chrome.scripting.executeScript({target,world:'MAIN',func:managerRows})
+            if (!valid() || !projection?.documentId) return
+            target.documentIds = [projection.documentId]
+            projections = projection.result
           }
-          if (!valid() || !projection?.documentId) return
-          target.documentIds = [projection.documentId]
-          projections = projection.result
+          const frames = await chrome.scripting.executeScript(yt ? {target,world:'MAIN',func:studioRows} :
+            {target,func:readPlatformResult,args:[{...args, explain:explicit, lookupToday, lookupHistory, projections}]})
+          frame = frames[0]
+        } catch (error) {
+          // Only retry an uncommitted initial manager frame, never a pinned document.
+          if (!manager || target.documentIds || i >= 3 || !/Frame with ID 0 is showing error page/.test(error.message)) throw error
+          await new Promise(resolve => setTimeout(resolve,400))
+          const tab = await chrome.tabs.get(tabId)
+          if (!valid() || !tab.active || tab.windowId !== task.windowId || new URL(tab.url).origin !== site.origin) throw error
+          continue
         }
-        const [frame] = await chrome.scripting.executeScript(yt ? {target,world:'MAIN',func:studioRows} :
-          {target,func:readPlatformResult,args:[{...args, explain:explicit, lookupToday, lookupHistory, projections}]})
         if (!valid()) return
         result = frame?.result
         documentId = frame?.documentId
@@ -212,7 +242,7 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
           result=studioResult(result,{...args,lookupToday},url.pathname)
           if (!explicit || result || i>=35) break
         }
-        if (!yt && (!manager || result?.status || bili && result?.reason || i >= 8)) break
+        if (!yt && (!manager || result?.status || (bili || site.id === 'zhihu' && kind === 'video' && !result?.reason?.includes('管理页未找到')) && result?.reason || i >= 8)) break
         await new Promise(resolve => setTimeout(resolve,400))
         if (!valid()) return
       }
@@ -223,6 +253,7 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
       if (bili && !result) throw Error('B站视频管理页未找到可核对的稿件。')
       if (manager && !result) throw Error('未确认笔记的状态、类型、时间或作品 ID，请核对笔记管理。')
       if (!result || !choices.includes(result.account) || (account() && account() !== result.account)) throw Error('未找到账号、标题和时间一致的唯一结果，可手动登记。')
+      if ((actual || site.id === 'xhs') && [draft.channel?.platformWorkId,draft.channel?.reportedWorkId,draft.channel?.publicationSync?.id].some(id=>id && id!==result.platformWorkId)) throw Error('作品 ID 与原登记不一致。')
       if (['failed','draft'].includes(result.status)) {
         feedback('read-feedback', result.status === 'failed' ? '平台显示发布失败' : '平台仅保存了草稿', 'error')
         return
@@ -239,30 +270,43 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
       }
       if (!booked) {
         const time = Date.parse(result.submittedAt+':00+08:00')
-        const sameDay = lookupToday && (domestic ? !!result.platformWorkId : (yt ? /^[\w-]{11}$/ : bili ? /^BV[\da-zA-Z]{10}$/ : /^\d+:\d+$/).test(result.platformWorkId)) &&
+        const sameDay = lookupToday && (domestic ? !!result.platformWorkId : (site.id === 'xhs' ? /^[a-f\d]{24}$/i : yt ? /^[\w-]{11}$/ : bili ? /^BV[\da-zA-Z]{10}$/ : /^\d+:\d+$/).test(result.platformWorkId)) &&
           result.submittedAt.slice(0,10) === new Date(Date.now()+28800000).toISOString().slice(0,10)
         const historical = lookupHistory && result.historical === true && result.status === 'published' &&
-          /^[1-9]\d{15,19}$/.test(result.platformWorkId) && !result.scheduledAt &&
-          result.url === `https://www.douyin.com/${kind === 'video' ? 'video' : 'note'}/${result.platformWorkId}`
+          (wxArticle ? /^[1-9]\d{0,19}:[1-9]\d{0,2}$/.test(result.platformWorkId) &&
+            result.url?.startsWith(`${site.origin}/s/`) && /^[\w-]{1,128}$/.test(result.url.slice(site.origin.length+3)) :
+            /^[1-9]\d{15,19}$/.test(result.platformWorkId) && result.url === `https://www.douyin.com/${kind === 'video' ? 'video' : 'note'}/${result.platformWorkId}`)
+        if (wxArticle && (draft.channel?.url && draft.channel.url !== result.url ||
+            [draft.channel?.platformWorkId,draft.channel?.reportedWorkId].some(id=>id && id!==result.platformWorkId))) throw Error('公众号文章与原登记链接或作品 ID 不一致。')
         if (historical && [draft.channel?.platformWorkId,draft.channel?.reportedWorkId].some(id => id && id !== result.platformWorkId)) throw Error('历史作品 ID 与原登记不一致。')
         if (!Number.isFinite(time) || (!sameDay && !historical && time < Math.floor(task.startedAt/60000)*60000) || time > Date.now() || (args.scheduledAt && result.submittedAt < args.scheduledAt)) throw Error('平台时间不在本次发布范围内。')
       }
+      if (site.id === 'zhihu' && kind === 'video' && [draft.channel?.platformWorkId,draft.channel?.reportedWorkId].some(id=>id && id!==result.platformWorkId)) throw Error('知乎视频 ID 与原登记不一致。')
       const values = {status:result.status, submittedAt:booked ? '' : result.submittedAt, url:booked ? '' : result.url || '', reportedWorkId:result.platformWorkId || ''}
       if (detected && (detected.platformWorkId !== result.platformWorkId || detected.account !== result.account || detected.scheduledAt !== result.scheduledAt)) throw Error('平台作品、账号或预约时间已变化，请核对原发布记录。')
       if (Object.entries(values).some(([k,v]) => (touched.has(k) || !detected && receipt.elements[k].value) && receipt.elements[k].value !== v)) throw Error('读取结果与手填内容不同，已保留手填内容。')
       receipt.elements.account.value = result.account
       for (const [k,v] of Object.entries(values)) receipt.elements[k].value = v
       if (result.reviewing) result.reviewStatus = 'reviewing'
+      if (actual) result.matchedTitle = actual
+      else if (draft.originalTitle != null && draft.originalTitle !== lookupTitle) result.matchedTitle = lookupTitle
       evidence = detected = result
+      if (wxHome) {
+        if (byId('feedback').textContent === '无法确认公众号新建编辑器类型') feedback('feedback', '')
+        feedback('receipt-feedback', '')
+      }
       dirty = touched.size > 0
       updateReceipt()
       preferences()
       byId('receipt').querySelector('details').open = true
       const review = {reviewing:'审核中',approved:'审核通过'}[result.reviewStatus]
       const state = booked ? '定时发布' : result.status === 'published' ? '已发布' : '已提交'
-      feedback('read-feedback',[site.name,result.historical && '历史作品',result.platformTitle,result.uploadStatus === 'uploaded' && '已上传',review,`${state} ${(result.scheduledAt || result.submittedAt).replace('T',' ')}`].filter(Boolean).join(' · '))
+      feedback('read-feedback',[site.name,result.historical && '历史作品',result.platformTitle || result.matchedTitle,result.uploadStatus === 'uploaded' && '已上传',review,`${state} ${(result.scheduledAt || result.submittedAt).replace('T',' ')}`].filter(Boolean).join(' · '))
     } catch (error) {
-      if (explicit && valid()) feedback('read-feedback', error.message, 'error')
+      if (explicit && valid()) {
+        matchLabel.hidden = false
+        feedback('read-feedback', error.message, 'error')
+      }
     } finally { reading = button.disabled = false }
   }
   byId('read-result').onclick = () => read(true)
@@ -278,5 +322,5 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
     }
     preferences()
   }
-  return { supplement, preferences, reset, accountChanged, rememberEditor, get evidence() { return evidence }, get detected() { return detected } }
+  return { supplement, preferences, reset, accountChanged, rememberEditor, get matchPending() { return !!matchValue() && evidence?.matchedTitle !== matchValue() }, get evidence() { return evidence }, get detected() { return detected } }
 }

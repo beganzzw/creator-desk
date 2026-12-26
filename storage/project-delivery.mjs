@@ -6,7 +6,7 @@ import { isAbsolute, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import sharp from 'sharp'
 import { copyForPlatform, publishMaterial } from '../publish-material.mjs'
-import { editionForPlatform } from '../work-editions.mjs'
+import { basePlatform } from '../content-key.mjs'
 
 const run = promisify(execFile)
 const check = (ok, message) => { if (!ok) throw new Error(message) }
@@ -107,7 +107,7 @@ export async function verifyDelivery({ root, row, catalog }) {
       inspect(name, true)
       return name
     }
-    // Include assets registered during catalog construction and raw edition paths
+    // Include assets registered during catalog construction and raw platform override paths
     // even when a missing file prevented registration of its /asset/ link.
     for (const path of new Set(assets.values())) reference(path, '工作台素材')
     const media = new Map()
@@ -166,15 +166,15 @@ export async function verifyDelivery({ root, row, catalog }) {
         check(work.cover == null && record?.video === video && /^[a-f0-9]{64}$/.test(record.sha256) &&
           text(record.url) && channel?.status === 'published' && channel.url === record.url &&
           Object.keys(work.channels).length === 1 && !work.covers?.length && !channel.cover && !channel.covers?.length &&
-          !Object.values(work.editions ?? {}).some(e => e.cover || e.covers?.length || e.paths?.cover) &&
+          !Object.values(work.platformMaterials ?? {}).some(m => m.cover || m.covers?.length || m.paths?.cover) &&
           !inspect(local(`${row.relativePath}/封面`), true), `${label} 缺少封面，未核实该交付版本无需独立封面`)
         media.get(video).hashes.add(record.sha256)
       }
       const channels = Object.entries(work.channels ?? {})
       check(channels.length, `${label} 缺少渠道状态`)
-      for (const [edition, record] of Object.entries(work.editions ?? {})) {
+      for (const [platform, record] of Object.entries(work.platformMaterials ?? {})) {
         for (const [field, path] of Object.entries(record.paths ?? {})) {
-          if (path) check(record[field] && key(reference(record[field], label)) === key(reference(path, label)), `${label} ${edition} 版本素材无效 ${field}`)
+          if (path) check(record[field] && key(reference(record[field], label)) === key(reference(path, label)), `${label} ${platform} 平台素材无效 ${field}`)
         }
       }
       for (const [platform, channel] of channels) {
@@ -186,13 +186,13 @@ export async function verifyDelivery({ root, row, catalog }) {
           check(text(channel.title) && text(channel.body), `${where} 图文标题或正文缺失`)
           check(Array.isArray(channel.images) && (channel.contentType === 'article' || channel.images.length), `${where} 图文图片缺失`)
         }
-        const edition = work.editions?.[editionForPlatform(platform)]
+        const override = work.platformMaterials?.[basePlatform(platform)]
         let draft = channel
-        if (!written && (edition?.copy || (!text(channel.copyText) && !text(channel.body)))) {
-          const copy = edition?.copy ?? channel.copyFile ?? work.copy
+        if (!written && (override?.copy || (!text(channel.copyText) && !text(channel.body)))) {
+          const copy = override?.copy ?? channel.copyFile ?? work.copy
           check(copy, `${where} 文案缺失`)
           const source = readFileSync(absolute(reference(copy, where)), 'utf8')
-          const shared = !edition?.copy && !channel.copyFile && channels.some(([, other]) => other?.copyFile?.href && other.copyFile.href === copy.href)
+          const shared = !override?.copy && !channel.copyFile && channels.some(([, other]) => other?.copyFile?.href && other.copyFile.href === copy.href)
           draft = { ...channel, body: '', copyText: copyForPlatform(source, platform, shared) }
         }
         const { title, body } = publishMaterial(work, draft)

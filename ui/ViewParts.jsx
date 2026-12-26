@@ -10,6 +10,52 @@ export function PageHead({ title, actions }) {
   </header>
 }
 
+const useIsoLayoutEffect = typeof window !== 'undefined' ? React.useLayoutEffect : React.useEffect
+
+export function SegmentedControl({ label, options, value, onChange, className = '' }) {
+  const railRef = React.useRef(null)
+  const itemRefs = React.useRef(new Map())
+  const [thumb, setThumb] = React.useState(null)
+  const [animated, setAnimated] = React.useState(false)
+
+  const measure = React.useCallback(() => {
+    const rail = railRef.current
+    const active = itemRefs.current.get(value)
+    if (!rail || !active) return
+    const railBox = rail.getBoundingClientRect()
+    const itemBox = active.getBoundingClientRect()
+    if (!itemBox.width) return
+    const left = itemBox.left - railBox.left
+    const top = itemBox.top - railBox.top
+    setThumb(prev => prev && Math.abs(prev.left - left) < .5 && Math.abs(prev.top - top) < .5 &&
+      Math.abs(prev.width - itemBox.width) < .5 && Math.abs(prev.height - itemBox.height) < .5
+      ? prev : { left, top, width: itemBox.width, height: itemBox.height })
+  }, [value])
+
+  useIsoLayoutEffect(() => {
+    measure()
+    const rail = railRef.current
+    if (!rail || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(rail)
+    return () => observer.disconnect()
+  }, [measure, options.length])
+
+  React.useEffect(() => {
+    if (!thumb || animated) return
+    const frame = requestAnimationFrame(() => setAnimated(true))
+    return () => cancelAnimationFrame(frame)
+  }, [thumb, animated])
+
+  return <div ref={railRef} className={`seg-control ${className}`.trim()} role="group" aria-label={label}
+    data-ready={thumb ? 'true' : undefined} data-animated={animated ? 'true' : undefined}>
+    {thumb && <span className="seg-thumb" aria-hidden="true"
+      style={{ width: thumb.width, height: thumb.height, transform: `translate3d(${thumb.left}px, ${thumb.top}px, 0)` }} />}
+    {options.map(([id, text]) => <Action key={id} ref={node => { if (node) itemRefs.current.set(id, node); else itemRefs.current.delete(id) }}
+      className={`seg-btn${value === id ? ' on' : ''}`} aria-pressed={value === id} onClick={() => onChange(id)}>{text}</Action>)}
+  </div>
+}
+
 export function Kpi({ label, value, children }) {
   return <div className="kpi-card">
     <span className="kpi-label">{label}</span>

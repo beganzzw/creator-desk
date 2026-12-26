@@ -318,8 +318,16 @@ export async function readDomesticFollowers(page, { platform, account }) {
             !Number.isSafeInteger(row.date) || row.date < 1e12 || row.date > Date.parse(capturedAt)) continue
         history.push({ date: new Date(row.date + 28800000).toISOString().slice(0, 10), total: row.count, source: source + 'fans_list' })
       }
-      return { capturedAt, total: data.fans_count, source: source + 'fans_count', history }
+      const series = rows => Array.isArray(rows) ? rows.slice(0,31).map(({date,count,set_count,set_date})=>({date,count,set_count,set_date})) : []
+      return { gains:series(data.rise_fans_list), losses:series(data.leave_fans_list), capturedAt, total: data.fans_count, source: source + 'fans_count', history }
     }, entry)
+    if (observation?.gains) {
+      const {pairDays,dailyChanges}=await import('./traffic-fan-changes.mjs')
+      const changes=dailyChanges(platform,account,'小红书 · 粉丝分析 · 新增粉丝 / 流失粉丝',observation.capturedAt,pairDays(observation.gains,observation.losses))
+      delete observation.gains
+      delete observation.losses
+      if (changes.length) observation.changes=changes
+    }
     const last = await checked(page, ctx, readApi, ctx)
     if (last.id !== identity.id || last.name !== account) fail('account_changed')
   }

@@ -24,7 +24,26 @@ function coverage(gain, accounts, name) {
 function changeText(row) {
   return row ? `${row.start.date.slice(0,4) === row.end.date.slice(0,4) ? row.start.date.slice(5) : row.start.date} 至 ${row.end.date.slice(5)} · ${net(row.value, row.approximate)}` : '无可比快照'
 }
-const swatch = p => ({ backgroundColor: `var(--p-${p}, #737795)` })
+const brandColors = {
+  douyin: '#3f424a',
+  xhs: '#ff4d67',
+  bilibili: '#2cb7f5',
+  wechat: '#2bc06b',
+  channels: '#f59e0b',
+  youtube: '#ef4444',
+  zhihu: '#3b82f6',
+  kuaishou: '#fb923c',
+}
+const swatch = p => ({ backgroundColor: brandColors[p] ?? `var(--p-${p}, #737795)` })
+
+function chartCeiling(raw) {
+  if (raw <= 0) return 2
+  const half = raw / 2
+  const pow = 10 ** Math.floor(Math.log10(half))
+  const norm = half / pow
+  const step = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 3 ? 3 : norm <= 4 ? 4 : norm <= 5 ? 5 : norm <= 6 ? 6 : norm <= 8 ? 8 : 10
+  return Math.max(2, Math.round(step * pow * 2))
+}
 
 function formatClock(value, parseTime) {
   if (!value) return ''
@@ -52,7 +71,9 @@ function Trend({ report, name }) {
   const day = trend[active]
   const missing = trend.filter(d => !d.rows.length && !d.carried.rows.length).length
   const hasCarry = trend.some(d => d.carried.rows.length)
-  const max = Math.max(1, ...trend.map(d => (d.total ?? 0) + (d.carried.total ?? 0)))
+  const rawMax = Math.max(0, ...trend.map(d => (d.total ?? 0) + (d.carried.total ?? 0)))
+  const ceiling = chartCeiling(rawMax)
+  const platformOrder = [...latest.platforms].sort((a, b) => b.value - a.value || a.platform.localeCompare(b.platform))
   const text = day.rows.length ? `实采 ${fmt(day.total, day.approximate)} 人` : day.carried.rows.length ? `沿用 ${fmt(day.carried.total, day.carried.approximate)} 人` : '无快照'
   const carry = day.carried
   const scope = `${day.rows.length}/${accounts.length} 个账号有快照${carry.rows.length ? ` · 沿用 ${carry.rows.length} 个` : ''}`
@@ -70,29 +91,54 @@ function Trend({ report, name }) {
       {accounts.length > 0 && <button type="button" className="text-button" ref={trigger} aria-haspopup="dialog" onClick={() => setOpen(true)}>快照明细 ›</button>}
     </figcaption>
     {missing === trend.length ? <p className="fan-data">{trend[0].date.slice(5)} 至 {trend.at(-1).date.slice(5)} · 无快照</p> : <>
-      <div className="fan-bars" role="slider" tabIndex={0} aria-label="每日粉丝快照" aria-valuemin={1} aria-valuemax={trend.length} aria-valuenow={active + 1}
-        aria-valuetext={[day.date, text, scope, detail, retained && `沿用 ${retained}`].filter(Boolean).join('，')}
-        onPointerMove={e => { if (e.pointerType === 'mouse') preview(dateAt(e)) }} onPointerLeave={() => preview(null)}
-        onClick={e => { pick(dateAt(e)); preview(null) }} onKeyDown={e => {
-          const next = { ArrowRight: active + 1, ArrowUp: active + 1, ArrowLeft: active - 1, ArrowDown: active - 1, Home: 0, End: trend.length - 1 }[e.key]
-          if (next == null) return
-          e.preventDefault(); preview(null); pick(trend[Math.min(trend.length - 1, Math.max(0, next))].date)
-        }}>
-        {trend.map((d,i) => <span key={d.date} aria-hidden="true" data-active={active === i} className={!d.rows.length && !d.carried.rows.length ? 'missing' : ''}>
-          {latest.platforms.map(p => {
-            const value = d.platforms.find(group => group.platform === p.platform)?.value
-            return value > 0 ? <i key={p.platform} style={{ ...swatch(p.platform), height: `${100 * value / max}%` }} /> : null
-          })}
-          {d.carried.platforms.map(p => p.value > 0 && <i key={`carry-${p.platform}`} className="fan-carried"
-            style={{ ...swatch(p.platform), height: `${100 * p.value / max}%` }} />)}
-          {d.total === 0 && <i className="fan-zero" />}
-          {d.total == null && d.carried.total === 0 && <i className="fan-zero fan-carried" />}
-        </span>)}
+      <div className="fan-chart-frame">
+        <div className="fan-y-axis" aria-hidden="true">
+          <span>{fmt(ceiling)}</span>
+          <span>{fmt(ceiling / 2)}</span>
+          <span>0</span>
+        </div>
+        <div className="fan-plot-col">
+          <div className="fan-plot-stage">
+            <div className="fan-gridlines" aria-hidden="true"><i /><i /><i /></div>
+            <div className="fan-bars" role="slider" tabIndex={0} aria-label="每日粉丝快照" aria-valuemin={1} aria-valuemax={trend.length} aria-valuenow={active + 1}
+              aria-valuetext={[day.date, text, scope, detail, retained && `沿用 ${retained}`].filter(Boolean).join('，')}
+              onPointerMove={e => { if (e.pointerType === 'mouse') preview(dateAt(e)) }} onPointerLeave={() => preview(null)}
+              onClick={e => { pick(dateAt(e)); preview(null) }} onKeyDown={e => {
+                const next = { ArrowRight: active + 1, ArrowUp: active + 1, ArrowLeft: active - 1, ArrowDown: active - 1, Home: 0, End: trend.length - 1 }[e.key]
+                if (next == null) return
+                e.preventDefault(); preview(null); pick(trend[Math.min(trend.length - 1, Math.max(0, next))].date)
+              }}>
+              {trend.map((d, i) => {
+                const totalVal = (d.total ?? 0) + (d.carried.total ?? 0)
+                const pct = totalVal > 0 ? Math.min(100, Math.max(3.5, 100 * totalVal / ceiling)) : 0
+                const isEmpty = !d.rows.length && !d.carried.rows.length
+                const realSegs = platformOrder.flatMap(p => {
+                  const value = d.platforms.find(group => group.platform === p.platform)?.value
+                  return value > 0 ? [{ platform: p.platform, value }] : []
+                })
+                const carrySegs = platformOrder.flatMap(p => {
+                  const value = d.carried.platforms.find(group => group.platform === p.platform)?.value
+                  return value > 0 ? [{ platform: p.platform, value }] : []
+                })
+                return <span key={d.date} aria-hidden="true" data-active={active === i} className={isEmpty ? 'missing' : undefined}>
+                  {totalVal > 0 && <span className="fan-col" style={{ height: `${pct}%` }}>
+                    {realSegs.map(seg => <i key={seg.platform} style={{ ...swatch(seg.platform), flexGrow: seg.value }} />)}
+                    {carrySegs.map(seg => <i key={`carry-${seg.platform}`} className="fan-carried" style={{ ...swatch(seg.platform), flexGrow: seg.value }} />)}
+                  </span>}
+                  {d.total === 0 && <i className="fan-zero" />}
+                  {d.total == null && d.carried.total === 0 && <i className="fan-zero fan-carried" />}
+                </span>
+              })}
+            </div>
+          </div>
+          <div className="fan-axis">{[0, 7, 14, 21, 29].map(i => <span key={i}>{trend[i].date.slice(5)}</span>)}</div>
+        </div>
       </div>
-      <div className="fan-axis">{[0, 7, 14, 21, 29].map(i => <span key={i}>{trend[i].date.slice(5)}</span>)}</div>
-      <div className="fan-readout"><time dateTime={day.date}>{day.date.slice(5)}</time><strong>{text}</strong><span>{scope}</span></div>
-      <div className="fan-breakdown">{groups.map(p => <span key={p.platform}><i style={swatch(p.platform)} />{name(p.platform)} <b>{fmt(p.value,p.approximate)}</b></span>)}</div>
-      {retained && <div className="fan-retained">沿用 {retained}</div>}
+      <div className="fan-footer">
+        <div className="fan-readout"><time dateTime={day.date}>{day.date.slice(5)}</time><strong>{text}</strong><span>{scope}</span></div>
+        {groups.length > 0 && <div className="fan-breakdown">{groups.map(p => <span key={p.platform}><i style={swatch(p.platform)} />{name(p.platform)} <b>{fmt(p.value,p.approximate)}</b></span>)}</div>}
+        {retained && <div className="fan-retained">沿用 {retained}</div>}
+      </div>
     </>}
     {open && <Modal id="fan-history" titleId="fan-history-title" className="dialog-md" setDialog={() => setOpen(false)} onCloseAutoFocus={e => { e.preventDefault(); trigger.current?.focus() }}>
       <DialogHeader id="fan-history" titleId="fan-history-title" title="粉丝快照明细">全部历史 · {accounts.length} 个账号 · 北京时间</DialogHeader>

@@ -56,6 +56,23 @@ test('当前稿不当作线上版本；清单隐藏目录，正文按码点分�
  await assert.rejects(query('get_copy',{...args,expectedKey:'old'},load),/变化/)
  assert.equal((await query('get_materials',args,fixture({...draft,channel:{}}))).registrationMatch,null)
 })
+test('未登记发布的专用素材可供读取，不计入发布记录和评论渠道',async()=>{
+ const target={workId:'one',platform:'douyin'}
+ const load=async path=>{
+   if(path==='catalog')return {works:[{...work,platformMaterials:{douyin:{paths:{video:secret}}}}]}
+   assert.equal(path,'publish?workId=one&platform=douyin')
+   return {...draft,platform:{id:'douyin'},channel:{status:'pending'}}
+ }
+ const item=(await query('list_works',{workId:'one'},load)).items[0]
+ assert.deepEqual(item.materialPlatforms,['douyin'])
+ assert.equal(item.channels.includes('douyin'),false)
+ assert.equal((await query('list_plans',target,load)).total,0)
+ const manifest=await query('get_materials',target,load)
+ assert.equal(manifest.registeredKey,null)
+ assert.equal((await query('get_copy',{...target,expectedKey:manifest.currentKey},load)).draftTitle,'稿件')
+ await assert.rejects(query('list_comments',target,load),/不存在/)
+ assert.ok(!JSON.stringify([item,manifest]).includes(secret))
+})
 test('图文稿按已登记指纹比对，不用当前指纹自证；拒绝跨渠道和跨作品',async()=>{
  const article={...args,platform:'wechat__article'}
  const load=async path=>path==='catalog'?catalog:{...draft,contentType:'article',channel:{materialKey:'new',submittedMaterialKey:'old'}}

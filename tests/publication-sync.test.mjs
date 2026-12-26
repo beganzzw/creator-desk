@@ -163,3 +163,22 @@ test('视频号预约转发表换号须同账号、同分钟、唯一标题和�
  for(const patch of [{body:'另一个视频'},{title:'另一标题'},{at:'2026-02-01 09:58'},{status:'booked'},{id:'invalid'}])assert.throws(()=>reconcileWechat({...args,rows:[{...r,...patch}]}))
  for(const patch of [{duplicateTitle:true},{reserved:new Set([id])},{rows:[r,{...r,id:'other'}]}])assert.throws(()=>reconcileWechat({...args,...patch}))
 })
+test('视频号手动预约带预约期 export 编号且到点前未同步过时，发表换号也可按同分钟、唯一短标题和完整正文核对',()=>{
+ const title='AI怎么知道谁追谁',body='给“你追我”加上“其实”。看两颗星一起转，留意它们之间的夹角。',topics='#AI知识大赏 #旋转位置编码',at='2026-02-01 06:00'
+ const bookingId='export/'+'c'.repeat(50),id='export/'+'d'.repeat(50)
+ const p={platform:'channels',contentType:'video',source:'manual',verified:false,status:'booked',scheduledAt:at.replace(' ','T'),url:'',reportedWorkId:bookingId}
+ const r={id,title,body:`${body} ${topics}`,contentType:'video',status:'published',at,complete:false}
+ const args={plan:p,title,draft:{body,topics},rows:[r],now,reserved:new Set()}
+ const next=reconcileWechat(args)
+ assert.equal(next.status,'published');assert.equal(next.platformWorkId,id);assert.equal(next.publishedAt,at)
+ assert.equal(next.publicationSync.bookingId,bookingId);assert.equal(next.verified,true);assert.equal(next.source,'platform')
+ for(const patch of [{source:'platform'},{reportedWorkId:'short'},{verified:true},{platformWorkId:bookingId},{receiptEvidence:'prior'},{url:'https://weixin.qq.com/sph/abc'}]) {
+  assert.throws(()=>reconcileWechat({...args,plan:{...p,...patch}}))
+ }
+ for(const patch of [{body:'另一条正文'},{title:'另一标题'},{at:'2026-02-01 06:01'},{status:'booked'},{id:'invalid'}]) {
+  assert.throws(()=>reconcileWechat({...args,rows:[{...r,...patch}]}))
+ }
+ for(const patch of [{duplicateTitle:true},{reserved:new Set([bookingId])},{reserved:new Set([id])},{rows:[r,{...r,id:'export/'+'e'.repeat(50)}]},{rows:[r,{id:bookingId,contentType:'video',status:'booked',at:'2026-02-02 06:00',title:'另一标题',body:'另一正文'}]}]) {
+  assert.throws(()=>reconcileWechat({...args,...patch}))
+ }
+})

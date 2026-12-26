@@ -17,7 +17,7 @@ export function wechatChannel(work, saved) {
   return video
 }
 
-export function imageDetails({ work, channel, platform, edition, assets, saved, blocked, resolveFile }) {
+export function imageDetails({ work, channel, platform, assets, saved, blocked, resolveFile }) {
   const contentType = platform.contentType ?? channel.contentType ?? imageType
   const article = contentType === 'article'
   const frozen = saved?.imageSet
@@ -33,7 +33,7 @@ export function imageDetails({ work, channel, platform, edition, assets, saved, 
   })
   const materialError = [...new Set(issues)].join(' ')
   const materials = { title: source.title ?? '', body: source.body ?? '', topics: '', sourceText: '' }
-  return { work: { id:work.id, title:work.title, series:work.series }, edition, platform, contentType,
+  return { work: { id:work.id, title:work.title, series:work.series }, platform, contentType,
     channel: { ...channel, contentType, ...materials, images: source.images ?? [], copyText:source.copyText ?? '' },
     materialKey: channel.contentType === contentType ? channel.materialKey : '', materialError, blocked:blocked || materialError,
     materials, images, assets: materialError ? [] : images, draft:null }

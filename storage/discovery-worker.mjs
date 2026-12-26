@@ -253,6 +253,10 @@ for (const row of rows) {
       if (refs.some(path => path === cache || path.startsWith(cache + '/'))) row.reason ||= row.cacheKind==='webpack' ? '编译缓存被工作台媒体引用' : '时间轴缓存被工作台媒体引用'
       progress(`正在校验 ${row.relativePath}`)
       await verifyFlow({ root, row, versions, asset, files, bindings })
+      if (!layout && row.cacheKind !== 'webpack' && versions.length === 1) {
+        const verified = removalLayout(row, builds.get(row), entries, all, true)
+        if (verified) row.removal = verified
+      }
     }
   } catch (error) { row.reason ||= error.message }
   if (!row.supported) row.reason = '未适配' + (row.reason ? `，${row.reason}` : '')

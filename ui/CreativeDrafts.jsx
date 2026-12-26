@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { Action, FormError, SelectControl } from './FormControls'
+import { DraftListSkeleton, InlineSkeleton } from './LoadingSkeleton'
 import { PageHead } from './ViewParts'
 import { ModelPreferences } from './WorkSessions'
 import { AdvancedBots, useDesk } from './shared'
@@ -105,7 +106,7 @@ export default function CreativeDrafts({ workId, request, initialId = '' }) {
       <Action className="btn btn-soft btn-sm" disabled={loading || saving} onClick={() => refresh()}>刷新草稿</Action>
     </div>
     <FormError message={error} />
-    {loading ? <p role="status">正在读取草稿…</p> : !draft ? !error && <p className="edition-empty">暂无 AI 草稿</p> : <>
+    {loading ? <InlineSkeleton label="正在读取草稿…" rows={4} /> : !draft ? !error && <p className="section-empty">暂无 AI 草稿</p> : <>
       <div className="work-review-collection">
         <span role="status">创作交接：{adopted ? `已采用 V${adopted.version}` : '未采用'}</span>
         <Action className="btn btn-soft btn-sm" disabled={saving} onClick={decide}>
@@ -157,7 +158,8 @@ export function DraftBoard({ catalog, request, toggleAdvanced, dialogOpen, runni
       <Action className="btn btn-soft btn-sm" onClick={reloadList}>刷新草稿</Action>
     </div>
     <FormError message={error} />
-    {!error && !visible?.length && <p className="empty-state">{!rows ? '正在读取草稿…' : rows.length ? '暂无匹配的草稿' : '暂无 AI 草稿'}</p>}
+    {!error && !rows && <DraftListSkeleton />}
+    {!error && rows && !visible?.length && <p className="empty-state">{rows.length ? '暂无匹配的草稿' : '暂无 AI 草稿'}</p>}
     {!!visible?.length && <ul className="draft-list">{visible.map(r => {
       const work = works.get(r.workId)
       const open = { 'data-work': r.workId, 'data-tab': 'drafts', 'aria-haspopup': 'dialog' }

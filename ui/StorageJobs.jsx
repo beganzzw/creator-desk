@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Action } from './FormControls'
+import { InlineSkeleton } from './LoadingSkeleton'
 import { Modal, DialogHeader, Cancel } from './DialogParts'
 import { size } from './WorkStorage'
 
@@ -54,7 +55,7 @@ function Manifest({ request, jobId, projectId }) {
   return <details className="storage-manifest" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>文件清单{files && `（${files.length}）`}</summary>
     {open && (error ? <p className="form-error" role="alert">{error} <Action onClick={() => retry(attempt + 1)}>重试</Action></p>
-      : !files ? <p role="status">正在读取清单…</p> : !files.length ? <p>无文件记录</p>
+      : !files ? <InlineSkeleton label="正在读取清单…" rows={3} compact /> : !files.length ? <p>无文件记录</p>
         : <pre tabIndex={0}>{files.map(file => `${fileStates[file.status]}　${file.name}　${size(file.bytes)}`).join('\n')}</pre>)}
   </details>
 }

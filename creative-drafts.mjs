@@ -67,7 +67,7 @@ export function createCreativeDrafts({db,catalog,publishDetails,transaction,acti
     if(!plain(workId,200)) return issue('请选择作品。')
     const scan=catalog(),work=scan.data.works.find(w=>w.id===workId)
     if(!work) return issue('未找到对应作品。',404)
-    const valid=p=>plain(p,64) && p!=='stickers' && Object.hasOwn(work.channels,p)
+    const valid=p=>plain(p,64) && p!=='stickers' && (Object.hasOwn(work.channels,p) || Object.hasOwn(work.platformMaterials??{},p))
     const get=p=>{
       const d=publishDetails(workId,p,scan)
       if(d?.images && imageFilesProblem(d)) return null

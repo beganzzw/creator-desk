@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { closeSync, fstatSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { inspectMaterial } from './work-edition-assets.mjs'
+import { inspectMaterial } from './material-files.mjs'
 import { scanWechatImages } from './wechat-images.mjs'
 import { wechatImageCopy } from './publish-material.mjs'
 

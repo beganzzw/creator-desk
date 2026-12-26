@@ -32,14 +32,15 @@ import { app, checkStorage, controlFingerprint, controlPath, database, port } fr
 import next from 'next'
 import { ensureFrontend, frontendCache } from './scripts/prepare-release.mjs'
 import { pruneFrontendCache } from './scripts/frontend-cache.mjs'
-import { blockedPublish, liveStates, loadCatalog, publishingPages, root, states } from './catalog.mjs'
-import { copyForPlatform, publishMaterial } from './publish-material.mjs'
-import { editionForPlatform, editionLabels } from './work-editions.mjs'
+import { blockedPublish, liveStates, loadCatalog, platforms as catalogBasePlatforms, publishingPages, root, states } from './catalog.mjs'
+import { collectWorkCopySources, copyForPlatform, publishMaterial, recommendedCopySource, videoAssets, videoCopySources, workCapabilities } from './publish-material.mjs'
+import { emptyMaterialPaths, materialKinds, migratePlatformMaterials, normalizedMaterialPaths } from './platform-materials.mjs'
+import { titleLimit, titleLength } from './chrome-extension/title-limits.js'
 import { canonicalAccount } from './accounts.mjs'
 import { accountBindingPlatforms, browserSessionProblem, createAccountBindings, receiptIdentityProblem, validAccountBinding, validAccountIdentity } from './account-bindings.mjs'
 import { createBrowserProfile } from './browser-profile.mjs'
 import { readBrowserProfiles, readBrowserSession } from './browser-session.mjs'
-import { inspectMaterial, materialLabels, registerMaterial, contentHash } from './work-edition-assets.mjs'
+import { inspectMaterial, materialLabels, registerMaterial, contentHash } from './material-files.mjs'
 import { cleanupTaskSpaces, createAgentRunner, handOffTaskSpace, readYoutubeBotAccount } from './agent-runner.mjs'
 import { agentPiAvailable, listAgentModels } from './agent-models.mjs'
 import { prepareTaskInput } from './task-input.mjs'
@@ -93,11 +94,14 @@ db.exec(`
     payload TEXT NOT NULL,
     PRIMARY KEY (work_id, platform)
   );
-  CREATE TABLE IF NOT EXISTS work_editions (
-    work_id TEXT NOT NULL,
-    edition TEXT NOT NULL CHECK (edition IN ('domestic', 'overseas')),
-    paths TEXT NOT NULL,
-    PRIMARY KEY (work_id, edition)
+  CREATE TABLE IF NOT EXISTS publish_titles (
+    work_id TEXT NOT NULL, platform TEXT NOT NULL, title TEXT NOT NULL,
+    PRIMARY KEY (work_id, platform)
+  );
+  CREATE TABLE IF NOT EXISTS publish_copies (
+    work_id TEXT NOT NULL, platform TEXT NOT NULL, source_platform TEXT NOT NULL DEFAULT '',
+    body TEXT, topics TEXT,
+    PRIMARY KEY (work_id, platform)
   );
   CREATE TABLE IF NOT EXISTS agent_tasks (
     id TEXT PRIMARY KEY,
@@ -123,6 +127,8 @@ db.exec(`
   )
 `)
 migrateContentKeys(db)
+const materialPlatforms = new Map(catalogBasePlatforms.filter(p => p.id !== 'stickers').map(p => [p.id, p]))
+migratePlatformMaterials(db)
 const goals = createGoalStore(db)
 const handoffs = createBotHandoffs(db, transaction)
 const accountBindings = createAccountBindings(db, nowBeijing)
@@ -165,14 +171,21 @@ db.prepare('INSERT INTO agent_bots (id, name) VALUES (?, ?) ON CONFLICT(id) DO U
 const readPiBot = db.prepare('SELECT * FROM agent_bots WHERE id = ?')
 const saveBotBinding = db.prepare('UPDATE agent_bots SET binding_json = ? WHERE id = ?')
 let bindingBot = false
-const listEditions = db.prepare('SELECT work_id, edition, paths FROM work_editions')
-const saveEdition = db.prepare('INSERT INTO work_editions VALUES (?, ?, ?) ON CONFLICT(work_id, edition) DO UPDATE SET paths = excluded.paths')
-const getEdition = db.prepare('SELECT paths FROM work_editions WHERE work_id = ? AND edition = ?')
+const listPlatformMaterials = db.prepare('SELECT work_id, platform, paths FROM work_platform_materials')
+const savePlatformMaterial = db.prepare('INSERT INTO work_platform_materials VALUES (?, ?, ?) ON CONFLICT(work_id, platform) DO UPDATE SET paths = excluded.paths')
+const deletePlatformMaterial = db.prepare('DELETE FROM work_platform_materials WHERE work_id = ? AND platform = ?')
+const getPlatformMaterial = db.prepare('SELECT paths FROM work_platform_materials WHERE work_id = ? AND platform = ?')
 const listAccountAliases = db.prepare('SELECT platform, account, canonical FROM desk_accounts ORDER BY platform, canonical, account')
 const saveAccountAlias = db.prepare('INSERT INTO desk_accounts VALUES (?, ?, ?) ON CONFLICT(platform, account) DO UPDATE SET canonical = excluded.canonical')
 const removeAccountAlias = db.prepare('DELETE FROM desk_accounts WHERE platform = ? AND account = ?')
-const emptyMaterialPaths = { video: '', cover: '', copy: '' }
-const materialKinds = Object.keys(materialLabels)
+const listPublishTitles = db.prepare('SELECT * FROM publish_titles')
+const getPublishTitle = db.prepare('SELECT title FROM publish_titles WHERE work_id = ? AND platform = ?')
+const savePublishTitle = db.prepare('INSERT INTO publish_titles VALUES (?, ?, ?) ON CONFLICT(work_id, platform) DO UPDATE SET title = excluded.title')
+const clearPublishTitle = db.prepare('DELETE FROM publish_titles WHERE work_id = ? AND platform = ?')
+const listPublishCopies = db.prepare('SELECT * FROM publish_copies')
+const getPublishCopy = db.prepare('SELECT * FROM publish_copies WHERE work_id = ? AND platform = ?')
+const savePublishCopy = db.prepare('INSERT INTO publish_copies VALUES (?, ?, ?, ?, ?) ON CONFLICT(work_id, platform) DO UPDATE SET source_platform = excluded.source_platform, body = excluded.body, topics = excluded.topics')
+const clearPublishCopy = db.prepare('DELETE FROM publish_copies WHERE work_id = ? AND platform = ?')
 const listPlans = db.prepare('SELECT payload FROM plans')
 const savePlan = db.prepare('INSERT INTO plans VALUES (?, ?, ?) ON CONFLICT(work_id, platform) DO UPDATE SET payload = excluded.payload')
 const removePlan = db.prepare('DELETE FROM plans WHERE work_id = ? AND platform = ?')
@@ -235,7 +248,6 @@ let catalogAssets, messageTitles
 function catalog() {
   const scan = loadCatalog(listPlans.all().map(row => JSON.parse(row.payload)), listWorks.all(), stickerSync.applySources)
   const byId = new Map(scan.data.works.map(work => [work.id, work]))
-  scan.copyTexts = new Map()
   for (const work of byId.values()) {
     for (const [key, channel] of Object.entries(work.channels)) {
       if (!canSyncPublication(key)) continue
@@ -243,20 +255,110 @@ function catalog() {
       if (!phases.reviewStatus) delete channel.reviewStatus
       Object.assign(channel, phases)
     }
-    work.editions = Object.fromEntries(Object.keys(editionLabels).map(edition => [edition, {
-      video: null, cover: null, copy: null, paths: { ...emptyMaterialPaths },
-    }]))
+    work.platformMaterials = {}
   }
-  for (const row of listEditions.all()) {
-    const edition = byId.get(row.work_id)?.editions[row.edition]
-    if (!edition) continue
-    edition.paths = JSON.parse(row.paths)
+  for (const row of listPlatformMaterials.all()) {
+    const work = byId.get(row.work_id)
+    const info = materialPlatforms.get(row.platform)
+    if (!work || !info) continue
+    const paths = { ...emptyMaterialPaths, ...JSON.parse(row.paths) }
+    const record = { video: null, cover: null, copy: null, paths }
     for (const kind of materialKinds) {
-      const checked = inspectMaterial(workspace, edition.paths[kind], kind)
+      const checked = inspectMaterial(workspace, paths[kind], kind)
       if (!checked) continue
-      const link = registerMaterial(scan.assets, checked.path, kind, editionLabels[row.edition] + materialLabels[kind])
-      edition[kind] = link
-      if (kind === 'copy') scan.copyTexts.set(link.href, checked.text)
+      const link = registerMaterial(scan.assets, checked.path, kind, info.name + materialLabels[kind])
+      record[kind] = link
+      if (kind === 'copy') record.copyText = copyForPlatform(checked.text, row.platform)
+    }
+    work.platformMaterials[row.platform] = record
+    // A valid override fixes only its own missing delivery file. Keep unrelated errors blocking.
+    const channel = work.channels[row.platform]
+    if (channel?.assetErrorFields && channel.assetErrors?.length) {
+      for (const kind of materialKinds) {
+        if (!record[kind] || !channel.assetErrorFields[kind]) continue
+        channel.assetErrors = channel.assetErrors.filter(message => message !== channel.assetErrorFields[kind])
+        delete channel.assetErrorFields[kind]
+      }
+      if (!Object.keys(channel.assetErrorFields).length) delete channel.assetErrorFields
+    }
+  }
+  // Written tasks freeze the catalog key before imageDetails checks their snapshot.
+  scan.baseMaterialKeys = new Map()
+  scan.baseTitles = new Map()
+  scan.baseBodies = new Map()
+  for (const work of byId.values()) {
+    for (const [key, channel] of Object.entries(work.channels)) {
+      if (!isWritten(contentKind(key)) || !channel?.materialKey) continue
+      const k = JSON.stringify([work.id, key])
+      scan.baseMaterialKeys.set(k, channel.materialKey)
+      scan.baseTitles.set(k, channel.title ?? '')
+      scan.baseBodies.set(k, channel.body ?? '')
+    }
+  }
+  scan.publishTitles = new Map()
+  scan.publishCopies = new Map()
+  const addOverride = (work, platform, patch) => {
+    work.copyOverrides ??= {}
+    work.copyOverrides[platform] = { sourcePlatform: '', title: null, body: null, topics: null, ...work.copyOverrides[platform], ...patch }
+  }
+  for (const { work_id, platform, source_platform, body, topics } of listPublishCopies.all()) {
+    const work = byId.get(work_id)
+    if (!work) continue
+    const entry = { sourcePlatform: source_platform || '', body, topics }
+    scan.publishCopies.set(JSON.stringify([work_id, platform]), entry)
+    addOverride(work, platform, entry)
+  }
+  for (const { work_id, platform, title } of listPublishTitles.all()) {
+    const work = byId.get(work_id)
+    if (!work) continue
+    scan.publishTitles.set(JSON.stringify([work_id, platform]), title)
+    addOverride(work, platform, { title })
+    if (isWritten(contentKind(platform))) {
+      const channel = work.channels[platform]
+      if (!channel?.materialKey || channel.title === title) continue
+      channel.diskTitle ??= channel.title
+      channel.diskMaterialKey ??= channel.materialKey
+      channel.originalTitle = channel.title
+      channel.title = title
+      channel.materialKey = titledKey(channel.materialKey, platform, title)
+    }
+  }
+  for (const [keyStr, entry] of scan.publishCopies) {
+    const [work_id, platform] = JSON.parse(keyStr)
+    if (!isWritten(contentKind(platform))) continue
+    const work = byId.get(work_id)
+    const channel = work?.channels[platform]
+    if (!channel?.materialKey || channel.reusedFrom) continue
+    const baseKey = scan.baseMaterialKeys.get(keyStr) ?? channel.materialKey
+    const baseTitle = scan.baseTitles.get(keyStr) ?? channel.originalTitle ?? channel.title ?? ''
+    const baseBody = scan.baseBodies.get(keyStr) ?? channel.body ?? ''
+    const source = entry.sourcePlatform && entry.sourcePlatform !== platform ? work.channels[entry.sourcePlatform] : null
+    if (source && source.contentType === contentKind(platform) && !source.assetErrors?.length && source.materialKey) {
+      const srcKeyStr = JSON.stringify([work_id, entry.sourcePlatform])
+      const srcBaseKey = scan.baseMaterialKeys.get(srcKeyStr) ?? source.materialKey
+      const srcBaseTitle = scan.baseTitles.get(srcKeyStr) ?? source.originalTitle ?? source.title ?? ''
+      const srcBaseBody = scan.baseBodies.get(srcKeyStr) ?? source.body ?? ''
+      const nextTitle = scan.publishTitles.get(keyStr) || srcBaseTitle
+      const nextBody = entry.body != null ? entry.body : srcBaseBody
+      channel.diskTitle ??= baseTitle
+      channel.diskBody ??= baseBody
+      channel.diskMaterialKey ??= baseKey
+      channel.originalTitle = srcBaseTitle
+      channel.originalBody = srcBaseBody
+      channel.title = nextTitle
+      channel.body = nextBody
+      channel.materialKey = adaptedKey(srcBaseKey, platform, {
+        reusedFrom: entry.sourcePlatform, title: nextTitle, originalTitle: srcBaseTitle, body: nextBody, originalBody: srcBaseBody,
+      })
+    } else if (entry.body != null && entry.body !== baseBody) {
+      channel.diskTitle ??= baseTitle
+      channel.diskBody ??= baseBody
+      channel.diskMaterialKey ??= baseKey
+      channel.originalBody = baseBody
+      channel.body = entry.body
+      channel.materialKey = adaptedKey(baseKey, platform, {
+        title: channel.title, originalTitle: baseTitle, body: entry.body, originalBody: baseBody,
+      })
     }
   }
   messageTitles = new Map(scan.data.works.map(work=>[work.id,work.title]))
@@ -635,7 +737,7 @@ function catalogPayload() {
   for (const task of agentTasks) if (task.status==='failed') task.issueResolution=sessionHistory.resolution(task.id,task.updatedAt)
   const accountAliases = listAccountAliases.all()
   const reviewActiveCount = workReviews.active()
-  return { ...snap.data, publishConcurrency:publishLimit.get().concurrency, ...sessionHistory.snapshot(sessionInventory(agentTasks,snap)), reviewSessions:reviewSessions.all(), snapshots: trafficSync.mergeSnapshots(snap.data), followerSnapshots: trafficSync.followerSnapshots(), workspace, extensionDirectory: join(app, 'chrome-extension'), agentTasks, agentBots: [piBot(), { id: 'local-review', name: '复盘 Bot', workspace: 'review', builtIn: true, enabled: botEnabled('local-review'), profile: reviewBotProfile, status: reviewActiveCount ? 'running' : agentPiAvailable() ? 'ready' : 'unavailable', activeCount: reviewActiveCount }], handoffSummary: handoffs.summary(), runningSessions: runningSessions(), agentTaskStates, agentVersion: queueVersion(), accountAliases, accountRegistry: accountAliases.filter(row => row.account === row.canonical) }
+  return { ...snap.data, publishConcurrency:publishLimit.get().concurrency, ...sessionHistory.snapshot(sessionInventory(agentTasks,snap)), reviewSessions:reviewSessions.all(), snapshots: trafficSync.mergeSnapshots(snap.data), followerSnapshots: trafficSync.followerSnapshots(), followerChanges: trafficSync.followerChanges(), workspace, extensionDirectory: join(app, 'chrome-extension'), agentTasks, agentBots: [piBot(), { id: 'local-review', name: '复盘 Bot', workspace: 'review', builtIn: true, enabled: botEnabled('local-review'), profile: reviewBotProfile, status: reviewActiveCount ? 'running' : agentPiAvailable() ? 'ready' : 'unavailable', activeCount: reviewActiveCount }], handoffSummary: handoffs.summary(), runningSessions: runningSessions(), agentTaskStates, agentVersion: queueVersion(), accountAliases, accountRegistry: accountAliases.filter(row => row.account === row.canonical) }
 }
 
 function accountAliasMap(aliases = listAccountAliases.all()) {
@@ -695,6 +797,7 @@ function accountsPayload(snap = catalog()) {
   }
   for (const row of aliases) add(row.platform, row.account, '手动登记')
   for (const follower of trafficSync.followerSnapshots()) add(follower.platform, follower.account, '粉丝快照')
+  for (const change of trafficSync.followerChanges()) add(change.platform, change.account, '粉丝变化')
   for (const work of snap.data.works) {
     for (const [platform, channel] of Object.entries(work.channels ?? {})) {
       for (const value of [channel?.account, channel?.configuredAccount]) add(platform, value, '作品回执')
@@ -753,44 +856,185 @@ function snapPlatformIds() {
   return baselineCatalog().data.platforms.filter(platform => !platform.basePlatform).map(platform => platform.id)
 }
 
-function publishDetails(workId, platformId, preloaded, saved) {
-  const { assets, data, copyTexts } = preloaded ?? catalog()
+function titledKey(key, platform, title) {
+  return createHash('sha256').update(JSON.stringify(['publish-title', key, platform, title])).digest('hex')
+}
+
+function adaptedKey(baseKey, platform, { reusedFrom = '', title = '', originalTitle = '', body = '', originalBody = '', topics = '', originalTopics = '' } = {}) {
+  let key = baseKey
+  if (reusedFrom) key = createHash('sha256').update(JSON.stringify(['publish-reuse', key, platform, reusedFrom])).digest('hex')
+  if (title && title !== originalTitle) key = titledKey(key, platform, title)
+  if (body !== originalBody || topics !== originalTopics) {
+    key = createHash('sha256').update(JSON.stringify(['publish-copy', key, platform, body, topics])).digest('hex')
+  }
+  return key
+}
+
+function publishDetails(workId, platformId, preloaded, saved, options = {}) {
+  const { assets, data, publishTitles, publishCopies, baseMaterialKeys, baseTitles, baseBodies } = preloaded ?? catalog()
   const work = data.works.find(work => work.id === workId)
   const platform = data.platforms.find(item => item.id === platformId)
   if (!work || !platform) return null
   const channel = platformId === 'wechat' ? wechatChannel(work, saved) : work.channels[platformId] ?? { status: 'pending' }
-  const edition = editionForPlatform(basePlatform(platformId))
   const kind = contentKind(platformId)
-  if (kind !== 'video') {
-    if (!saved && channel.contentType !== kind) return null
-    return imageDetails({work, edition, assets, saved, resolveFile:assetPath,
-      platform:{ ...platform, id:basePlatform(platformId), contentType:kind, upload:publishingPages[basePlatform(platformId)] }, channel:{ ...channel, statusLabel:states[channel.status] },
-      blocked:Object.hasOwn(blockedPublish, channel.status) ? blockedPublish[channel.status] : ''})
+  const keyId = JSON.stringify([workId, platformId])
+  const savedCopy = publishCopies?.get(keyId) ?? null
+  const savedTitle = publishTitles?.get(keyId) ?? null
+  const requestedFrom = options.copyFrom !== undefined ? options.copyFrom : (savedCopy?.sourcePlatform || '')
+  const platformLabel = id => {
+    if (id === '__generic__') return '通用文案'
+    const found = data.platforms.find(item => item.id === id)
+    return found ? `${found.name}文案` : `${id}文案`
   }
-  const configured = work.editions[edition]
+
+  if (kind !== 'video') {
+    const sources = collectWorkCopySources(work, kind)
+    const copySources = sources.map(item => ({
+      id: item.id, platform: item.platform, label: platformLabel(item.id),
+      title: item.title, body: item.body, topics: '', dedicated: item.id === platformId,
+    }))
+    const hasOwn = channel.contentType === kind && !channel.reusedFrom
+    let reusedSource = null
+    if (requestedFrom && requestedFrom !== platformId) {
+      reusedSource = sources.find(item => item.id === requestedFrom) ?? null
+    } else if (!hasOwn) {
+      reusedSource = recommendedCopySource(sources, platformId)
+    }
+    if (!saved && !hasOwn && !reusedSource) return null
+    let effectiveChannel = channel
+    let baseTitle = baseTitles?.get(keyId) ?? channel.originalTitle ?? channel.title ?? ''
+    let baseBody = baseBodies?.get(keyId) ?? channel.originalBody ?? channel.body ?? ''
+    let copySource = { mode: 'dedicated', platform: platformId, label: '本平台专属文案' }
+    if (reusedSource) {
+      const srcKeyId = JSON.stringify([workId, reusedSource.id])
+      const srcBaseKey = baseMaterialKeys?.get(srcKeyId) ?? reusedSource.materialKey
+      baseTitle = baseTitles?.get(srcKeyId) ?? reusedSource.title
+      baseBody = baseBodies?.get(srcKeyId) ?? reusedSource.body
+      const effectiveTitle = (options.copyFrom !== undefined ? '' : savedTitle) || baseTitle
+      const effectiveBody = (options.copyFrom !== undefined ? null : savedCopy?.body) ?? baseBody
+      const effectiveKey = adaptedKey(srcBaseKey, platformId, {
+        reusedFrom: reusedSource.id, title: effectiveTitle, originalTitle: baseTitle, body: effectiveBody, originalBody: baseBody,
+      })
+      effectiveChannel = {
+        ...channel, contentType: kind, status: channel.status ?? 'pending',
+        title: effectiveTitle, originalTitle: baseTitle, body: effectiveBody, originalBody: baseBody,
+        copyText: reusedSource.sourceText, summary: reusedSource.summary ?? '',
+        images: reusedSource.images, cover: reusedSource.cover, covers: reusedSource.covers,
+        copyFile: reusedSource.copyFile, materialKey: effectiveKey,
+        reusedFrom: reusedSource.id, assetErrors: [],
+      }
+      copySource = { mode: 'reused', platform: reusedSource.id, label: platformLabel(reusedSource.id) }
+    } else if (!saved && hasOwn) {
+      const ownBaseKey = baseMaterialKeys?.get(keyId) ?? channel.diskMaterialKey ?? channel.materialKey ?? ''
+      const effectiveTitle = (options.copyFrom !== undefined ? '' : savedTitle) || baseTitle
+      const effectiveBody = (options.copyFrom !== undefined ? null : savedCopy?.body) ?? baseBody
+      const effectiveKey = ownBaseKey ? adaptedKey(ownBaseKey, platformId, {
+        title: effectiveTitle, originalTitle: baseTitle, body: effectiveBody, originalBody: baseBody,
+      }) : ''
+      effectiveChannel = {
+        ...channel, title: effectiveTitle, originalTitle: baseTitle, body: effectiveBody, originalBody: baseBody,
+        materialKey: effectiveKey,
+      }
+    }
+    const details = imageDetails({ work, assets, saved, resolveFile: assetPath,
+      platform: { ...platform, id: basePlatform(platformId), contentType: kind, upload: publishingPages[basePlatform(platformId)] },
+      channel: { ...effectiveChannel, statusLabel: states[effectiveChannel.status] },
+      blocked: Object.hasOwn(blockedPublish, effectiveChannel.status) ? blockedPublish[effectiveChannel.status] : '' })
+    details.originalTitle = details.materials.originalTitle = baseTitle
+    details.originalBody = baseBody
+    details.originalTopics = ''
+    details.copySource = copySource
+    details.copySources = copySources
+    details.reusedFrom = reusedSource?.id ?? ''
+    details.adapted = Boolean((details.materials.title && details.materials.title !== baseTitle) || (details.materials.body !== baseBody))
+    return details
+  }
+
+  const configured = work.platformMaterials?.[platformId] ?? { paths: emptyMaterialPaths }
   const errors = [...(channel.assetErrors ?? [])]
-  for (const kind of materialKinds) {
-    if (configured.paths[kind] && !configured[kind] && !(kind !== 'copy' && channel[kind])) {
-      errors.push(`${editionLabels[edition]}${materialLabels[kind]}文件无效，请重新选择。`)
+  for (const mKind of materialKinds) {
+    if (configured.paths[mKind] && !configured[mKind]) {
+      errors.push(`${platform.name}${materialLabels[mKind]}文件无效，请重新选择。`)
     }
   }
-  const video = channel.video ?? configured.video ?? work.video
-  const cover = channel.cover ?? configured.cover
-  const covers = cover ? [cover] : [work.cover, ...(work.covers ?? [])]
+  const { video, covers } = videoAssets(work, platformId, channel)
+  const extraTexts = []
+  const workCopySource = !configured.paths.copy && work.copy ? assets.get(work.copy.href.slice('/asset/'.length)) : null
+  const workCopyText = workCopySource && inspectMaterial(workspace, relative(workspace, workCopySource), 'copy')?.text
+  if (workCopyText) extraTexts.push({ text: workCopyText, copyFile: work.copy })
+  const sources = videoCopySources(work, platformId, extraTexts)
+  const copySources = sources.map(item => ({
+    id: item.id, platform: item.platform, label: platformLabel(item.id),
+    title: item.title, body: item.body, topics: item.topics ?? '', dedicated: item.id === platformId,
+  }))
+
   let draft = configured.paths.copy ? configured.copy : channel.copyFile ?? work.copy
   let copyChannel = channel
+  let hasDedicated = false
+  let dedicatedDraft = draft
+  let dedicatedChannel = channel
   if (configured.copy) {
-    const copyText = copyForPlatform(copyTexts.get(configured.copy.href), platformId)
-    if (!copyText) errors.push(`${editionLabels[edition]}文案缺少唯一可用的${platform.name}章节。`)
-    copyChannel = { ...channel, body: '', copyText, copyFile: configured.copy }
+    const copyText = configured.copyText
+    if (copyText) {
+      hasDedicated = true
+      dedicatedDraft = configured.copy
+      dedicatedChannel = { ...channel, body: '', copyText, copyFile: configured.copy }
+    }
+  } else if (!configured.paths.copy && (channel.copyText?.trim() || channel.body?.trim())) {
+    hasDedicated = true
+    dedicatedDraft = channel.copyFile ?? work.copy
+    dedicatedChannel = channel
   } else if (!configured.paths.copy && !channel.copyText && !channel.body && draft) {
     const usedByOtherChannel = !channel.copyFile && Object.values(work.channels).some(other => other.copyFile?.href === draft.href)
-    const source = assets.get(draft.href.slice('/asset/'.length))
-    const text = source && inspectMaterial(workspace, relative(workspace, source), 'copy')?.text
-    const copyText = text && copyForPlatform(text, platformId, usedByOtherChannel)
-    if (copyText) copyChannel = { ...channel, copyText }
-    else if (usedByOtherChannel) draft = null
+    const copyText = workCopyText && copyForPlatform(workCopyText, platformId, usedByOtherChannel)
+    if (copyText) {
+      hasDedicated = true
+      dedicatedDraft = draft
+      dedicatedChannel = { ...channel, copyText }
+    } else if (usedByOtherChannel) {
+      draft = null
+    }
   }
+
+  let reusedFrom = ''
+  let copySource = { mode: 'fallback', platform: '', label: '仅作品标题' }
+  let baseMaterials = null
+  if (requestedFrom === '__none__') {
+    draft = null
+    copyChannel = { ...channel, body: '', copyText: '' }
+    baseMaterials = { title: work.title, body: '', topics: '', sourceText: '' }
+  } else if (requestedFrom && !(requestedFrom === platformId && hasDedicated)) {
+    const picked = sources.find(item => item.id === requestedFrom)
+    if (picked) {
+      draft = picked.copyFile ?? null
+      reusedFrom = picked.id
+      copyChannel = { ...channel, body: '', copyText: picked.sourceText, copyFile: draft }
+      baseMaterials = { title: picked.title || work.title, body: picked.body, topics: picked.topics, sourceText: picked.sourceText }
+      copySource = { mode: 'reused', platform: picked.id, label: platformLabel(picked.id) }
+    } else if (hasDedicated) {
+      draft = dedicatedDraft
+      copyChannel = dedicatedChannel
+      copySource = { mode: 'dedicated', platform: platformId, label: '本平台专属文案' }
+    }
+  } else if (hasDedicated) {
+    draft = dedicatedDraft
+    copyChannel = dedicatedChannel
+    copySource = { mode: 'dedicated', platform: platformId, label: '本平台专属文案' }
+  } else if (configured.copy) {
+    errors.push(`文案缺少唯一可用的${platform.name}章节。`)
+    draft = configured.copy
+    copyChannel = { ...channel, body: '', copyText: '', copyFile: configured.copy }
+  } else if (platformId !== 'stickers') {
+    const picked = recommendedCopySource(sources, platformId)
+    if (picked) {
+      draft = picked.copyFile ?? null
+      reusedFrom = picked.id
+      copyChannel = { ...channel, body: '', copyText: picked.sourceText, copyFile: draft }
+      baseMaterials = { title: picked.title || work.title, body: picked.body, topics: picked.topics, sourceText: picked.sourceText }
+      copySource = { mode: 'reused', platform: picked.id, label: platformLabel(picked.id) }
+    }
+  }
+
   const assetsForPublish = []
   for (const [role, links] of [['video', [video]], ['cover', covers], ['attachment', channel.assets ?? []]]) {
     for (const asset of links.filter(Boolean)) {
@@ -801,18 +1045,36 @@ function publishDetails(workId, platformId, preloaded, saved) {
   }
   if (platformId !== 'stickers' && !video && Object.values(work.channels).some(c => isWritten(c.contentType))) errors.push('该作品缺少视频成片。')
   const materialError = errors.join(' ')
-  const materials = materialError ? { title: '', body: '', topics: '', sourceText: '' } : publishMaterial(work, copyChannel)
+  const resolvedBase = materialError ? { title: '', body: '', topics: '', sourceText: '' } : (baseMaterials ?? publishMaterial(work, copyChannel))
   const files = assetsForPublish.map(asset => {
     const stat = statSync(asset.path, { throwIfNoEntry: false })
     return [asset.href, stat?.size, stat?.isFile() ? contentHash(asset.path, stat.size) : '']
   })
-  const materialKey = createHash('sha256').update(JSON.stringify([files, draft?.href, materials, materialError])).digest('hex')
+  let materialKey = createHash('sha256').update(JSON.stringify([files, draft?.href, resolvedBase, materialError])).digest('hex')
+  const originalTitle = resolvedBase.title
+  const originalBody = resolvedBase.body
+  const originalTopics = resolvedBase.topics
+  const materials = { ...resolvedBase, originalTitle }
+  let adapted = false
+  if (!materialError) {
+    const title = savedTitle && savedTitle !== originalTitle ? savedTitle : originalTitle
+    const body = savedCopy?.body != null ? savedCopy.body : originalBody
+    const topics = savedCopy?.topics != null ? savedCopy.topics : originalTopics
+    materials.title = title
+    materials.body = body
+    materials.topics = topics
+    adapted = Boolean(title !== originalTitle || body !== originalBody || topics !== originalTopics)
+    materialKey = adaptedKey(materialKey, platformId, {
+      reusedFrom, title, originalTitle, body, originalBody, topics, originalTopics,
+    })
+  }
   return {
-    edition, materialKey,
+    materialKey, originalTitle, originalBody, originalTopics, copySource, copySources, reusedFrom, adapted,
     requiresVideoProof: Object.keys(work.channels).some(key => key !== platformId && basePlatform(key) === platformId),
     work: { id: work.id, title: work.title, series: work.series },
     platform: { ...platform, upload: publishingPages[platformId] },
-    channel: { ...copyChannel, statusLabel: states[channel.status] },
+    channel: { ...copyChannel, ...(configured.paths.video && { video: configured.video }),
+      ...(configured.paths.cover && { cover: configured.cover }), statusLabel: states[channel.status] },
     materialError,
     blocked: (Object.hasOwn(blockedPublish, channel.status) ? blockedPublish[channel.status] : '') || materialError,
     materials,
@@ -868,6 +1130,103 @@ function manualDraft(workId, channelId, scheduledAt = '', expectedKey = '', { re
     contentType, images:draft.images ?? [], scheduledAt, materialKey, sourceMaterialKey:draft.materialKey } }
 }
 
+function singleLineTitle(value) {
+  return typeof value === 'string' && titleLength(value) <= 256 && !/[\p{Cc}\u2028\u2029]/u.test(value)
+}
+
+function updatePublishTitle(body) {
+  const { workId, platform, title, materialKey, sourceMaterialKey } = body
+  const key = sourceMaterialKey ?? materialKey
+  if (typeof workId !== 'string' || !workId || typeof platform !== 'string' || !platform || platform === 'stickers' ||
+      typeof key !== 'string' || !key || !singleLineTitle(title) || (title && !title.trim())) {
+    return { errorStatus:400, error:'请提供作品、发布渠道、素材指纹和单行标题。' }
+  }
+  const draft = publishDetails(workId, platform)
+  if (!draft) return { errorStatus:404, error:'找不到该作品或发布渠道。' }
+  const { channel } = draft
+  if (activeTasksForChannel.all(workId, platform).length || draft.blocked || channel.imageTaskId || channel.platformWorkId ||
+      channel.reportedWorkId || channel.publishedAt || channel.submittedAt) {
+    return { errorStatus:409, error:draft.blocked || '该渠道有活动任务或已有提交记录。' }
+  }
+  if (key !== draft.materialKey) return { errorStatus:409, error:'素材已变化，请重新读取发布内容。' }
+  const value = title.trim()
+  const limit = titleLimit(platform)
+  if (value && limit && titleLength(value) > limit) return { errorStatus:400, error:`该渠道标题不能超过 ${limit} 字。` }
+  if (!value || value === draft.originalTitle) clearPublishTitle.run(workId, platform)
+  else savePublishTitle.run(workId, platform, value)
+  return { ok:true }
+}
+
+function updatePublishCopy(body) {
+  const { workId, platform, materialKey, sourceMaterialKey, reset } = body
+  const key = sourceMaterialKey ?? materialKey
+  if (typeof workId !== 'string' || !workId || typeof platform !== 'string' || !platform || platform === 'stickers' ||
+      typeof key !== 'string' || !key) {
+    return { errorStatus:400, error:'请提供作品、发布渠道和素材指纹。' }
+  }
+  const draft = publishDetails(workId, platform)
+  if (!draft) return { errorStatus:404, error:'找不到该作品或发布渠道。' }
+  const { channel } = draft
+  const switchingSource = typeof body.sourcePlatform === 'string' && body.sourcePlatform !== ''
+  const onlyMissingSection = Boolean(draft.materialError && switchingSource &&
+    draft.materialError.includes('缺少唯一可用的') && !channel.assetErrors?.length)
+  if (activeTasksForChannel.all(workId, platform).length || (draft.blocked && !onlyMissingSection) ||
+      channel.imageTaskId || channel.platformWorkId || channel.reportedWorkId || channel.publishedAt || channel.submittedAt) {
+    return { errorStatus:409, error:draft.blocked || '该渠道有活动任务或已有提交记录。' }
+  }
+  if (key !== draft.materialKey) return { errorStatus:409, error:'素材已变化，请重新读取发布内容。' }
+  if (reset === true) {
+    clearPublishCopy.run(workId, platform)
+    clearPublishTitle.run(workId, platform)
+    return { ok:true, draft:publishDetails(workId, platform) }
+  }
+  const kind = contentKind(platform)
+  const existing = getPublishCopy.get(workId, platform)
+  let sourcePlatform = existing?.source_platform || ''
+  const sourceChanged = Object.hasOwn(body, 'sourcePlatform')
+  if (sourceChanged) {
+    if (typeof body.sourcePlatform !== 'string') return { errorStatus:400, error:'请选择有效的文案来源。' }
+    const allowed = new Set(['', ...(kind === 'video' ? ['__none__'] : []), ...(draft.copySources ?? []).map(item => item.id)])
+    if (!allowed.has(body.sourcePlatform)) return { errorStatus:400, error:'所选文案来源不适用于当前作品或内容类型。' }
+    sourcePlatform = body.sourcePlatform
+  }
+  const hasTitle = Object.hasOwn(body, 'title')
+  const hasBody = Object.hasOwn(body, 'body')
+  const hasTopics = Object.hasOwn(body, 'topics')
+  if (hasTitle && (!singleLineTitle(body.title) || (body.title && !body.title.trim()))) {
+    return { errorStatus:400, error:'标题须为单行且不超过 256 字。' }
+  }
+  if (hasBody && body.body !== null && (typeof body.body !== 'string' || body.body.length > 30_000)) {
+    return { errorStatus:400, error:'正文须为不超过 30000 字的文本。' }
+  }
+  if (hasTopics && body.topics !== null && (typeof body.topics !== 'string' || body.topics.length > 1000)) {
+    return { errorStatus:400, error:'话题须为不超过 1000 字的文本。' }
+  }
+  const baseDraft = sourceChanged ? publishDetails(workId, platform, undefined, undefined, { copyFrom: sourcePlatform }) : draft
+  if (!baseDraft) return { errorStatus:400, error:'所选文案来源无法用于当前渠道。' }
+  const nextTitle = hasTitle ? body.title.trim()
+    : (sourceChanged ? '' : (getPublishTitle.get(workId, platform)?.title ?? ''))
+  const limit = titleLimit(platform)
+  if (nextTitle && limit && titleLength(nextTitle) > limit) {
+    return { errorStatus:400, error:`该渠道标题不能超过 ${limit} 字。` }
+  }
+  let nextBody = hasBody ? body.body : (sourceChanged ? null : (existing?.body ?? null))
+  let nextTopics = kind !== 'video' ? null : (hasTopics ? body.topics : (sourceChanged ? null : (existing?.topics ?? null)))
+  if (nextBody != null && nextBody === baseDraft.originalBody) nextBody = null
+  if (nextTopics != null && nextTopics === baseDraft.originalTopics) nextTopics = null
+  const effectiveBody = nextBody != null ? nextBody : baseDraft.originalBody
+  if (isWritten(kind) && !effectiveBody.trim()) {
+    return { errorStatus:400, error:'图文或文章正文不能为空。' }
+  }
+  if (!nextTitle || nextTitle === baseDraft.originalTitle) clearPublishTitle.run(workId, platform)
+  else savePublishTitle.run(workId, platform, nextTitle)
+  const defaultSource = baseDraft.copySources?.some(item => item.id === platform) ? platform : ''
+  const normalizedSource = sourcePlatform === defaultSource ? '' : sourcePlatform
+  if (!normalizedSource && nextBody == null && nextTopics == null) clearPublishCopy.run(workId, platform)
+  else savePublishCopy.run(workId, platform, normalizedSource, nextBody, nextTopics)
+  return { ok:true, draft:publishDetails(workId, platform) }
+}
+
 // A browser observation confirmed by the operator is not a verified native identity.
 function validReportedId(id, platform) {
   return typeof id === 'string' && (/^[a-zA-Z0-9_:-]{1,128}$/.test(id) || platform === 'channels' && /^export\/[\w-]{20,120}$/.test(id))
@@ -875,8 +1234,8 @@ function validReportedId(id, platform) {
 
 function registerManualPublication(body) {
   const { workId, platform, contentType, status, account, scheduledAt = '', submittedAt = '', url = '' } = body
-  const fields = ['workId','platform','contentType','status','account','scheduledAt','submittedAt','url','materialKey','reportedWorkId','reviewStatus','uploadStatus']
-  if (!reportedPhases(body) || Object.keys(body).some(key => !fields.includes(key)) || !['published','booked','queued'].includes(status) ||
+  const fields = ['workId','platform','contentType','status','account','scheduledAt','submittedAt','url','materialKey','reportedWorkId','reviewStatus','uploadStatus','platformTitle']
+  if ((body.platformTitle !== undefined && !singleLineTitle(body.platformTitle)) || !reportedPhases(body) || Object.keys(body).some(key => !fields.includes(key)) || !['published','booked','queued'].includes(status) ||
       (body.reportedWorkId != null && !validReportedId(body.reportedWorkId, body.platform)) ||
       !account || account !== textField(account, 128) || url !== textField(url, 2000) || !body.materialKey) {
     return { errorStatus:400, error:'请明确选择手动登记状态、平台账号并提交原素材指纹。' }
@@ -905,7 +1264,9 @@ function registerManualPublication(body) {
   }
   const plan = { workId, platform, contentType, status, account, scheduledAt, url, note:channel.note,
     source:'manual', verified:false, materialKey:draft.sourceMaterialKey }
+  if (draft.reusedFrom) plan.reusedFrom = draft.reusedFrom
   Object.assign(plan, reportedPhases(body))
+  if (body.platformTitle?.trim()) plan.platformTitle = body.platformTitle.trim()
   if (body.reportedWorkId) plan.reportedWorkId = body.reportedWorkId
   if (status !== 'booked') plan.submittedAt = submittedAt.replace('T', ' ')
   if (status === 'published') plan.publishedAt = plan.submittedAt
@@ -996,44 +1357,40 @@ function workHandoffPacket(work, platform, snap) {
     }
   }
   collect('通用', work)
-  for (const [edition, material] of Object.entries(work.editions)) collect(editionLabels[edition], material)
+  for (const [id, material] of Object.entries(work.platformMaterials ?? {})) collect(materialPlatforms.get(id)?.name || id, material)
   for (const [id, channel] of Object.entries(work.channels)) collect(snap.data.platforms.find(item => item.id === id)?.name || id, channel)
   return packet
 }
 
-function normalizedMaterialPaths(input) {
-  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length !== materialKinds.length) return null
-  const paths = {}
-  for (const kind of materialKinds) {
-    if (!Object.hasOwn(input, kind) || (input[kind] !== null && typeof input[kind] !== 'string')) return null
-    paths[kind] = (input[kind] ?? '').trim().replaceAll('\\', '/')
-  }
-  return paths
-}
-
-function updateEdition(body) {
+function updatePlatformMaterial(body) {
   const paths = normalizedMaterialPaths(body?.paths)
   const compare = body && Object.hasOwn(body, 'expectedPaths')
   const expected = compare && normalizedMaterialPaths(body.expectedPaths)
-  if (typeof body?.edition !== 'string' || !Object.hasOwn(editionLabels, body.edition) || !paths || (compare && !expected)) {
-    return { errorStatus: 400, error: '请提交版本及成片、封面、文案的完整路径表单。' }
+  const platform = typeof body?.platform === 'string' ? body.platform : ''
+  const info = materialPlatforms.get(platform)
+  if (!info || !paths || (compare && !expected) || (compare && Object.hasOwn(paths, 'copy') && !Object.hasOwn(expected, 'copy'))) {
+    return { errorStatus: 400, error: '请提交视频平台及成片、封面路径。' }
   }
-  const { workId, edition } = body
-  if (!baselineCatalog().data.works.some(work => work.id === workId)) return { errorStatus: 404, error: '找不到这件作品。' }
+  const { workId } = body
+  const work = baselineCatalog().data.works.find(work => work.id === workId)
+  if (!work) return { errorStatus: 404, error: '找不到这件作品。' }
   return transaction(() => {
-    if (compare) {
-      const row = getEdition.get(workId, edition)
-      const current = row ? JSON.parse(row.paths) : emptyMaterialPaths
-      if (materialKinds.some(kind => current[kind] !== expected[kind])) {
-        return { errorStatus: 409, error: `${editionLabels[edition]}的素材路径已更新，请重新打开表单后保存。` }
-      }
+    const row = getPlatformMaterial.get(workId, platform)
+    const current = row ? { ...emptyMaterialPaths, ...JSON.parse(row.paths) } : emptyMaterialPaths
+    if (compare && Object.keys(expected).some(kind => current[kind] !== expected[kind])) {
+      return { errorStatus: 409, error: `${info.name}的素材路径已更新，请重新打开表单后保存。` }
+    }
+    paths.copy ??= current.copy
+    if (!workCapabilities(work).video && Object.values(paths).some(Boolean)) {
+      return { errorStatus: 400, error: '该作品没有视频渠道。' }
     }
     for (const kind of materialKinds) {
       if (paths[kind] && !inspectMaterial(workspace, paths[kind], kind)) {
         return { errorStatus: 400, error: `${materialLabels[kind]}须为工作区内可读取的普通素材文件。` }
       }
     }
-    saveEdition.run(workId, edition, JSON.stringify(paths))
+    if (materialKinds.every(kind => !paths[kind])) deletePlatformMaterial.run(workId, platform)
+    else savePlatformMaterial.run(workId, platform, JSON.stringify(paths))
     return {}
   })
 }
@@ -1811,8 +2168,18 @@ function recordReceipt(workId, platformId, receiptBody, task, update = {}, verif
   if (verified && receipt.url && !validReceiptUrl(receipt.url, platform.id)) {
     return { errorStatus: 409, error: '已登记的链接与该平台不符，请先核对作品档案。' }
   }
+  const platformTitle = !task && receiptBody.platformTitle?.trim()
+  if (repeat && platformTitle && channel.platformTitle && platformTitle !== channel.platformTitle) {
+    return { errorStatus:409, error:'实际标题与已登记回执不一致。' }
+  }
   const needsPlan = !repeat || (!savedTime && submittedAt) || (!channel.url && url) || (!channel.account && account) ||
     (evidence && evidence !== channel.receiptEvidence && (verified || !channel.receiptEvidence))
+  if (!task && repeat && (channel.verified || channel.platformWorkId || channel.accountIdentity || channel.publicationSync)) {
+    if (needsPlan || (platformTitle && !channel.platformTitle)) {
+      return { errorStatus:409, error:'已有平台核对记录，不能通过重复登记修改。' }
+    }
+    return { draft }
+  }
   if (task?.status === 'done') {
     // A legacy client's retry can acknowledge the saved receipt without editing a finished task.
     const previous = JSON.parse(task.result_json).receipt
@@ -1834,6 +2201,8 @@ function recordReceipt(workId, platformId, receiptBody, task, update = {}, verif
       Object.assign(plan, reportedPhases(receiptBody))
       if (receiptBody.reportedWorkId) plan.reportedWorkId = receiptBody.reportedWorkId
     }
+    if (platformTitle || channel.platformTitle) plan.platformTitle = platformTitle || channel.platformTitle
+    if (draft.reusedFrom || channel.reusedFrom) plan.reusedFrom = draft.reusedFrom || channel.reusedFrom
     if (receipt.platformWorkId) plan.platformWorkId = receipt.platformWorkId
     if (isImage) Object.assign(plan, { contentType:saved.contentType, platformWorkId:receipt.platformWorkId, materialKey:saved.imageSet.materialKey, imageTaskId:task.id })
     if (liveStates.includes(status)) plan.publishedAt = plan.submittedAt
@@ -1841,6 +2210,8 @@ function recordReceipt(workId, platformId, receiptBody, task, update = {}, verif
     if (receipt.accountIdentity) plan.accountIdentity = receipt.accountIdentity
     if (platformId === 'stickers') plan.stickerRevision = randomUUID()
     savePlan.run(workId, platformId, JSON.stringify(plan))
+  } else if (platformTitle && !channel.platformTitle) {
+    db.prepare("UPDATE plans SET payload=json_set(payload,'$.platformTitle',?) WHERE work_id=? AND platform=?").run(platformTitle, workId, platformId)
   }
   const tasks = task ? [task] : activeTasksForChannel.all(workId, platformId)
   const closedSpaces = []
@@ -2425,12 +2796,13 @@ const server = createServer(async (req, res) => {
   try {
     const { pathname, searchParams } = new URL(req.url, `http://${req.headers.host}`)
     if (req.method === 'GET' && pathname === '/') {
-      // Radix dialogs inject react-remove-scroll-bar's zero-gap stylesheet. Pin that
-      // exact style element only; inline style attributes and scripts stay blocked.
+      // Radix Dialog and Select inject two static stylesheets (scroll lock + viewport scrollbar).
+      // Pin those exact style elements only; inline style attributes and scripts stay blocked.
       const scrollLock = 'sha256-nzTgYzXYDNe6BAHiiI7NNlfK8n/auuOAhh2t92YvuXo='
-      res.setHeader('Content-Security-Policy', `${res.getHeader('Content-Security-Policy')}; style-src-elem 'self' '${scrollLock}'`)
+      const selectViewport = 'sha256-441zG27rExd4/il+NvIqyL8zFx5XmyNQtE381kSkUJk='
+      res.setHeader('Content-Security-Policy', `${res.getHeader('Content-Security-Policy')}; style-src-elem 'self' '${scrollLock}' '${selectViewport}'`)
     }
-    const extensionRoute = (req.method === 'GET' && pathname === '/api/accounts') || pathname === '/api/publish' || pathname === '/api/publish-manual' || pathname === '/api/publish-watch' || pathname === '/api/publish-receipt' || pathname.startsWith('/asset/')
+    const extensionRoute = (req.method === 'GET' && pathname === '/api/accounts') || pathname === '/api/publish' || pathname === '/api/publish-title' || pathname === '/api/publish-copy' || pathname === '/api/publish-manual' || pathname === '/api/publish-watch' || pathname === '/api/publish-receipt' || pathname.startsWith('/asset/')
     if (req.headers.origin === extensionOrigin && extensionRoute) {
       res.setHeader('Access-Control-Allow-Origin', extensionOrigin)
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
@@ -2713,7 +3085,7 @@ const server = createServer(async (req, res) => {
         } finally { bindingReads.delete('create') }
       }
       const action = body.action === undefined ? 'bind' : body.action
-      if (!['bind','unbind','login','check','complete'].includes(action)) return response(res, 400, { error: '未知账号操作。' })
+      if (!['bind','unbind','login','check','complete','connect','verify'].includes(action)) return response(res, 400, { error: '未知账号操作。' })
       if (action === 'unbind') {
         const result = transaction(() => accountBindings.unbind(platform, account, body.expectedRevision))
         return response(res, result.errorStatus || 200, result.error ? result : { ...result, accounts: accountsPayload(), catalog: catalogPayload() })
@@ -2730,6 +3102,7 @@ const server = createServer(async (req, res) => {
         const stale = () => body.expectedRevision !== (accountBindings.forAccount(platform, account)?.revision ?? null) || aliases() !== aliasesBefore
         const staleError = { error: '账号环境或名称归属已更改，请刷新后重试。', errorStatus: 409 }
         if (stale()) return response(res, 409, staleError)
+        if (action === 'verify' && current?.profileId !== profileId) return response(res, 409, staleError)
         for (const [k, item] of loginWindows) if (item.expires <= Date.now()) loginWindows.delete(k)
         const window = loginWindows.get(key)
         const expired = () => !window || window.id !== body.loginId || window.account !== account || window.expires <= Date.now() ||
@@ -2737,15 +3110,16 @@ const server = createServer(async (req, res) => {
         if (action === 'complete' && expired()) return response(res, 409, { error: '登录核对已失效，请重新打开登录窗口。' })
         const conflict = () => accountBindings.list().find(b => b.platform === platform && b.profileId === profileId && b.account !== account)
         const occupied = conflict()
-        if (occupied && action !== 'check') return response(res, 409, { error: `此登录环境已绑定「${occupied.account}」，请使用独立环境。` })
+        if (occupied && !['check', 'verify'].includes(action)) return response(res, 409, { error: `此登录环境已绑定「${occupied.account}」，请使用独立环境。` })
         const profiles = await readBrowserProfiles().catch(() => null)
         const profile = deskProfiles(profiles?.profiles ?? []).find(item => item.id === profileId && !item.archived)
         if (!profile) return response(res, 409, { error: browserSessionProblem({ reason: 'profile_unavailable' }) })
         if (res.destroyed || stopping) return
-        const info = await readBrowserSession({ action: action === 'bind' ? 'inspect' : action === 'login' ? 'login' : 'check', platform, profileId }).catch(() => null)
+        const sessionAction = ['bind', 'connect'].includes(action) ? 'inspect' : action === 'login' ? 'login' : 'check'
+        const info = await readBrowserSession({ action: sessionAction, platform, profileId }).catch(() => null)
         if (res.destroyed || stopping) return
         if (stale() || (action === 'complete' && expired())) return response(res, 409, staleError)
-        if (action === 'login') {
+        if (action === 'login' || (action === 'connect' && info?.status === 'awaiting_login' && info.profileId === profileId)) {
           if (info?.status !== 'awaiting_login' || info.profileId !== profileId) return response(res, 409, { error: browserSessionProblem(info) })
           const id = randomUUID()
           loginWindows.set(key, { id, profileId, account, aliases: aliasesBefore, bindingId: current?.id, revision: body.expectedRevision, expires: Date.now() + 330000 })
@@ -2760,6 +3134,7 @@ const server = createServer(async (req, res) => {
           return response(res, 409, { error: browserSessionProblem(info) })
         }
         const displayName = textField(info.identity.name, 128)
+        const profileName = profile.name || profile.id
         const result = transaction(() => {
           if (stale()) return staleError
           const known = current || accountBindings.knownIdentity(platform, account)
@@ -2771,10 +3146,11 @@ const server = createServer(async (req, res) => {
           const verified = { status: 'verified', displayName, checkedAt }
           if (action === 'check') return verified
           if (action === 'complete' && current?.profileId === profileId && current.displayName === displayName) return { ...verified, binding: current }
-          return { ...verified, ...accountBindings.save({ platform, account, profile: { ...profile, name: profile.name || profile.id }, identity: info.identity, expectedRevision: body.expectedRevision }) }
+          if (action === 'verify' && current?.profileId === profileId && current.displayName === displayName && current.profileName === profileName) return { ...verified, binding: current }
+          return { ...verified, ...accountBindings.save({ platform, account, profile: { ...profile, name: profileName }, identity: info.identity, expectedRevision: body.expectedRevision }) }
         })
         if (result.binding) loginWindows.delete(key)
-        if (result.status==='verified' && current?.profileId===profileId && ['check','complete'].includes(action)) {
+        if (result.status==='verified' && current?.profileId===profileId && ['bind','check','complete','verify','connect'].includes(action)) {
           const awakened=db.prepare(`UPDATE agent_tasks SET result_json=json_set(result_json,'$.backgroundCheck.nextAt',?)
             WHERE platform=? AND status IN ('awaiting_login','failed') AND json_extract(result_json,'$.backgroundCheck.outcome')='login'
             AND json_extract(result_json,'$.accountBinding.id')=? AND json_extract(result_json,'$.accountBinding.revision')=?
@@ -2794,9 +3170,9 @@ const server = createServer(async (req, res) => {
         return response(res, 200, { ...result, catalog: catalogPayload(), accounts: accountsPayload() })
       }
     }
-    if (req.method === 'POST' && pathname === '/api/work-editions') {
+    if (req.method === 'POST' && pathname === '/api/work-materials') {
       if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') return response(res, 415, { error: '请提交 JSON 表单。' })
-      const result = updateEdition(await input(req))
+      const result = updatePlatformMaterial(await input(req))
       if (result.error) return response(res, result.errorStatus, { error: result.error })
       return response(res, 200, catalogPayload())
     }
@@ -3371,8 +3747,21 @@ const server = createServer(async (req, res) => {
           searchParams.get('scheduledAt') ?? '', searchParams.get('materialKey') ?? '')
         return result.error ? response(res, result.errorStatus, { error:result.error }) : response(res, 200, result.draft)
       }
-      const draft = publishDetails(searchParams.get('workId'), searchParams.get('platform'))
+      const options = searchParams.has('copyFrom') ? { copyFrom: searchParams.get('copyFrom') } : {}
+      const draft = publishDetails(searchParams.get('workId'), searchParams.get('platform'), undefined, undefined, options)
       return draft ? response(res, 200, { ...draft, watchEnabled: botEnabled('pi-local') }) : response(res, 404, { error: '找不到该作品或发布平台。' })
+    }
+    if (req.method === 'POST' && pathname === '/api/publish-title') {
+      const body = await requestObject(req, res)
+      if (!body) return
+      const result = transaction(() => updatePublishTitle(body))
+      return result.error ? response(res, result.errorStatus, { error:result.error }) : response(res, 200, result)
+    }
+    if (req.method === 'POST' && pathname === '/api/publish-copy') {
+      const body = await requestObject(req, res, 128 * 1024)
+      if (!body) return
+      const result = transaction(() => updatePublishCopy(body))
+      return result.error ? response(res, result.errorStatus, { error:result.error }) : response(res, 200, result)
     }
     if (req.method === 'POST' && pathname === '/api/publish-manual') {
       const body = await requestObject(req, res)
@@ -3407,6 +3796,7 @@ const server = createServer(async (req, res) => {
               return row.mode !== 'receipt' || saved.accountBinding || saved.botBinding || saved.lookupOrigin
             })) return { errorStatus:409, error:'请通过原任务核对回执。' }
         if (body?.reportedWorkId != null && !validReportedId(body.reportedWorkId, body.platform)) return {errorStatus:400,error:'作品编号无效。'}
+        if (body?.platformTitle !== undefined && !singleLineTitle(body.platformTitle)) return {errorStatus:400,error:'平台实际标题须为不超过 256 字的单行文本。'}
         if (body && !reportedPhases(body)) return {errorStatus:400,error:'上传、审核与发布状态不一致。'}
         if (body?.draftKey != null) {
           const original = publishDetails(body.workId, body.platform)
@@ -3493,12 +3883,14 @@ const server = createServer(async (req, res) => {
       if (frozenAccount && (!account || resolveAccountAlias(platform.id,account) !== resolveAccountAlias(platform.id,frozenAccount))) {
         return response(res, 409, { error: '手动接管须保留原任务的平台账号。' })
       }
-      const previousChannel = publishDetails(work.id, platform.id)?.channel
+      const previousDetails = publishDetails(work.id, platform.id)
+      const previousChannel = previousDetails?.channel
       if (account && ![previousChannel?.account, previousChannel?.configuredAccount, frozenAccount].includes(account) &&
           !accountsPayload().accounts.some(row => row.platform === basePlatform(platform.id) && (row.account === account || row.canonical === account))) {
         return response(res, 400, { error: '请选择该平台已有的账号。' })
       }
       const plan = { workId: work.id, platform: platform.id, status, scheduledAt, url, account, note: textField(body.note, 1000) }
+      if (previousDetails?.reusedFrom || previousChannel?.reusedFrom) plan.reusedFrom = previousDetails?.reusedFrom || previousChannel?.reusedFrom
       const syncable=canSyncPublication(platform.id)
       if (syncable) {
         const title=textField(body.platformTitle,256)

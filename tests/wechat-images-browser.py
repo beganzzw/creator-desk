@@ -74,7 +74,7 @@ class WechatImages(unittest.TestCase):
 
     def records(self):
         detail = self.detail()
-        detail.get_by_role('tab', name='发布记录', exact=True).click()
+        detail.get_by_role('tab', name='发布', exact=True).click()
         expect(detail.locator('.detail-table')).to_be_visible()
         expect(self.page.locator('[data-launch][data-channel=wechat]')).to_have_count(0)
         return detail
@@ -226,7 +226,7 @@ class WechatImages(unittest.TestCase):
         self.channel['assetErrors'] = ['03.png 解码失败']
         detail = self.detail()
         expect(detail).to_contain_text('03.png 解码失败')
-        detail.get_by_role('tab', name='发布记录', exact=True).click()
+        detail.get_by_role('tab', name='发布', exact=True).click()
         expect(detail.locator('[data-enqueue-work][data-channel=wechat]')).to_be_disabled()
         detail.locator('[data-close]').click()
         self.page.locator('.ch-pill[data-channel=wechat]').click()
@@ -245,8 +245,8 @@ class WechatImages(unittest.TestCase):
         dialog = self.enqueue()
         self.check_images(dialog, 5)
         dialog.locator('[data-agent-select=all]').click()
-        expect(dialog.locator('[value=channels]')).to_be_disabled()
-        expect(dialog.locator('[value=xhs]')).to_be_disabled()
+        expect(dialog.locator('[value=channels]')).to_have_count(0)
+        expect(dialog.locator('[value=xhs]')).to_have_count(0)
         expect(dialog.locator('[type=submit]')).to_be_enabled()
 
     def test_task_uses_snapshot_and_old_video_stays_video(self):

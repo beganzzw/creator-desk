@@ -14,6 +14,7 @@ import { avMp4 } from './fixtures/media.mjs'
 const dir = mkdtempSync(join(tmpdir(), 'chrome-manual-'))
 const database = join(dir, 'desk.sqlite')
 const folder = join(dir, '系列/交付/作品')
+const soloFolder = join(dir, '系列/交付/纯图文文章')
 const image = join(folder, '图文/共享/原图/01.png')
 const article = join(folder, '文章/文章.md')
 const manifest = JSON.parse(readFileSync(new URL('../chrome-extension/manifest.json', import.meta.url)))
@@ -22,7 +23,7 @@ const extension = 'chrome-extension://' + createHash('sha256').update(Buffer.fro
 const account = '测试账号'
 const future = '2099-12-01T10:00', past = '2025-01-02T18:00'
 const endpoint = '/api/publish-manual'
-let db, child, origin, workId
+let db, child, origin, workId, soloWorkId
 async function request(path, body, status = 200, headers = {}) {
   const res = await fetch(origin + path, { method:body ? 'POST' : 'GET', body:JSON.stringify(body),
     headers:{ origin:extension, 'content-type':'application/json', ...headers } })
@@ -44,6 +45,10 @@ before(async () => {
   writeFileSync(article, '# 文章标题\n\n第一段')
   writeFileSync(join(folder,'发布包/成片.mp4'), avMp4)
   writeFileSync(join(folder,'微信公众号发布文案.md'), '标题：视频标题\n正文：视频正文')
+  for (const sub of ['图文/小红书/原图','文章/微信公众号']) mkdirSync(join(soloFolder, sub), { recursive:true })
+  writeFileSync(join(soloFolder,'图文/小红书/原图/01.png'), await png('blue'))
+  writeFileSync(join(soloFolder,'图文/小红书/发布.md'), '标题：小红书专属图\n正文：小红书图组原创正文')
+  writeFileSync(join(soloFolder,'文章/微信公众号/文章.md'), '# 公众号专属长文\n\n公众号原创文章段落')
   const mocks = [['traffic-sync','createTrafficSync'], ['sticker-sync','createStickerSync']]
     .map(([name, factory]) => [new URL(`../${name}.mjs`, import.meta.url).href, factory])
   const prelude = `import { mock } from 'node:test';
@@ -63,16 +68,91 @@ before(async () => {
   db = new DatabaseSync(database)
   db.exec('PRAGMA busy_timeout=5000')
   const catalog = await request('/api/catalog', undefined, 200, {origin})
-  workId = catalog.works[0].id
+  workId = catalog.works.find(w => w.title === '作品').id
+  soloWorkId = catalog.works.find(w => w.title === '纯图文文章').id
   for (const name of [account,'另一个账号']) await request('/api/accounts',{action:'add',platform:'wechat',account:name},200,{origin})
 })
 beforeEach(() => {
-  db.prepare('DELETE FROM plans WHERE work_id=?').run(workId)
+  db.prepare('DELETE FROM plans').run()
+  db.prepare('DELETE FROM publish_titles').run()
+  db.prepare('DELETE FROM publish_copies').run()
 })
 after(async () => {
   if (child?.exitCode === null && !child.signalCode) { const exit = once(child,'exit'); child.kill(); await exit }
   db?.close()
   rmSync(dir,{recursive:true,force:true})
+})
+
+const titlePath = '/api/publish-title'
+const ordinary = platform => request('/api/publish?' + new URLSearchParams({workId,platform}))
+
+test('各类型标题独立覆盖，原稿不变，预约重新绑定新指纹，清空还原', async () => {
+  const platforms = ['wechat','wechat__image_set','wechat__article','xhs__image_set','zhihu__article']
+  const originals = new Map()
+  for (const platform of platforms) originals.set(platform,await ordinary(platform))
+  for (const [platform, original] of originals) {
+    const old = await draft(platform,{scheduledAt:future})
+    assert.equal(old.sourceMaterialKey,original.materialKey)
+    const title = `短题${platforms.indexOf(platform)}`
+    const change = {workId,platform,materialKey:old.sourceMaterialKey,title}
+    assert.deepEqual(await request(titlePath,change),{ok:true})
+    await request(titlePath,change,409)
+    const fresh = await ordinary(platform)
+    assert.equal(fresh.materials.title,title)
+    assert.equal(fresh.originalTitle,original.materials.title)
+    assert.equal(fresh.materials.originalTitle,original.materials.title)
+    assert.equal(fresh.materials.body,original.materials.body)
+    assert.equal(fresh.materials.sourceText,original.materials.sourceText)
+    assert.notEqual(fresh.materialKey,original.materialKey)
+    const next = await draft(platform,{scheduledAt:future,materialKey:fresh.materialKey})
+    assert.equal(next.sourceMaterialKey,fresh.materialKey)
+    assert.notEqual(next.materialKey,old.materialKey)
+    await draft(platform,{scheduledAt:future,materialKey:old.materialKey},409)
+    assert.equal(plan(platform),null)
+  }
+  const catalog = await request('/api/catalog',undefined,200,{origin})
+  for (const [platform,original] of originals) {
+    const current = await ordinary(platform)
+    assert.equal(current.materials.title,`短题${platforms.indexOf(platform)}`)
+    if (platform.includes('__')) assert.equal(catalog.works.find(w=>w.id===workId).channels[platform].materialKey,current.materialKey)
+    await request(titlePath,{workId,platform,sourceMaterialKey:current.materialKey,title:''})
+    const reset = await ordinary(platform)
+    assert.equal(reset.materialKey,original.materialKey)
+    assert.deepEqual(reset.materials,original.materials)
+  }
+  assert.equal(readFileSync(article,'utf8'),'# 文章标题\n\n第一段')
+})
+
+test('改题遵守助手来源、任务凭据、单行与逻辑渠道字数限制', async () => {
+  const platform = 'xhs__image_set'
+  const body = {workId,platform,materialKey:(await ordinary(platform)).materialKey,title:'🍜'.repeat(20)}
+  const preflight = await fetch(origin+titlePath,{method:'OPTIONS',headers:{origin:extension}})
+  assert.equal(preflight.status,204)
+  assert.equal(preflight.headers.get('access-control-allow-origin'),extension)
+  await request(titlePath,body,403,{origin:'https://example.invalid'})
+  await request(titlePath,body,409,{'x-desk-run':'token'})
+  await request(titlePath,body,415,{'content-type':'text/plain'})
+  for (const title of [null,123,'换\n行',body.title+'字']) await request(titlePath,{...body,title},400)
+  await request(titlePath,body)
+  const unlimited = 'zhihu__article'
+  const articleChange = {workId,platform:unlimited,materialKey:(await ordinary(unlimited)).materialKey}
+  await request(titlePath,{...articleChange,title:'文'.repeat(257)},400)
+  await request(titlePath,{...articleChange,title:'文'.repeat(256)})
+})
+
+test('手动预约保存平台实际标题，拒绝旧指纹及提交后改题', async () => {
+  const platform = 'wechat__article'
+  const old = await draft(platform,{scheduledAt:future})
+  await request(titlePath,{workId,platform,materialKey:old.sourceMaterialKey,title:'覆盖标题'})
+  await request(endpoint,payload(old),409)
+  const current = await draft(platform,{scheduledAt:future})
+  await request(endpoint,{...payload(current),platformTitle:42},400)
+  await request(endpoint,{...payload(current),platformTitle:'文'.repeat(257)},400)
+  await request(endpoint,{...payload(current),platformTitle:'平台实际标题'})
+  assert.equal(plan(platform).platformTitle,'平台实际标题')
+  assert.equal(plan(platform).materialKey,current.sourceMaterialKey)
+  await request(titlePath,{workId,platform,materialKey:current.sourceMaterialKey,title:''},409)
+  assert.equal((await ordinary(platform)).materials.title,'覆盖标题')
 })
 
 test('只读手动草稿绑定作品、类型、物理平台、素材与北京时间，不派发任务', async () => {
@@ -199,6 +279,18 @@ test('小红书立即视频用原素材换取预约指纹，已有回执任务�
   assert.deepEqual(plan(platform),saved)
 })
 
+test('重复登记不能给已验证记录补写标题或覆盖原证据', async () => {
+  const platform = 'wechat'
+  const receipt = {workId,platform,status:'published',submittedAt:past}
+  const saved = {...receipt,verified:true,source:'platform',receiptEvidence:'平台核对'}
+  db.prepare('INSERT INTO plans VALUES (?,?,?)').run(workId,platform,JSON.stringify(saved))
+  await request('/api/publish-receipt',receipt)
+  await request('/api/publish-receipt',{...receipt,platformTitle:'文'.repeat(257)},400)
+  await request('/api/publish-receipt',{...receipt,platformTitle:'新标题'},409)
+  await request('/api/publish-receipt',{...receipt,account},409)
+  assert.deepEqual(plan(platform),saved)
+})
+
 test('普通立即视频保留旧 watch 和回执，打开 watch 后仍可读取草稿', async () => {
   const platform = 'channels'
   const d = await draft(platform)
@@ -206,7 +298,14 @@ test('普通立即视频保留旧 watch 和回执，打开 watch 后仍可读取
   assert.equal(watch.watching,true)
   await draft(platform,{materialKey:d.materialKey})
   await request(endpoint,payload(d),409)
+  await request(titlePath,{workId,platform,materialKey:d.sourceMaterialKey,title:'活动中'},409)
+  const receipt = {workId,platform,status:'published',submittedAt:past,platformTitle:'视频实际标题'}
+  await request('/api/publish-receipt',{...receipt,platformTitle:['无效']},400)
+  await request('/api/publish-receipt',receipt)
+  assert.equal(plan(platform).platformTitle,receipt.platformTitle)
+  await request('/api/publish-receipt',{...receipt,platformTitle:'不同标题'},409)
   await request('/api/publish-receipt',{workId,platform,status:'published',submittedAt:past})
+  assert.equal(plan(platform).platformTitle,receipt.platformTitle)
   assert.equal(tasks().find(row => row.id === watch.taskId).status,'done')
 })
 
@@ -310,4 +409,115 @@ test('抖音历史管理页回执按原时刻和原 ID 登记，不冒充已验�
   assert.equal(saved.reportedWorkId,reportedWorkId)
   assert.notEqual(saved.verified,true)
   assert.equal(saved.platformWorkId,undefined)
+})
+
+test('无专属视频文案时自动复用他平台文案，支持切换来源、微调正文话题与恢复原稿', async () => {
+  const copyPath = '/api/publish-copy'
+  const dy = await ordinary('douyin')
+  assert.equal(dy.copySource.mode, 'reused')
+  assert.equal(dy.copySource.platform, 'wechat')
+  assert.equal(dy.reusedFrom, 'wechat')
+  assert.equal(dy.materials.title, '视频标题')
+  assert.equal(dy.materials.body, '视频正文')
+  assert.equal(dy.adapted, false)
+  // 拒绝第三方来源、任务凭据、旧指纹和超限标题
+  await request(copyPath, { workId, platform: 'douyin', materialKey: dy.materialKey, body: '黑客' }, 403, { origin: 'https://evil.example' })
+  await request(copyPath, { workId, platform: 'douyin', materialKey: dy.materialKey, body: '任务' }, 409, { 'x-desk-run': 'tok' })
+  await request(copyPath, { workId, platform: 'douyin', materialKey: 'stale', body: '旧指纹' }, 409)
+  await request(copyPath, { workId, platform: 'douyin', materialKey: dy.materialKey, title: '超长'.repeat(40) }, 400)
+  // 切换为仅作品标题
+  const noneRes = await request(copyPath, { workId, platform: 'douyin', materialKey: dy.materialKey, sourcePlatform: '__none__' })
+  assert.equal(noneRes.draft.copySource.mode, 'fallback')
+  assert.equal(noneRes.draft.materials.title, '作品')
+  assert.equal(noneRes.draft.materials.body, '')
+  assert.notEqual(noneRes.draft.materialKey, dy.materialKey)
+  // 切回微信公众号文案并微调标题/正文/话题，不污染微信原稿
+  const backRes = await request(copyPath, {
+    workId, platform: 'douyin', materialKey: noneRes.draft.materialKey,
+    sourcePlatform: 'wechat', title: '抖音改题', body: '抖音改后正文', topics: '#抖音测试 #跨平台',
+  })
+  assert.equal(backRes.draft.copySource.mode, 'reused')
+  assert.equal(backRes.draft.materials.title, '抖音改题')
+  assert.equal(backRes.draft.materials.body, '抖音改后正文')
+  assert.equal(backRes.draft.materials.topics, '#抖音测试 #跨平台')
+  assert.equal(backRes.draft.adapted, true)
+  const wx = await ordinary('wechat')
+  assert.equal(wx.materials.title, '视频标题')
+  assert.equal(wx.materials.body, '视频正文')
+  assert.equal(wx.adapted, false)
+  // 恢复原稿回到自动复用状态
+  const resetRes = await request(copyPath, { workId, platform: 'douyin', materialKey: backRes.draft.materialKey, reset: true })
+  assert.equal(resetRes.draft.materialKey, dy.materialKey)
+  assert.equal(resetRes.draft.adapted, false)
+  assert.equal(resetRes.draft.materials.body, '视频正文')
+})
+
+test('同平台的视频素材只改变视频指纹，保留微调和图文、文章原稿，不给纯文字作品增加视频渠道', async () => {
+  const platform = 'wechat'
+  const read = key => request('/api/publish?' + new URLSearchParams({ workId, platform:key }))
+  const set = (id, paths, status=200) => request('/api/work-materials', { workId:id, platform, paths }, status, {origin})
+  const paths = { video:'备用.mp4', cover:'备用.png' }
+  writeFileSync(join(dir,paths.video),avMp4)
+  writeFileSync(join(dir,paths.cover),await png('purple'))
+  assert.match((await set(soloWorkId,paths,400)).error,/没有视频渠道/)
+  const before = await read(platform)
+  const {draft:edited} = await request('/api/publish-copy', { workId, platform, materialKey:before.materialKey,
+    title:'视频微调', body:'新正文', topics:'#新话题' })
+  const article = await read('wechat__article')
+  const images = await read('wechat__image_set')
+  await set(workId, paths)
+  const updated = await read(platform)
+  assert.notEqual(updated.materialKey, edited.materialKey)
+  assert.deepEqual(updated.materials, edited.materials)
+  assert.deepEqual(await read('wechat__article'), article)
+  assert.deepEqual(await read('wechat__image_set'), images)
+  await request('/api/publish-copy', {workId,platform,materialKey:edited.materialKey,title:'过期更改'},409)
+  await set(workId, {video:'',cover:''})
+  assert.equal((await read(platform)).materialKey, edited.materialKey)
+  assert.equal(db.prepare('SELECT count(*) n FROM work_platform_materials').get().n,0)
+  assert.equal(plan(platform),null)
+})
+
+test('文章与图文跨平台自动复用同类型素材与文案，登记回执不报缺目录且隔离视频类型', async () => {
+  await request('/api/accounts', { action: 'add', platform: 'zhihu', account }, 200, { origin })
+  // 纯图文/文章作品不能复用成视频
+  const soloVideo = await request('/api/publish?' + new URLSearchParams({ workId: soloWorkId, platform: 'douyin' }))
+  assert.match(soloVideo.materialError, /缺少视频/)
+  // 知乎文章自动复用公众号文章
+  const zh = await request('/api/publish?' + new URLSearchParams({ workId: soloWorkId, platform: 'zhihu__article' }))
+  assert.equal(zh.copySource.mode, 'reused')
+  assert.equal(zh.reusedFrom, 'wechat__article')
+  assert.equal(zh.materials.title, '公众号专属长文')
+  assert.match(zh.materials.body, /公众号原创文章段落/)
+  // 公众号图文自动复用小红书图文（含原图与指纹）
+  const wxImg = await request('/api/publish?' + new URLSearchParams({ workId: soloWorkId, platform: 'wechat__image_set' }))
+  assert.equal(wxImg.copySource.mode, 'reused')
+  assert.equal(wxImg.reusedFrom, 'xhs__image_set')
+  assert.equal(wxImg.images.length, 1)
+  assert.equal(wxImg.materials.title, '小红书专属图')
+  // 图文/文章不允许空正文，允许微调正文且原渠道不变
+  await request('/api/publish-copy', { workId: soloWorkId, platform: 'zhihu__article', materialKey: zh.materialKey, body: '   ' }, 400)
+  const edited = await request('/api/publish-copy', {
+    workId: soloWorkId, platform: 'zhihu__article', materialKey: zh.materialKey,
+    title: '知乎专栏适配题', body: '知乎专栏适配正文',
+  })
+  assert.equal(edited.draft.materials.title, '知乎专栏适配题')
+  assert.equal(edited.draft.materials.body, '知乎专栏适配正文')
+  assert.equal(edited.draft.adapted, true)
+  const srcWx = await request('/api/publish?' + new URLSearchParams({ workId: soloWorkId, platform: 'wechat__article' }))
+  assert.equal(srcWx.materials.title, '公众号专属长文')
+  assert.match(srcWx.materials.body, /公众号原创文章段落/)
+  // 手动登记知乎复用文章的已发布回执，刷新 catalog 后无缺目录错误
+  const manualZh = await request('/api/publish?' + new URLSearchParams({ workId: soloWorkId, platform: 'zhihu__article', method: 'manual' }))
+  assert.equal(manualZh.sourceMaterialKey, edited.draft.materialKey)
+  await request(endpoint, {
+    workId: soloWorkId, platform: 'zhihu__article', contentType: 'article',
+    materialKey: manualZh.materialKey, scheduledAt: '', status: 'published', submittedAt: past, account,
+  })
+  const savedPlan = JSON.parse(db.prepare('SELECT payload FROM plans WHERE work_id=? AND platform=?').get(soloWorkId, 'zhihu__article').payload)
+  assert.equal(savedPlan.reusedFrom, 'wechat__article')
+  const cat = await request('/api/catalog', undefined, 200, { origin })
+  const zhChannel = cat.works.find(w => w.id === soloWorkId).channels.zhihu__article
+  assert.equal(zhChannel.status, 'published')
+  assert.deepEqual(zhChannel.assetErrors ?? [], [])
 })

@@ -41,6 +41,19 @@ after(async () => {
   db?.close(); rmSync(directory, { recursive: true, force: true })
 })
 
+test('catalog exposes daily follower changes independently from total snapshots', async () => {
+  const point = { platform: 'xhs', account: 'chart-only', date: '2026-01-02', gained: null, lost: 0,
+    net: -3, source: 'chart', capturedAt: '2026-01-03T04:00:00.000Z' }
+  const insert = db.prepare(`INSERT INTO traffic_follower_changes
+    (platform,account,date,metric,value,source,captured_at) VALUES(?,?,?,?,?,?,?)`)
+  for (const metric of ['lost', 'net']) insert.run(point.platform, point.account, point.date, metric, point[metric], point.source, point.capturedAt)
+  const { code, data } = await request('/api/catalog')
+  assert.equal(code, 200)
+  assert.deepEqual(data.followerChanges, [point])
+  assert.deepEqual(data.followerSnapshots, [])
+  assert.ok((await request('/api/accounts')).data.accounts.some(row => row.platform === point.platform && row.account === point.account))
+})
+
 test('new platform account persists across reads without binding, tasks or receipt changes',async()=>{
   const before=db.prepare('select count(*) n from plans').get().n
   const body={action:'add',platform:'zhihu',account:'  新增知乎用户  '}
@@ -209,5 +222,55 @@ test('environment preferences protect live bindings, default and stale revisions
   const rows=(await request('/api/browser/profiles')).data.profiles
   assert.deepEqual(rows.filter(p=>p.preferred).map(p=>p.id),['main'])
   assert.equal(rows.find(p=>p.id===idle.id).alias,'备用')
+  session()
+})
+
+test('connect and verify consolidate smart bind, login handoff, mismatch, and revision-preserving checks', async () => {
+  const path = '/api/accounts/binding'
+  const base = { platform: 'douyin', account: '合成账号乙' }
+  // Start unbound so we can exercise connect -> awaiting_login -> complete and connect -> instant verified
+  assert.equal((await request(path, { action: 'unbind', ...base, expectedRevision: 1 })).code, 200)
+  assert.equal((await request(path, { ...base, profileId: profiles[1].id, expectedRevision: null, action: 'verify' })).code, 409)
+  // 1. connect when logged in as wrong account returns structured mismatch without 409 dead end
+  session({ identity: identity('9007199254740993009', '他人账号') })
+  const mismatch = await request(path, { ...base, profileId: profiles[1].id, expectedRevision: null, action: 'connect' })
+  assert.equal(mismatch.code, 200)
+  assert.equal(mismatch.data.status, 'mismatch')
+  assert.equal(mismatch.data.displayName, '他人账号')
+  // 2. connect when not logged in hands off login window with loginId, then complete binds
+  session({ reason: 'login_required', handoffLogin: true })
+  const handed = await request(path, { ...base, profileId: profiles[1].id, expectedRevision: null, action: 'connect' })
+  assert.equal(handed.code, 200)
+  assert.equal(handed.data.status, 'awaiting_login')
+  assert.ok(handed.data.loginId)
+  session({ identity: identity('9007199254740993002', base.account) })
+  const completed = await request(path, { ...base, profileId: profiles[1].id, expectedRevision: null, action: 'complete', loginId: handed.data.loginId })
+  assert.equal(completed.code, 200)
+  assert.equal(completed.data.status, 'verified')
+  assert.equal(completed.data.binding.revision, 1)
+  // 3. verify when unchanged preserves revision while confirming online status
+  const verified = await request(path, { ...base, profileId: profiles[1].id, expectedRevision: 1, action: 'verify' })
+  assert.equal(verified.code, 200)
+  assert.equal(verified.data.status, 'verified')
+  assert.equal(verified.data.binding.revision, 1)
+  // 4. verify when displayName changed refreshes binding and bumps revision
+  session({ identity: identity('9007199254740993002', '合成账号乙新昵称') })
+  const refreshed = await request(path, { ...base, profileId: profiles[1].id, expectedRevision: 1, action: 'verify' })
+  assert.equal(refreshed.code, 200)
+  assert.equal(refreshed.data.status, 'verified')
+  assert.equal(refreshed.data.binding.displayName, '合成账号乙新昵称')
+  assert.equal(refreshed.data.binding.revision, 2)
+  // 5. verify when logged out returns awaiting_login without erroring
+  session({ reason: 'login_required' })
+  const loggedOut = await request(path, { ...base, profileId: profiles[1].id, expectedRevision: 2, action: 'verify' })
+  assert.equal(loggedOut.code, 200)
+  assert.equal(loggedOut.data.status, 'awaiting_login')
+  // 6. connect when already logged in binds immediately in a single call
+  assert.equal((await request(path, { action: 'unbind', ...base, expectedRevision: 2 })).code, 200)
+  session({ identity: identity('9007199254740993002', base.account) })
+  const instant = await request(path, { ...base, profileId: profiles[1].id, expectedRevision: null, action: 'connect' })
+  assert.equal(instant.code, 200)
+  assert.equal(instant.data.status, 'verified')
+  assert.equal(instant.data.binding.profileId, profiles[1].id)
   session()
 })

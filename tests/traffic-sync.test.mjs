@@ -421,6 +421,52 @@ test('account partial pages and failed identity checks preserve the latest full 
   assert.deepEqual(saved().history[0].metrics, { 账号观看人数: 8 })
 })
 
+test('daily changes backfill independent series, keep native net and never roll back on replay', async t => {
+  const f = fixture(t, [work('post', 'xhs')])
+  const point = { platform: 'xhs', account: 'fixture', date: '2026-03-01', source: 'chart', capturedAt: '2026-05-31T16:00:00.000Z' }
+  const sync = async (followerChanges, extra = {}) => {
+    f.start('xhs')
+    await f.ok([], { accountId: 'A', followerChanges, ...extra })
+    return f.service.state().task.report
+  }
+  const current = { ...point, date: '2026-06-01', gained: 0, lost: 3, net: null }
+  assert.equal((await sync([{ ...point, gained: 6 }, current])).followerChanges, 2)
+  assert.deepEqual(f.service.followerChanges(), [current, { ...point, gained: 6, lost: null, net: null }])
+  assert.deepEqual(f.service.followerSnapshots(), [])
+  const newer = { ...point, source: 'correction', capturedAt: '2026-06-01T00:05:00+08:00', gained: 2, lost: null }
+  assert.equal((await sync([newer, { ...point, gained: 9, net: -8 }])).followerChanges, 1)
+  assert.equal((await sync([{ ...newer, gained: 12 }, { ...point, gained: 7 }])).followerChanges, 0)
+  await sync([{ ...point, capturedAt: '2026-05-31T15:00:00Z', lost: 0, net: 55 }])
+  const expected = [current, { ...newer, capturedAt: '2026-05-31T16:05:00.000Z', lost: 0, net: -8 }]
+  assert.deepEqual(f.connect().followerChanges(), expected)
+  const follower = { account: 'fixture', accountId: 'A', total: 15, capturedAt: point.capturedAt, source: 'total' }
+  await sync([{ ...point, gained: 1, date: '2026-02-30' }, { ...point, gained: 1, date: '2026-06-02' },
+    { ...point, lost: 5, account: 'other' }, { ...point, lost: 5, platform: 'douyin' },
+    { ...point, date: '2026-04-01', gained: -2, lost: '0', net: 1.5 },
+    { ...point, date: '2026-04-02', gained: 1, capturedAt: '2026-05-31' }], { follower })
+  assert.deepEqual(f.service.followerChanges(), expected)
+  assert.deepEqual(f.service.followerSnapshots().map(p => p.total), [15])
+  await sync([{ ...point, date: '2026-04-03', net: 0 }], { follower: { ...follower, total: -1 } })
+  assert.equal(f.service.followerChanges()[1].net, 0)
+  assert.deepEqual(f.service.followerSnapshots().map(p => p.total), [15])
+})
+
+test('changes survive work list failures but reject changed identities and foreign rows', async t => {
+  const f = fixture(t, [work('post', 'xhs')])
+  const point = { platform: 'xhs', account: 'fixture', date: '2026-06-01', source: 'chart', capturedAt: new Date(startTime).toISOString(), gained: 1 }
+  const failure = { status: 'error', reason: 'list_unverified', platform: 'xhs', account: 'fixture', accountId: 'A' }
+  f.start('xhs')
+  await f.reply({ ...failure, followerChanges: [point] })
+  const other = { ...point, date: '2026-05-31' }
+  for (const extra of [{ accountId: 'B' }, { reason: 'account_changed' }, { account: 'other' }]) {
+    f.start('xhs')
+    await f.reply({ ...failure, ...extra, followerChanges: [other] })
+  }
+  f.start('xhs')
+  await f.ok([], { accountId: 'A', followerChanges: [{ ...other, account: 'other' }, { ...other, platform: 'douyin' }] })
+  assert.deepEqual(f.service.followerChanges(), [{ ...point, lost: null, net: null }])
+})
+
 test('verified account observations survive work-only failures and reject identity mismatches independently', async t => {
   const f = fixture(t, [work('post', 'xhs', { platformWorkId: 'id' })])
   const follower = { account: 'fixture', accountId: 'A', capturedAt: new Date(startTime).toISOString(), source: 'account surface', total: 0 }

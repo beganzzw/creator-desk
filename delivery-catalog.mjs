@@ -12,17 +12,19 @@ function videoVariants(root, locations, read, link, platforms) {
     try { mapping = JSON.parse(read(join(location, '平台画幅.json'))) } catch { mapping = null }
     if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping) ||
         Object.keys(mapping).some(id => !known.has(id))) {
-      return () => ({ assetErrors: ['平台画幅.json 格式错误或含未注册的平台。'] })
+      return (_, declaredOnly) => declaredOnly ? null : { assetErrors: ['平台画幅.json 格式错误或含未注册的平台。'] }
     }
-    return id => {
+    return (id, declaredOnly = false) => {
+      if (declaredOnly && !Object.hasOwn(mapping, id)) return null
       const aspect = mapping[id]
-      if (!['16:9', '9:16'].includes(aspect)) return { assetErrors: [`平台画幅.json 缺少 ${id} 的有效画幅。`] }
+      const videoError = message => ({ assetErrors: [message], assetErrorFields: { video: message } })
+      if (!['16:9', '9:16'].includes(aspect)) return videoError(`平台画幅.json 缺少 ${id} 的有效画幅。`)
       const filename = aspect === '16:9' ? '成片.mp4' : '成片_9x16.mp4'
       const video = files.some(file => file.name === filename) && link(join(location, filename), `视频成片 ${aspect}`)
-      return video ? { video } : { assetErrors: [`${id} 缺少指定成片 ${filename}。`] }
+      return video ? { video } : videoError(`${id} 缺少指定成片 ${filename}。`)
     }
   }
-  return () => ({})
+  return () => null
 }
 
 // Keep the folder as the stable identity and media lookup key even after a rename.
@@ -70,6 +72,11 @@ export function scanDeliveryFolders({ root, directories, read, link, save, platf
           if (!copyText) continue
           channels[platform.id] = { status: 'prepared', copyText, copyFile: link(path, '平台文案'), ...variant(platform.id) }
           break
+        }
+        // An explicit cut also applies when the platform reuses another caption.
+        if (!channels[platform.id] && platform.id !== 'stickers') {
+          const declared = variant(platform.id, true)
+          if (declared) channels[platform.id] = { status: 'pending', ...declared }
         }
       }
       const key = createHash('sha256').update(`${series}/${title}`).digest('hex').slice(0, 20)

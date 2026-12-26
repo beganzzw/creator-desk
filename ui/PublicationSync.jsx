@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { Action, SelectControl } from './FormControls'
-import { channelProgress, ChannelStates, ChannelTimes, editionForPlatform, Logo, stickerCheckedTime, useDesk } from './shared'
+import { channelProgress, ChannelStates, ChannelTimes, Logo, stickerCheckedTime, useDesk } from './shared'
 import { basePlatform } from '../content-key.mjs'
 import { StickerSyncControl, stickerSyncSummary } from './ViewParts'
 
@@ -114,7 +114,7 @@ function PublicationChannels({ platform }) {
   records.sort((a, b) => Number(b.progress.failed) - Number(a.progress.failed))
   return <div className="publication-channels" role="region" aria-label="渠道发布状态">
     {records.map(({ work, id, channel, progress }) => <div className="publication-channel" key={`${work.id}/${id}`}>
-      <Action className="work-title-btn" data-work={work.id} data-edition={editionForPlatform(id)} data-tab="records"><Logo id={id} small />{lookup(id)?.name ?? id} · {work.title}</Action>
+      <Action className="work-title-btn" data-work={work.id} data-channel={id} data-tab="records"><Logo id={id} small />{lookup(id)?.name ?? id} · {work.title}</Action>
       <ChannelStates progress={progress} />
       <div>{channel.account}<ChannelTimes progress={progress} /></div>
     </div>)}

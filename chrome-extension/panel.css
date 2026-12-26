@@ -212,7 +212,12 @@ h2 { font-size: 13.5px; font-weight: 650; }
 [role=status].error { background: var(--crit-bg); color: var(--crit); }
 [role=status].good { background: var(--good-bg); color: var(--good); }
 form { display: grid; gap: 8px; margin-top: 8px; }
-form label { display: grid; gap: 3px; font-size: 12px; color: var(--t2); }
+form label, #match-title-label { display: grid; gap: 3px; font-size: 12px; color: var(--t2); }
+#match-title-label, #publish-title { margin-top: 8px; }
+#title-count { font-size: 12px; color: var(--t2); }
+#title-count.error { color: var(--crit); }
+#title-editor input[aria-invalid="true"] { border-color: var(--crit); }
+#title-editor button:disabled { cursor: default; }
 input:not([type="checkbox"]), select {
   min-width: 0;
   width: 100%;
@@ -227,3 +232,39 @@ form button { justify-self: start; margin-top: 2px; }
 
 .receipt-account-controls { display: grid; gap: 8px; }
 .receipt-account-controls .form-error { margin: 0; }
+
+#copy-source-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--info-bg);
+  color: var(--accent);
+}
+#copy-source-badge.is-dedicated { background: var(--good-bg); color: var(--good); }
+#copy-source-badge.is-fallback { background: var(--bg); color: var(--t2); }
+.copy-source-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+.copy-source-controls select { flex: 1 1 140px; padding: 5px 8px; font-size: 12.5px; }
+#copy-editor { display: grid; gap: 8px; margin-top: 9px; padding-top: 9px; border-top: 1px solid var(--line); }
+#copy-editor label { display: grid; gap: 4px; font-size: 12px; color: var(--t2); }
+#copy-editor textarea {
+  min-width: 0;
+  width: 100%;
+  font: inherit;
+  color: var(--t1);
+  background: #fff;
+  border: 1px solid var(--line2);
+  border-radius: 10px;
+  padding: 7px 9px;
+  line-height: 1.5;
+  resize: vertical;
+}
+#copy-editor textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(0, 113, 227, .12); }

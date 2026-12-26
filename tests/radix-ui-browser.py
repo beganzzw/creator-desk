@@ -36,7 +36,7 @@ class RadixControls(unittest.TestCase):
 
         self.context.route('**/api/**', api)
         self.page.goto(os.environ['DESK_TEST_URL'] + '/#agent/review/data')
-        expect(self.page).to_have_url(os.environ['DESK_TEST_URL'] + '/#archive?view=analytics')
+        expect(self.page).to_have_url(os.environ['DESK_TEST_URL'] + '/#analytics?view=performance')
 
     def test_time_filter_keeps_the_empty_option_and_real_scope(self):
         period = self.page.get_by_role('combobox', name='按发布时间筛选')
@@ -69,6 +69,7 @@ class RadixControls(unittest.TestCase):
         expect(opener).to_be_focused()
 
     def test_dialog_preserves_input_on_backdrop_click(self):
+        self.page.goto(os.environ['DESK_TEST_URL'] + '/#distribution')
         opener = self.page.locator('#new-plan')
         opener.click()
         dialog = self.page.get_by_role('dialog')

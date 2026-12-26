@@ -109,10 +109,12 @@ export function inspectCreatorPage(site, command = null) {
   const createPost = /^\/platform\/post\/create\/?$/.test(location.pathname) && !location.search && !location.hash
   const youtube = site.id === 'youtube'
   const studioRoute = /^\/(?:channel\/UC[\w-]{22}(?:\/(?:content|videos\/(?:upload|short)))?\/?)?$/.test(location.pathname)
-  const onUploadPath = onOrigin && (youtube ? studioRoute : bili ? biliRoute : channels ? createPost : xhs ? xhsRoute : douyin ? douyinFormRoute : wechat ? videoRoute : paths.some(prefix => location.pathname.startsWith(prefix)))
+  const zhihu = site.id === 'zhihu'
+  const zhihuNew = location.origin === 'https://www.zhihu.com' && /^\/upload-video\/?$/.test(location.pathname) && !location.search && !location.hash
+  const onUploadPath = onOrigin && (zhihu ? zhihuNew : youtube ? studioRoute : bili ? biliRoute : channels ? createPost : xhs ? xhsRoute : douyin ? douyinFormRoute : wechat ? videoRoute : paths.some(prefix => location.pathname.startsWith(prefix)))
   const text = (document.body?.innerText ?? '').slice(0, 1200)
   const loginRequired = /login|passport|signin|oauth/i.test(location.pathname + location.search)
-    || ((!onOrigin || wechat || xhs || douyin || bili) && /扫码登录|验证码登录|手机号登录|请先登录/.test(text))
+    || ((!onOrigin || zhihu || wechat || xhs || douyin || bili) && /扫码登录|验证码登录|手机号登录|请先登录/.test(text))
     || (!onOrigin && /登录/.test(text))
 
   const visible = node => node.getClientRects().length && !node.closest('[hidden],[inert],[aria-hidden="true"]') && node.checkVisibility?.({visibilityProperty:true}) !== false
@@ -156,7 +158,21 @@ export function inspectCreatorPage(site, command = null) {
   const pickers = studio ? all(studio,'ytcp-uploads-file-picker').filter(visible) : []
   const picker = pickers.length === 1 ? pickers[0] : null
   const studioInputs = picker ? inputs.filter(n => picker.contains(n)) : []
-  const video = youtube ? (studioInputs.length === 1 ? studioInputs[0] : null) : bili ? (biliInputs.length === 1 ? biliInputs[0] : null) : videos.length === 1 ? videos[0] : fallback ? inputs[0] : null
+  // Zhihu's multi-video drop surface can exist without a persistent file input.
+  const zhButtons = zhihu && onUploadPath ? all(document, 'button,[role="button"],label,a,.Button').filter(n =>
+    visible(n) && n.innerText.trim() === '上传视频' && !n.closest('[disabled],[aria-disabled="true"],[inert]')) : []
+  const zhButton = zhButtons.length === 1 ? zhButtons[0] : null
+  let zhZone = null, zhForm = null
+  for (let node = zhButton?.parentElement; node && node !== document.body; node = node.parentElement) {
+    const label = node.innerText.replace(/\s+/g,'')
+    if (!visible(node)) continue
+    if (/拖(?:放|拽|动|入)[^。]{0,16}视频|视频文件拖(?:放|拽|动|入)/.test(label)) { zhZone = node; break }
+    if (!zhForm && node.matches(forms) && node.querySelector('input[type="file"][accept*="video" i],input[type="file"][accept*=".mp4" i]')) zhForm = node
+  }
+  zhZone ??= zhForm
+  const zhFiles = zhZone ? all(zhZone, 'input[type="file"]').filter(n => !/image\//i.test(n.accept)) : []
+  const zhDrop = zhZone && !zhFiles.length && !zhZone.querySelector('input[type="file"]') && videos.length <= 1 ? zhZone : null
+  const video = zhihu ? (zhFiles.length === 1 ? zhFiles[0] : null) : youtube ? (studioInputs.length === 1 ? studioInputs[0] : null) : bili ? (biliInputs.length === 1 ? biliInputs[0] : null) : videos.length === 1 ? videos[0] : fallback ? inputs[0] : null
   const title = visibleUnique(site.title), body = visibleUnique(site.body)
   const form = youtube ? studio : (video || title || body)?.closest(forms)
   const belongs = node => form && node?.closest(forms) === form && (!node.form || form.contains(node.form))
@@ -215,8 +231,10 @@ export function inspectCreatorPage(site, command = null) {
     all(biliZone, '.upload-area .upload-btn').filter(n => visible(n) && n.innerText.trim() === '上传视频').length === 1
   const studioInput = youtube && video && (!video.accept || acceptsVideo) && !video.closest('[aria-disabled="true"],[inert]') &&
     all(picker,'#select-files-button').filter(n=>visible(n) && !n.matches('[disabled],[aria-disabled="true"]') && !n.querySelector('button:disabled')).length === 1
-  const usableVideo = ready && video && (youtube ? studioInput : bili ? biliInput : channels ? channelInput : xhs ? xhsInput : douyin ? douyinInput : visible(video.parentElement) && (wechat ? editor && videoEditor :
-    (belongs(video) || (videoArea && visible(videoArea)))))
+  const zhInput = zhZone && video && !video.closest(':disabled,[inert],[aria-disabled="true"]') &&
+    (!video.accept || accepts(video,'video/mp4','.mp4')) && !/image\//i.test(video.accept)
+  const usableVideo = ready && (zhihu ? zhDrop || zhInput : video && (youtube ? studioInput : bili ? biliInput : channels ? channelInput : xhs ? xhsInput : douyin ? douyinInput : visible(video.parentElement) && (wechat ? editor && videoEditor :
+    (belongs(video) || (videoArea && visible(videoArea))))))
   const busy = youtube ? studio && (all(studio,'video[src],video source[src],[data-video-id]:not([data-video-id=""]),[role="progressbar"],progress,ytcp-video-metadata-editor,#textbox[contenteditable="true"]').some(n=>visible(n.closest('video') || n)) ||
     /正在上传|上传中|处理中|正在处理|上传完成|检查中|Uploading|Processing|Upload complete/i.test(studio.innerText)) : form && (form.querySelector('video[src],video source[src],[data-video-id]:not([data-video-id=""]),[role="progressbar"],progress') || /上传中|转码中|正在上传|上传成功|重新上传视频|更换视频/.test(form.innerText))
   const occupied = wechat && form && all(form, `${site.title},${site.body}`).some(n => n.value?.trim())
@@ -232,9 +250,13 @@ export function inspectCreatorPage(site, command = null) {
   const biliOccupied = bili && (videos.some(n => n.files.length) || title || body ||
     /正在上传|上传中|转码中|重新上传|更换视频|取消上传|继续投稿|恢复草稿/.test(text) ||
     all(document, 'video[src],progress,[role="progressbar"],.upload-progress,.file-item').some(visible))
-  const selected = Boolean(biliOccupied || channelOccupied || xhsOccupied || douyinOccupied || video?.files.length || store.sent.has('video') || busy || occupied)
+  const zhOccupied = zhihu && (title || body || videos.some(n => n.files.length) ||
+    /正在上传|上传中|转码中|取消上传|继续上传|重新上传|已上传\s*\d+/.test(text) ||
+    all(document,'video[src],progress,[role="progressbar"]').some(visible))
+  const selected = Boolean(zhOccupied || biliOccupied || channelOccupied || xhsOccupied || douyinOccupied || video?.files.length || store.sent.has('video') || busy || occupied)
   const crop = roots.flatMap(root => all(root, '[role="dialog"],dialog,.cropper-container,[class*="crop-dialog"],[class*="crop_modal"]')).some(node => visible(node) && node !== form && !node.contains(form))
-  const uploadProblem = youtube ? (dialogs.length>1 || pickers.length>1 || studioInputs.length>1 ? 'YouTube 有多个上传窗口或文件框，未选择文件。' :
+  const uploadProblem = zhihu ? (crop || all(document,'.Modal-wrapper,dialog[open],[role="dialog"]').some(visible) ? '请先处理知乎页面上的弹窗。' :
+    zhButtons.length > 1 || zhFiles.length > 1 || videos.length > 1 ? '知乎存在多个视频上传入口，未选择成片。' : '') : youtube ? (dialogs.length>1 || pickers.length>1 || studioInputs.length>1 ? 'YouTube 有多个上传窗口或文件框，未选择文件。' :
     studio && all(document,'[role="dialog"],dialog[open]').some(n=>visible(n) && !n.contains(picker || studio) && !(studio.contains(n) && !picker)) ? '请先处理 YouTube 上传窗口上的其他弹窗。' : '') : bili ? (crop || all(document,'.bcc-dialog,.bili-modal,.bcc-modal').some(visible) ? '请先处理 B站投稿页上的弹窗。' :
     biliZones.length > 1 || biliHelpers.length > 1 || biliInputs.length > 1 || (biliZone && videos.length !== biliInputs.length + biliHelpers.length) ? '检测到多个视频上传框，未选择文件。' :
     biliTabs.length && !biliTab ? '请切换到 B站「视频投稿」标签。' : '') : channels ? (crop || channelControls('dialog[open],[role="dialog"],.weui-desktop-dialog').length ? '请先处理视频号页面上的弹窗。' :
@@ -268,17 +290,18 @@ export function inspectCreatorPage(site, command = null) {
   if (command) {
     const { id, slot, phase } = command
     const cover = unique.find(c => c.slot === slot)
-    const input = slot === 'video' ? !uploadProblem && usableVideo && video : cover?.input
+    const input = slot === 'video' ? !uploadProblem && usableVideo && (zhDrop || video) : cover?.input
+    if (zhihu && slot === 'video' && (!command.userInitiated || !command.accountVerified)) return { error: '请在知乎上传页手动点击填写。' }
     if (youtube && (!command.userInitiated || !command.accountVerified)) return { error: '请核对 YouTube 频道后点击填写。' }
     if (bili && (!command.userInitiated || !command.accountVerified)) return { error: '请核实 B站账号后点击填写。' }
     if (wechat && !(command.userInitiated === true && command.accountVerified === true)) return { error: '请点击并核实公众号账号。' }
     if (!input || (cover && command.ratio !== cover.ratio)) return { error: '无法确认唯一上传控件，请手动选择文件并核对裁切。' }
-    if (slot === 'video' ? selected : cover.selected) return { alreadySelected: true, fileName: input.files[0]?.name || '' }
+    if (slot === 'video' ? selected : cover.selected) return { alreadySelected: true, fileName: input.files?.[0]?.name || '' }
     if (input.accept && !accepts(input, command.mime, command.extension)) return { error: '文件格式不符合上传要求，请手动选择。' }
     // Only use explicit file-size limits scoped to the current video picker.
     let maxBytes = 0
     if (slot === 'video') {
-      const zone = picker || biliZone || xhsZone || douyinZone || channelZone || input.parentElement
+      const zone = zhZone || picker || biliZone || xhsZone || douyinZone || channelZone || input.parentElement
       const limits = [Number(input.dataset.maxFileSizeBytes)]
       const pattern = /(?:视频(?:文件)?(?:大小)?|单个文件|文件大小|(?:video )?file size)\s*(?:不超过|不能超过|不得超过|上限为?|最大(?:为)?|≤|up to|limit:?|maximum:?)\s*(\d+(?:\.\d+)?)\s*([MG])i?B\b/gi
       for (const [,size,unit] of (zone?.innerText || '').matchAll(pattern)) {
@@ -290,16 +313,25 @@ export function inspectCreatorPage(site, command = null) {
     }
     if (phase === 'begin') {
       if ([...store.pending.values()].some(t => t.slot === slot || t.input === input)) return { error: '该文件正在传输，未重复上传。' }
-      store.pending.set(id, { slot, input, form, picker, biliZone, biliTab, xhsZone, douyinZone, channelZone, title, body, href: location.href, parts: [] })
+      store.pending.set(id, { slot, input, zhZone, zhButton, zhDrop, form, picker, biliZone, biliTab, xhsZone, douyinZone, channelZone, title, body, href: location.href, parts: [] })
       store.pending.get(id).expiry = setTimeout(()=>store.pending.delete(id), 120000)
       return { ready: true, maxBytes }
     }
     const transfer = store.pending.get(id)
-    if (!transfer || transfer.picker !== picker || (channels && (transfer.channelZone !== channelZone || transfer.title !== title || transfer.body !== body)) || transfer.input !== input || transfer.biliZone !== biliZone || transfer.biliTab !== biliTab || transfer.xhsZone !== xhsZone || transfer.douyinZone !== douyinZone || transfer.form !== form || transfer.href !== location.href || transfer.slot !== slot) return { error: '上传表单已变化，未传入文件。' }
+    if (!transfer || transfer.zhZone !== zhZone || transfer.zhButton !== zhButton || transfer.zhDrop !== zhDrop || transfer.picker !== picker || (channels && (transfer.channelZone !== channelZone || transfer.title !== title || transfer.body !== body)) || transfer.input !== input || transfer.biliZone !== biliZone || transfer.biliTab !== biliTab || transfer.xhsZone !== xhsZone || transfer.douyinZone !== douyinZone || transfer.form !== form || transfer.href !== location.href || transfer.slot !== slot) return { error: '上传表单已变化，未传入文件。' }
     const file = new File(transfer.parts, command.name, { type: command.mime })
     if (!file.size || file.size !== command.size) return { error: '文件传输不完整。' }
     const data = new DataTransfer()
     data.items.add(file)
+    if (zhDrop && slot === 'video') {
+      // Never send both drop and change: each can start a separate upload.
+      store.sent.add(slot)
+      for (const type of ['dragenter','dragover','drop']) {
+        if (!zhZone.isConnected || !zhButton.isConnected || location.href !== transfer.href) return {error:'知乎上传区域已变化，请核对原页。'}
+        zhZone.dispatchEvent(new DragEvent(type,{dataTransfer:data,bubbles:true,cancelable:true,composed:true}))
+      }
+      return { ok:true }
+    }
     input.files = data.files
     store.sent.add(slot)
     store.used.add(input)
@@ -312,6 +344,7 @@ export function inspectCreatorPage(site, command = null) {
   }
   return {
     url: wechat ? location.origin + location.pathname : location.href, onOrigin, onUploadPath, loginRequired,
+    ...(zhihu && { zhAccepted: Boolean(!/上传失败|文件格式不支持|视频不符合/.test(text) && (title || /正在上传|上传中|转码中|取消上传|上传成功/.test(text) || all(document,'progress,[role="progressbar"]').some(visible))) }),
     uploadProblem, hasVideoInput: Boolean(!uploadProblem && usableVideo), hasVideoSelected: selected,
     hasTitle: Boolean(title), hasBody: Boolean(body), hasCoverInput: !!unique.length,
     coverNeedsReview: coverNeedsReview || covers.length !== unique.length,
@@ -328,6 +361,7 @@ export function fillCreatorPage(site, copy, options = {}) {
   const wechat = site.id === 'wechat' || location.hostname === 'mp.weixin.qq.com'
   let editor = globalThis.__deskVideoState?.editor
   const bili = site.id === 'bilibili'
+  if (site.id === 'zhihu' && (!/^\/upload-video\/?$/.test(location.pathname) || location.search || location.hash)) return { error:'知乎发布页已变化，未填入文案。' }
   if (bili && (!/^\/platform\/upload\/video\/frame\/?$/.test(location.pathname) || location.search || location.hash ||
     (!options.copyOnly && editor?.href !== location.href))) return { error: 'B站投稿页已变化，请核对原页。' }
   if (wechat && (site.id !== 'wechat' || location.origin !== 'https://mp.weixin.qq.com' ||
@@ -492,6 +526,7 @@ function mimeFromPath(path) {
 }
 
 function requireVerifiedClick(site, options) {
+  if (site.id === 'zhihu' && (options.userInitiated !== true || options.accountVerified !== true || options.fromAutoStart)) throw Error('请核对知乎账号后手动点击填写。')
   if (site.id === 'youtube' && (options.userInitiated !== true || options.accountVerified !== true || options.fromAutoStart)) throw Error('请核对 YouTube 频道后手动点击填写。')
   if (site.id === 'bilibili' && (options.userInitiated !== true || options.accountVerified !== true || options.fromAutoStart)) {
     throw Error('请核实 B站账号后手动点击填写。')
@@ -508,7 +543,7 @@ function transferChunk(id, bytes) {
   if (!transfer) return false
   clearTimeout(transfer.expiry)
   if (bytes === null) return pending.delete(id)
-  if (!transfer.input.isConnected || transfer.input.files.length || location.href !== transfer.href) return false
+  if (!transfer.input.isConnected || transfer.input.files?.length || location.href !== transfer.href) return false
   transfer.expiry = setTimeout(()=>pending.delete(id), 120000)
   const chunk = Uint8Array.fromBase64 ? Uint8Array.fromBase64(bytes) : Uint8Array.from(atob(bytes), c => c.charCodeAt(0))
   transfer.parts.push(new Blob([chunk]))
@@ -620,7 +655,18 @@ export async function uploadCreatorFile(tabId, site, asset, url, options = {}) {
     if (!cover) {
       const size = await streamVideo(response, begin.maxBytes, site.name, signal, onProgress,
         bytes => invoke(transferChunk, id, base64(bytes)))
-      return await send({ phase: 'finish', size, name })
+      const result = await send({ phase: 'finish', size, name })
+      if (site.id === 'zhihu' && result.ok) {
+        for (let i = 0; i < 24; i++) {
+          signal?.throwIfAborted()
+          const observed = await inspectTab(tabId, site, state.documentId)
+          if (!observed.onUploadPath || observed.loginRequired || observed.uploadProblem) break
+          if (observed.zhAccepted) return result
+          await sleep(300, signal)
+        }
+        throw Error('知乎未确认接收成片，请检查原页上传进度。若仍为空，请手动选片，勿重复上传。')
+      }
+      return result
     }
     const limit = 20 * 1024 * 1024
     if (Number(response.headers.get('content-length')) > limit) {
@@ -695,7 +741,7 @@ export async function checkBlankVideoPage(tabId, site, signal) {
     if (site.id === 'channels' && attempt >= 16 && (!state.hasTitle || !state.hasBody)) throw Error('未识别到视频号短标题或视频描述，请确认已进入「发表动态」。')
     if (site.id === 'youtube') {
       if (attempt >= 60) throw Error('未找到 YouTube 的「选择文件」窗口。请在 Studio 打开「创建 → 上传视频」。')
-    } else if (!['channels','xhs','douyin','bilibili'].includes(site.id) || attempt >= 16) throw Error(`未找到${site.name}的视频上传框，请确认上传区域已加载。`)
+    } else if (!['channels','xhs','douyin','bilibili','zhihu'].includes(site.id) || attempt >= 16) throw Error(`未找到${site.name}的视频上传框，请确认上传区域已加载。`)
     await sleep(300, signal)
   }
 }
@@ -710,7 +756,7 @@ export async function autoPreparePublish(options) {
   await waitForTabLoaded(tabId, signal)
 
   let bound = options.documentId
-  if (site.id === 'channels' || site.id === 'bilibili' || site.id === 'youtube') {
+  if (site.id === 'channels' || site.id === 'bilibili' || site.id === 'youtube' || site.id === 'zhihu') {
     try { bound ??= await checkBlankVideoPage(tabId, site, signal) }
     catch (error) { report('video','error',error.message); throw error }
   }
@@ -738,6 +784,7 @@ export async function autoPreparePublish(options) {
   }
   // Step 1: Upload video if present and not yet uploaded
   const video = draft.assets.find(asset => /\.mp4$/i.test(asset.path))
+  if (site.id === 'zhihu' && (!documentId || !state.hasVideoInput || state.hasVideoSelected || !video || (draft.contentType && draft.contentType !== 'video'))) throw Error(state.uploadProblem || '知乎上传区或成片已变化，未上传。')
   if (site.id === 'youtube' && (!documentId || !state.hasVideoInput || state.hasVideoSelected || !video || (draft.contentType && draft.contentType !== 'video'))) throw Error(state.uploadProblem || 'YouTube 上传区或素材已变化，未上传。')
   if (site.id === 'bilibili' && (!documentId || !state.hasVideoInput || state.hasVideoSelected || !video || (draft.contentType && draft.contentType !== 'video'))) throw Error(state.uploadProblem || 'B站上传区或素材已变化，未上传。')
   if (site.id === 'channels' && (!documentId || !state.hasVideoInput || state.hasVideoSelected || !video || (draft.contentType && draft.contentType !== 'video'))) throw Error('视频号上传区或素材已变化，未上传。')
@@ -753,7 +800,7 @@ export async function autoPreparePublish(options) {
         signal,
         onProgress: (...args) => report('video', 'active', videoProgress(...args)),
       })
-      if (['wechat','xhs','channels','douyin','bilibili','youtube'].includes(site.id) && !up.ok) throw Error('视频选择状态已变化，请手动核对。')
+      if (['wechat','xhs','channels','douyin','bilibili','youtube','zhihu'].includes(site.id) && !up.ok) throw Error('视频选择状态已变化，请手动核对。')
       report('video', 'done', up.alreadySelected ? '成片已在上传队列中' : '成片已交给发布页上传')
     } else {
       report('video', 'warn', '未检测到视频上传框，请确认当前在上传页或手动选片')

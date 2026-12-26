@@ -1,5 +1,6 @@
 import { Fragment, useState } from 'react'
 import { Action, FilterSelect, PageHead } from './ViewParts'
+import { InlineSkeleton, StorageBodySkeleton } from './LoadingSkeleton'
 import { Modal, DialogHeader, Cancel } from './DialogParts'
 import { useDesk } from './shared'
 import { indexProjects, size } from './WorkStorage'
@@ -349,6 +350,7 @@ export default function Storage({ filter, setFilter, request, refresh: refreshCa
     {job && !confirm && <div className="panel storage-current"><JobReport job={job} busy={busy} retry={preview}>
       {active ? cancel(job.id, job.kind === 'cleanup' ? '取消清理' : '取消预检') : <Action className="btn btn-pill" onClick={dismiss}>关闭</Action>}
     </JobReport></div>}
+    {!data && !projects.error && projects.loading && <StorageBodySkeleton nested />}
     {data && <Capacity projects={all} volume={data.volume} measured={!!all.length || scan?.status === 'done'}
       filterStatus={filter.status ?? ''} onFilterStatus={value => setFilter({ ...filter, status: value })} />}
     {historyOpen && <section className="panel storage-history" aria-label="清理记录">
@@ -357,7 +359,7 @@ export default function Storage({ filter, setFilter, request, refresh: refreshCa
         <Action className="btn btn-pill" onClick={() => setHistoryOpen(false)}>收起</Action>
       </div>
       {history.error ? <p role="alert" className="form-error">{history.error} <Action onClick={refresh}>重试</Action></p>
-        : history.loading ? <p role="status">正在读取记录…</p> : !history.data?.jobs.length ? <p className="empty-state">暂无清理记录</p>
+        : history.loading ? <InlineSkeleton label="正在读取记录…" rows={2} card /> : !history.data?.jobs.length ? <p className="empty-state">暂无清理记录</p>
           : history.data.jobs.map(record => {
             const purge = record.items.some(isPurge)
             const removal = record.items.some(isProject)

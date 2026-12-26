@@ -189,11 +189,12 @@ export function readPlatformResult({ origin, platform, contentType, title, body 
       return {...base,status:'published',scheduledAt:'',submittedAt:wall(a.ptime),url:`https://www.bilibili.com/video/${id}`}
     } catch { return reject('无法核实 B站登录账号或稿件列表，请在视频管理页重试。') }
   }
-  const wx = platform === 'wechat' && path === '/cgi-bin/home' && ['video','image_set'].includes(contentType) && all('.publish_hover_content .weui-desktop-mass-media').length > 0
+  const wx = platform === 'wechat' && path === '/cgi-bin/home' && ['video','image_set','article'].includes(contentType) && all('.publish_hover_content .weui-desktop-mass-media').length > 0
   const clean = value => value.replace(/\u00a0/g, ' ').trim()
   const wxTitle = 'a.weui-desktop-mass-appmsg__title > span:first-child'
-  const wxKind = contentType === 'image_set' ? '贴图' : '视频'
-  const wxClass = contentType === 'image_set' ? '.weui-desktop-mass-img:not(.weui-desktop-mass-video)' : '.weui-desktop-mass-video:not(.weui-desktop-mass-img)'
+  const wxKind = {article:'文章',image_set:'贴图',video:'视频'}[contentType]
+  const wxClass = contentType === 'article' ? '.weui-desktop-mass-appmsg:not(.weui-desktop-mass-img,.weui-desktop-mass-video)' :
+    contentType === 'image_set' ? '.weui-desktop-mass-img:not(.weui-desktop-mass-video)' : '.weui-desktop-mass-video:not(.weui-desktop-mass-img)'
   const models = new Map()
   if (['kuaishou','douyin','channels'].includes(platform) && Array.isArray(projections)) {
     const items = roots.flatMap(root => [...root.querySelectorAll(cards)])
@@ -248,6 +249,56 @@ export function readPlatformResult({ origin, platform, contentType, title, body 
     candidates = shortMatches.length ? shortMatches : all(containers).filter(channelDescMatch)
   } else {
     candidates = all(containers).filter(row => rowTitles(row).includes(title.trim()))
+  }
+  // Zhihu renders thumbnail-only cards. The manager stores the title on the text
+  // block of a pin, while the public detail stores it in the text itself.
+  if (platform === 'zhihu' && contentType === 'video' && management.test(path) && explain && all('.CreationManage-CreationCard').length) {
+    return readZhihuPin()
+  }
+  async function readZhihuPin() {
+    if (scheduledAt || location.search || location.hash) return reject('请在知乎视频管理页核对预约或筛选条件。')
+    const href = location.href, list = () => all('.CreationManage-CreationCard'), initial = list()
+    const links = card => shown(card,'a[href*="/pin/"]').filter(n => n.origin===origin && /^\/pin\/[1-9]\d{0,31}\/?$/.test(n.pathname))
+    const ids = card => [...new Set(links(card).map(a=>a.pathname.split('/')[2]))]
+    const get = async path => {
+      const res = await fetch(origin + path,{credentials:'same-origin',redirect:'error',cache:'no-store',signal:AbortSignal.timeout(6000)})
+      if (!res.ok) throw Error()
+      return res.json()
+    }
+    const expected = account ? [account] : accounts
+    const changed = '知乎视频列表已变化，请刷新后重新读取。'
+    try {
+      const [me, page] = await Promise.all([get('/api/v4/me'),get('/api/v4/creators/creations/v2/zvideo?limit=10&offset=0&sort_type=created')])
+      if (!me.name || typeof me.id!=='string' || !/^[a-f0-9]{32}$/i.test(me.id) || !Array.isArray(expected) || !expected.includes(me.name) ||
+          all('.CreatorHomePersonalProfile-name,.CreatorHomePersonalProfile-userName').some(n=>text(n)!==me.name)) return reject('知乎登录账号与工作台账号不一致。')
+      const rows = page.data
+      if (!Array.isArray(rows) || page.paging?.is_end!==true || page.paging.totals!==rows.length || rows.length!==initial.length || rows.length>10) return reject('知乎视频列表不完整，无法核对唯一标题。')
+      const blocks = (item,type) => item.content?.filter(b=>b.type===type) || []
+      const single = (item,type) => { const items=blocks(item,type); return items.length===1 ? items[0] : null }
+      if (rows.some(r=>r.type!=='pin' || !normSpace(single(r.data,'text')?.title) || !single(r.data,'video'))) return reject('知乎视频列表未提供可核对的标题和视频信息，请勿重复上传。')
+      const matches = rows.filter(r=>normSpace(single(r.data,'text').title)===normSpace(title))
+      if (matches.length!==1) return reject(matches.length?'知乎有多条同名视频，无法唯一确认。':'知乎视频标题与备稿不一致。')
+      const row = matches[0], {id,created_time:created} = row.data, video = single(row.data,'video')
+      if (typeof id!=='string' || !/^[1-9]\d{0,31}$/.test(id) || row.data.url_token!==id || rows.some(r=>r!==row && r.data.id===id) ||
+          typeof video.video_id!=='string' || !/^[1-9]\d{0,31}$/.test(video.video_id)) return reject('知乎作品 ID 或视频 ID 无法核实。')
+      const cards = initial.filter(n=>ids(n).includes(id))
+      if (cards.length!==1 || ids(cards[0]).length!==1) return reject('知乎卡片缺少唯一作品链接，请等待审核状态更新后重新读取。')
+      const card=cards[0], snapshot=text(card), reviewing=/^(审核中|待审核|正在审核)$/m.test(snapshot)
+      if (!/^发布于/m.test(snapshot) || /失败|未通过|定时|预约|草稿|删除|撤回|仅自己|私密|不可见|违规|下架/.test(snapshot) ||
+          !Array.isArray(row.status) || row.status.some(s=>!reviewing || !['审核中','待审核','正在审核'].includes(s))) return reject('知乎视频状态无法确认，请核对审核和可见范围。')
+      const at=stamp(String(created))
+      if (!Number.isSafeInteger(created) || !at || at.ms>now || (at.ms+at.precision<=startedAt && !(lookupToday && at.minute.slice(0,10)===new Date(now+28800000).toISOString().slice(0,10)))) return reject('知乎缺少本次准确提交时间或时间超出范围。')
+      const pin = await get(`/api/v4/pins/${id}`)
+      const detail=single(pin,'video'), caption=single(pin,'text')
+      if (pin.author?.id!==me.id) return reject('知乎视频作者与登录账号不一致。')
+      if (pin.type!=='pin' || pin.id!==id || pin.created!==created || detail?.video_id!==video.video_id ||
+          ![caption?.title,caption?.own_text,caption?.content].some(t=>normSpace(t)===normSpace(title))) return reject('知乎作品详情与管理列表不一致。')
+      if (pin.is_deleted!==false || pin.view_permission!=='all' || pin.state!=='normal' || pin.regulate_info?.is_regulating!==false ||
+          detail.status!=='success' || video.status!=='success') return reject('知乎尚未确认视频公开状态，请稍后重新读取。')
+      const current=list()
+      if (href!==location.href || current.length!==initial.length || current.some((n,i)=>n!==initial[i]) || !card.isConnected || text(card)!==snapshot || unique(ids(card))!==id) return reject(changed)
+      return {status:reviewing?'queued':'published',...(reviewing && {reviewStatus:'reviewing'}),account:me.name,submittedAt:at.minute,scheduledAt:'',url:reviewing?'':`${origin}/pin/${id}`,platformWorkId:id}
+    } catch { return reject('无法读取知乎视频列表或作品详情，请确认登录并稍后重试。') }
   }
   if (!candidates.length) return reject(wx ? `公众号首页未找到${wxKind}「${title.trim()}」。` : `${labelName}管理页未找到「${title.trim()}」，请核对实际标题。`)
   if (candidates.length !== 1) return reject(`${labelName}有多条同名作品，无法唯一确认。`)
@@ -328,11 +379,16 @@ export function readPlatformResult({ origin, platform, contentType, title, body 
     if (!/^[1-9]\d{0,19}$/.test(id) || !/^[1-9]\d{0,2}$/.test(index) || !/^[1-9]\d{9}$/.test(seconds)) return null
     const ms = Number(seconds)*1000
     const at = beijing(ms), today = beijing(now).slice(0,10)
-    if (ms > now || (ms+1000 <= startedAt && !(lookupToday && at.slice(0,10) === today))) return reject('发表时间早于本次操作，只能补读北京时间当天的记录。')
     const day = at.slice(0,10)
-    if (label !== at.replace('T',' ') && !(day === today && label === `今天 ${at.slice(11)}`) &&
+    const historical = contentType === 'article' && explain && lookupToday && lookupHistory && day < today
+    if (ms > now || (ms+1000 <= startedAt && !historical && !(lookupToday && day === today))) return reject('发表时间早于本次操作，未填入回执。')
+    const weekday = '日一二三四五六'[new Date(ms+28800000).getUTCDay()]
+    const [,month,date] = day.split('-')
+    const recentLabel = historical && ((day >= beijing(now-6*86400000).slice(0,10) && label === `星期${weekday} ${at.slice(11)}`) ||
+      (day.slice(0,4)===today.slice(0,4) && label === `${Number(month)}月${Number(date)}日`))
+    if (!recentLabel && label !== at.replace('T',' ') && !(day === today && label === `今天 ${at.slice(11)}`) &&
         !(day === beijing(now-86400000).slice(0,10) && label === `昨天 ${at.slice(11)}`)) return reject('页面显示时间与公众号发表时间不一致。')
-    return {status:'published', account:actualAccount, submittedAt:at, scheduledAt:'', url:url.href, platformWorkId:`${id}:${index}`}
+    return {status:'published', ...(historical && {historical:true}), account:actualAccount, submittedAt:at, scheduledAt:'', url:url.href, platformWorkId:`${id}:${index}`}
   }
 
   const types = field(row, 'data-content-type data-type', '.content-type,.work-type,.note-type,.post-type,[data-field="type"],[data-field="contentType"]')
@@ -474,6 +530,14 @@ export function readPlatformResult({ origin, platform, contentType, title, body 
     shown(timeRows[0],'.note-card__time').length===1 && row.hasAttribute('data-impression')
   if (reviewBadge && nativeTimes.size && !reviewing) return reject('笔记审核中，未能核实同一条笔记的定时发布时间。')
   if (nativeCard && nativeTimes.size && /审核失败|未通过|不通过|失败|取消|撤销|撤回|已发布|已公开|已过期/.test(otherText)) return reject('笔记的定时与其他状态冲突，请核对笔记管理。')
+  // An unlabelled date in 全部 is ambiguous. Only the explicit 已发布 pane
+  // can corroborate a native note without an individual publication badge.
+  const publishedPane = nativeCard && explain && lookupToday && !scheduledAt && row.hasAttribute('data-impression') &&
+    row.closest('.notes-container .d-tabs-pane > .content') && timeRows.length===1 &&
+    shown(timeRows[0],'.note-card__time').length===1 && !shown(row,'.note-card__schedule').length &&
+    !nativeTimes.size && !/审核中|待审核|失败|未通过|定时|撤回|已删除|仅自己可见|私密/.test(otherText) &&
+    /^已发布(?:\s*[（(]?\d+[)）]?)?$/.test(unique(shown(row.closest('.notes-container'),'.tab-list .tab-item--active').map(text)) || '')
+  if (publishedPane && !states.length) states.push('published')
   // Treat moderation, upload completion and release as independent evidence on one row.
   const phases = {}
   const phaseError = `${labelName}审核、预约或发布状态冲突。`
@@ -529,7 +593,7 @@ export function readPlatformResult({ origin, platform, contentType, title, body 
     const rangeError = `${labelName}提交或发布时间不在本次操作范围内。`
     if (schedules.length || parsed.some(t => t.ms > now)) return reject(rangeError)
     const outside = parsed.some(t => t.ms + t.precision <= startedAt &&
-      !(lookupToday && independent && t.minute.slice(0,10) === beijingMin(now).slice(0,10)))
+      !(lookupToday && (independent || publishedPane) && t.minute.slice(0,10) === beijingMin(now).slice(0,10)))
     if (outside) {
       if (!lookupHistory || !lookupToday || !dyCaption || scheduledAt || status !== 'published' || model.statusValue !== 102 ||
           model.type !== contentType || model.title !== title.trim() || model.created * 1000 > now ||
@@ -570,6 +634,7 @@ export function readPlatformResult({ origin, platform, contentType, title, body 
   const formats = { zhihu:/^[1-9]\d{0,31}$/,kuaishou:/^[A-Za-z0-9][\w-]{0,127}$/,channels:/^(?:export\/)?[\w-]{1,128}$/, xhs: /^[a-f\d]{24}$/i, douyin: /^[1-9]\d{0,19}$/, bilibili: contentType === 'video' ? /^BV[\da-zA-Z]{10}$/ : contentType === 'article' ? /^cv[1-9]\d{0,19}$/ : /^[1-9]\d{0,19}$/ }
   if (typeof platformWorkId !== 'string' || !(formats[platform] ?? /^[\w-]{1,128}$/).test(platformWorkId) ||
       /^(?:0+|null|undefined)$/i.test(platformWorkId) || new Set(urls).size > 1) return reject(`${labelName}作品 ID 缺失、格式错误或与链接冲突。`)
+  if (status === 'published' && !urls.length && publishedPane) urls.push(`https://www.xiaohongshu.com/explore/${platformWorkId}`)
   if (status === 'published' && !urls.length && dyCaption && model.statusValue===102) urls.push(`https://www.douyin.com/${contentType==='video'?'video':'note'}/${platformWorkId}`)
   if (status === 'published' && !urls.length && platform === 'kuaishou' && model?.id && /^3x[a-z0-9]+$/i.test(platformWorkId)) urls.push(`https://www.kuaishou.com/short-video/${platformWorkId}`)
   if (status === 'published' && !urls.length && !channelsNativePublished) return reject(`${labelName}缺少可核实的公开链接。`)

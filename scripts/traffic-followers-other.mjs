@@ -1,6 +1,7 @@
 // Page lifecycle, scheduling and persistence belong to the caller. A result is one
 // current account observation. Only native IDs verified by the creator surface are returned.
 const homes = {
+  zhihu: 'https://www.zhihu.com/creator/followers',
   channels: 'https://channels.weixin.qq.com/platform',
   wechat: 'https://mp.weixin.qq.com/',
   youtube: 'https://studio.youtube.com/',
@@ -119,12 +120,37 @@ async function verifyYouTubeHandle(page, accountId, name, handle) {
   throw Error('account_unverified')
 }
 
+async function zhihuFollowers({home,account}) {
+  if (location.origin+location.pathname!==home) return {error:'creator_page_unverified'}
+  const read=async path=>{
+    const r=await fetch(path,{credentials:'same-origin',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(6500)})
+    return r.ok ? r.json() : null
+  }
+  const me=await read('/api/v4/me')
+  if (!me || !/^[a-f0-9]{32}$/i.test(me.id)) return {error:'account_unverified'}
+  if (me.name!==account) return {error:'account_mismatch'}
+  const path='/api/v4/creators/analysis/aggregation/tab/follow'
+  const [summary,detail]=await Promise.all([read(path),read(path+'/detail').catch(()=>null)])
+  const last=await read('/api/v4/me')
+  if (last?.id!==me.id || last.name!==account) return {error:'account_changed'}
+  const total=summary?.follow?.total
+  if (summary?.type!=='follow' || !Number.isSafeInteger(total) || total<0) return {error:'followers_unavailable'}
+  const rows=Array.isArray(detail?.List)?detail.List.slice(0,31).map(r=>({date:r.date,gained:r.post_follow,lost:r.cancel_follow})):[]
+  return {account,accountId:me.id,total,rows,capturedAt:new Date().toISOString(),source:'知乎 · 关注者分析'}
+}
+
 export async function readOtherFollowers(page, { platform, account }) {
   if (!Object.hasOwn(homes, platform)) throw Error('unsupported_platform')
   if (typeof account !== 'string' || !account.trim()) throw Error('account_unverified')
   const qualified = platform === 'youtube' && /^(.+) \((@[^\s@()]+)\)$/u.exec(account)
   const home = homes[platform], request = { platform, account: qualified ? qualified[1] : account, home }
   await page.goto(home)
+  if (platform==='zhihu') {
+    const {rows,...result}=await page.evaluate(zhihuFollowers,request)
+    if (result.error) throw Error(result.error)
+    const {dailyChanges}=await import('./traffic-fan-changes.mjs')
+    return {...result,changes:dailyChanges(platform,account,result.source,result.capturedAt,rows)}
+  }
   const deadline = Date.now() + 9000
   let reason = 'account_unverified', seenId
   do {

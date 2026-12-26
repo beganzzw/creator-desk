@@ -160,6 +160,32 @@ class Result(unittest.TestCase):
         for bad in [card+card,card.replace('今天','昨天'),card.replace('今天','昨天').replace('1780329617','1780243217'),card.replace('00:00','00:01'),card.replace('已发表','已撤回'),card.replace('mass-video','mass-photo'),card.replace('item_idx=1','item_idx=1&item_idx=2'),card.replace('/s/demo','/s/demo?token=test'),card.replace('mpunderline','wrong')]:
             self.assertIsNone(self.read(bad,**args))
 
+    def test_xhs_explicit_public_pane(self):
+        card = f"""<section class="notes-container"><div class="tab-list"><span class="tab-item--active">已发布</span></div>
+          <div class="d-tabs-pane"><div class="content"><div class="note-card" data-impression='{{"noteTarget":{{"value":{{"noteId":"{NOTE}","noteType":"video"}}}}}}'>
+          <span class="note-card__title">合成标题</span><div class="note-card__row--time"><span class="note-card__time">2026-06-02 08:01</span></div></div></div></div></section>"""
+        args = dict(explain=True,lookupToday=True)
+        self.assertEqual(self.read(card,**args)['url'],URL)
+        self.assertIsNone(self.read(card))
+        for bad in [card.replace('已发布','全部'),card.replace('08:01','08:08'),card.replace('06-02','06-01'),card.replace('08:01','08:01 审核中'),card+card]:
+            self.assertNotIn('status',self.read(bad,**args) or {})
+
+    def test_wechat_article_yesterday(self):
+        host='https://mp.weixin.qq.com'
+        args=dict(origin=host,site=host,platform='wechat',path='/cgi-bin/home',title='测试 AI 文章',contentType='article',explain=True,lookupToday=True,lookupHistory=True)
+        card="""<div class="publish_hover_content"><em class="weui-desktop-mass__time">昨天 00:00</em>
+          <span class="weui-desktop-mass__status_text">已发表</span>
+          <div class="weui-desktop-mass-media weui-desktop-mass-appmsg">
+          <a class="weui-desktop-mass-appmsg__title" href="/s/demo"><span>测试&nbsp;AI&nbsp;文章</span><span>原创</span></a>
+          <a href="/cgi-bin/mpunderline?send_time=1780243217&appmsg_id=123&item_idx=1">0</a></div></div>""".replace('href="/', 'href="'+host+'/')
+        expected=dict(status='published',historical=True,account='合成账号',submittedAt='2026-06-01T00:00',scheduledAt='',url=host+'/s/demo',platformWorkId='123:1')
+        for label in ['昨天 00:00','星期一 00:00','6月1日']:
+            self.assertEqual(self.read(card.replace('昨天 00:00',label),**args),expected)
+        for bad in [card+card,card.replace('昨天','今天'),card.replace('00:00','00:01'),card.replace('已发表','已撤回'),card.replace('mass-appmsg"','mass-img"'),card.replace('item_idx=1','item_idx=1&item_idx=2'),card.replace('/s/demo','/s/demo?token=test')]:
+            self.assertNotIn('status',self.read(bad,**args) or {})
+        for change in [dict(explain=False),dict(lookupToday=False),dict(lookupHistory=False),dict(account='其他账号'),dict(scheduledAt='2026-06-01T00:00'),dict(contentType='video'),dict(title='测试 AI')]:
+            self.assertNotIn('status',self.read(card,**{**args,**change}) or {})
+
     def test_wechat_timer_and_image_set(self):
         host='https://mp.weixin.qq.com'
         args=dict(origin=host, site=host, platform='wechat', path='/cgi-bin/home', contentType='image_set',lookupToday=True)

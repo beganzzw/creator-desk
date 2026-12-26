@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { registerMaterial } from './work-edition-assets.mjs'
+import { registerMaterial } from './material-files.mjs'
 import { canonicalAccount } from './accounts.mjs'
 import { scanAiDeliveries } from './ai-catalog.mjs'
 import { discoverVlogs, discoverInvestigations, discoverColab } from './series-deliveries.mjs'
@@ -195,7 +195,25 @@ export function loadCatalog(overrides, manualWorks = [], applyStickerSources) {
     if (!platform.contentType && platform.id !== 'stickers' && plan.status === 'prepared' && !work.video &&
         !work.channels[plan.platform] && Object.values(work.channels).some(c => c.contentType) &&
         !plan.account && !plan.receiptEvidence && !plan.note && !plan.scheduledAt && !plan.url) continue
-    const channel = work.channels[plan.platform] ?? (platform.contentType ? missingContent(platform.contentType) : {})
+    let channel = work.channels[plan.platform]
+    if (!channel && platform.contentType) {
+      const reused = plan.reusedFrom && work.channels[plan.reusedFrom]
+      if (reused && reused.contentType === platform.contentType && !reused.assetErrors?.length) {
+        channel = {
+          contentType: platform.contentType, status: 'pending', title: reused.title, body: reused.body,
+          copyText: reused.copyText, images: reused.images, cover: reused.cover, covers: reused.covers,
+          materialKey: reused.materialKey, reusedFrom: plan.reusedFrom, assetErrors: [],
+        }
+      } else if (plan.reusedFrom && (liveStates.includes(plan.status) || ['booked', 'queued', 'review'].includes(plan.status))) {
+        channel = {
+          contentType: platform.contentType, status: 'pending', title: plan.platformTitle ?? '', body: '',
+          copyText: '', materialKey: '', images: [], reusedFrom: plan.reusedFrom, assetErrors: [],
+        }
+      } else {
+        channel = missingContent(platform.contentType)
+      }
+    }
+    channel ??= {}
     const edits = { ...plan }
     if (platform.contentType) {
       delete edits.contentType

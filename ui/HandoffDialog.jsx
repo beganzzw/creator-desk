@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Cancel, DialogHeader, FormError, Modal, publishPlatforms } from './DialogParts'
-import { editionForPlatform } from '../work-editions.mjs'
 import { Action, FilterSelect } from './ViewParts'
+import { InlineSkeleton } from './LoadingSkeleton'
 import { useDesk } from './shared'
 import QualityReport, { isQualityReport } from './QualityReport'
 import RepairReport, { isRepairReport } from './RepairReport'
@@ -262,8 +262,7 @@ export function HandoffDialog({ work, dialog, request, setDialog }) {
   }, [botId, taskTemplate])
   const active = new Set((catalog.agentTasks ?? []).filter(task => task.workId === work.id &&
     ['queued', 'running', 'awaiting_login', 'awaiting_user'].includes(task.status)).map(task => task.platform))
-  const piBlocked = forPi && !publishPlatforms(work, desk).some(({ id }) => !active.has(id) &&
-    (!dialog?.edition || editionForPlatform(id) === dialog.edition))
+  const piBlocked = forPi && !publishPlatforms(work, desk).some(({ id }) => !active.has(id))
   const invalidRecipient = !choices.some(([id]) => id === botId)
   if (invalidRecipient) choices.push([botId, '所选 Bot 不可用'])
   const maxInstructions = forPi ? piInstructionsLimit : instructionsLimit
@@ -275,7 +274,7 @@ export function HandoffDialog({ work, dialog, request, setDialog }) {
     event.preventDefault()
     if (!canSubmit) return
     if (forPi) {
-      setDialog({ type: 'enqueue', workId: work.id, edition: dialog?.edition, note: text,
+      setDialog({ type: 'enqueue', workId: work.id, note: text,
         parent: dialog?.parent, returnHandoff: { ...dialog, botId, botName, platformId, instructions, instructionsAutofill: autofill.current } })
       return
     }
@@ -364,14 +363,14 @@ export function HandoffDialog({ work, dialog, request, setDialog }) {
         <FormError message={bots.error && `无法读取 Bot 列表。${bots.error}`} />
         <FormError message={write.errorFor('create')} />
       </form>
-      <section className="wide edition-section" aria-labelledby="handoff-history-title">
-        <div className="edition-section-head">
+      <section className="wide dialog-section" aria-labelledby="handoff-history-title">
+        <div className="dialog-section-head">
           <h3 id="handoff-history-title">交接记录</h3>
           <Action disabled={write.busy || history.loading} onClick={history.reload}>刷新记录</Action>
         </div>
         <FormError message={history.error} />
-        {history.loading && <p className="work-sub" role="status">正在读取交接记录…</p>}
-        {!history.loading && !history.error && history.items.length === 0 && <p className="edition-empty">暂无交接记录。</p>}
+        {history.loading && <InlineSkeleton label="正在读取交接记录…" rows={2} compact />}
+        {!history.loading && !history.error && history.items.length === 0 && <p className="section-empty">暂无交接记录。</p>}
         {history.items.map(handoff => <HandoffRecord key={handoff.id} handoff={handoff} disabled={write.busy || history.loading}
           executing={write.target === `quality:${handoff.id}`} repairing={write.target === `repair:${handoff.id}`}
           rechecking={write.target === `recheck-repair:${handoff.id}`}
@@ -530,14 +529,14 @@ function BotRegistry({ bots, piBot, setPiBot, request, close, back = false }) {
         <label className="wide">{registration.name} 的令牌（仅显示一次）<input value={registration.token} readOnly autoComplete="off" spellCheck={false} /></label>
         <div className="wide row-actions"><CopyButton label="复制令牌" text={registration.token} /></div>
       </div>}
-      <section className="wide edition-section" aria-labelledby="registered-bots-title">
-        <div className="edition-section-head">
+      <section className="wide dialog-section" aria-labelledby="registered-bots-title">
+        <div className="dialog-section-head">
           <h3 id="registered-bots-title">已注册 Bot</h3>
           <Action disabled={disabled || readingLimit} onClick={reload}>刷新列表</Action>
         </div>
         <FormError message={bots.error || write.errorFor('registry')} />
-        {bots.loading && <p className="work-sub" role="status">正在读取 Bot 列表…</p>}
-        {!bots.loading && !bots.error && registryBots.length === 0 && <p className="edition-empty">暂无已注册 Bot。</p>}
+        {bots.loading && <InlineSkeleton label="正在读取 Bot 列表…" rows={2} compact />}
+        {!bots.loading && !bots.error && registryBots.length === 0 && <p className="section-empty">暂无已注册 Bot。</p>}
         {registryBots.map(bot => <article key={bot.id} className="channel-detail handoff-bot">
           <div className="channel-top">
             <h4>{bot.name}</h4>

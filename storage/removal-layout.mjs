@@ -2,7 +2,7 @@ import { basename } from 'node:path'
 
 // A production tree can share its parent with published files. Only list known
 // work directories, never infer a deletion target from file sizes or a client path.
-export function removalLayout(row, extra, entries, all) {
+export function removalLayout(row, extra, entries, all, verifiedFlow = false) {
   const base = row.relativePath
   if (!row.workIds.length || !row.projectBytes || row.reason) return
   const deliveries = row.versions.map(v => v.relativePath)
@@ -13,7 +13,9 @@ export function removalLayout(row, extra, entries, all) {
     roots = [base+'/work']
     keep = [base+'/outputs']
   } else if (/^海外历史悬疑\/\d+-[^/]+$/.test(base)) {
-    if (deliveries.length!==2 || new Set(deliveries).size!==2 || !deliveries.every(d=>/^海外历史悬疑\/交付\/[^/]+$/.test(d))) return
+    // A unified package is eligible only after both audited outputs match.
+    if (deliveries.length!==2 && !(verifiedFlow && deliveries.length===1 && row.workIds.length===1)) return
+    if (new Set(deliveries).size!==deliveries.length || !deliveries.every(d=>/^海外历史悬疑\/交付\/[^/]+$/.test(d))) return
     roots = dirs().filter(d=>['assets','work'].includes(d)).map(d=>base+'/'+d)
     keep = deliveries
   } else if (/^ai知识大赏\/白板\/(episodes|build)\/\d+-[^/]+$/.test(base) && deliveries.length===1 && /^ai知识大赏\/交付\/[^/]+$/.test(deliveries[0])) {

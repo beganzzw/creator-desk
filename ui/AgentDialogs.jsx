@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { basePlatform } from '../content-key.mjs'
-import { hasNonVideo, materialKind, nonVideo, materialError, PlatformMaterial } from './PlatformMaterial'
+import { resolveLocalCopy } from '../publish-material.mjs'
+import { hasDedicatedCopy, hasNonVideo, materialKind, nonVideo, materialError, PlatformMaterial } from './PlatformMaterial'
 import { Logo, useDesk } from './shared'
 import { Cancel, DialogHeader, FormError, Modal, publishPlatforms, useDialogSave } from './DialogParts'
 import { FilterSelect } from './ViewParts'
@@ -94,6 +95,8 @@ export function EnqueueDialog({ work, ...props }) {
   const [manual, setManual] = useState(props.dialog?.method === 'manual')
   const [manualId, setManualId] = useState(() => platforms.find(item => item.id === requested)?.id
     ?? platforms.find(({ id }) => ready(id))?.id ?? platforms.find(({ id }) => !materialError(work, id))?.id ?? platforms[0]?.id)
+  const [liveDraft, setLiveDraft] = useState(null)
+  const [copyDirty, setCopyDirty] = useState(false)
   const [botFields, setBotFields] = useState({ note: draft?.note ?? props.dialog?.note ?? '', model: draft?.model })
   const [accounts, setAccounts] = useState(null)
   const [accountsError, setAccountsError] = useState('')
@@ -127,6 +130,18 @@ export function EnqueueDialog({ work, ...props }) {
     return [...new Set([work.channels[id]?.account, work.channels[id]?.configuredAccount].filter(value => value?.trim()))]
   }
   const targetValue = group => ({ account: group.account, id: group.binding?.id ?? null, revision: group.binding?.revision ?? null })
+
+  useEffect(() => {
+    setLiveDraft(null)
+    setCopyDirty(false)
+    if (!manual || !manualId || manualId === 'stickers') return
+    const controller = new AbortController()
+    const query = new URLSearchParams({ workId: work.id, platform: manualId })
+    props.request(`/api/publish?${query}`, undefined, controller.signal).then(data => {
+      if (!controller.signal.aborted && data?.materials && data?.materialKey) setLiveDraft(data)
+    }).catch(() => {})
+    return () => controller.abort()
+  }, [manual, manualId, work.id, props.request])
 
   useEffect(() => {
     if (manual) return
@@ -171,7 +186,7 @@ export function EnqueueDialog({ work, ...props }) {
     else if (bound.length && !target?.account) issue = '请选择目标账号。'
     else if (bound.length && !currentBinding) issue = '目标账号未绑定登录环境。'
     if (nonVideo(work, id) && currentBinding) {
-      const identity = work.channels[id].accountIdentity
+      const identity = work.channels[id]?.accountIdentity
       const mismatch = identity ? identity.nativeType !== currentBinding.nativeType || identity.nativeId !== currentBinding.nativeId
         : originalAccounts(id).some(name => canonicalAccount(basePlatform(id), name, aliases) !== group.account)
       if (mismatch) issue = `所选目标账号与作品登记的${basePlatform(id) === 'wechat' ? '公众号' : '账号'}不一致。`
@@ -230,20 +245,57 @@ export function EnqueueDialog({ work, ...props }) {
     const choices = {}
     const imageKeys = {}
     for (const id of selected) {
-      if (nonVideo(work, id)) imageKeys[id] = work.channels[id].materialKey
+      if (nonVideo(work, id) && work.channels[id]?.materialKey) imageKeys[id] = work.channels[id].materialKey
       const { target, binding, issue } = targetState(id)
       if (issue) return setError(`${desk.platform(id)?.name ?? id} · ${issue}`)
       if (binding && target?.id === binding.id) choices[id] = { id: target.id, revision: target.revision }
     }
     const form = new FormData(event.currentTarget)
-    const data = { workId: work.id, platforms: selected, note: form.get('note').trim(), autoStart: true, model: JSON.parse(form.get('model') || 'null'),
-      ...(plan.timed ? { schedules: schedule.schedules } : {}),
-      ...(Object.keys(imageKeys).length ? { imageKeys } : {}),
-      ...(Object.keys(choices).length ? { accounts: choices } : {}) }
+    const note = form.get('note').trim()
+    const model = JSON.parse(form.get('model') || 'null')
     void save(async () => {
+      for (const id of selected) {
+        if (!nonVideo(work, id) || imageKeys[id]) continue
+        const query = new URLSearchParams({ workId: work.id, platform: id })
+        const fetched = await props.request(`/api/publish?${query}`)
+        if (fetched?.materialKey) imageKeys[id] = fetched.materialKey
+      }
+      const data = { workId: work.id, platforms: selected, note, autoStart: true, model,
+        ...(plan.timed ? { schedules: schedule.schedules } : {}),
+        ...(Object.keys(imageKeys).length ? { imageKeys } : {}),
+        ...(Object.keys(choices).length ? { accounts: choices } : {}) }
       const { catalog } = await props.request('/api/agent/tasks', data)
       return { catalog }
     })
+  }
+  const kindOrder = [['video', '视频'], ['image_set', '图文'], ['article', '文章']]
+  const manualGroups = kindOrder
+    .map(([kind, heading]) => ({ kind, heading, items: platforms.filter(({ id }) => materialKind(work, id) === kind) }))
+    .filter(group => group.items.length > 0)
+  const groupedManual = manualGroups.length > 1
+  const platformName = pid => desk.platform(pid)?.name ?? pid
+  const manualMaterialKey = manualId && nonVideo(work, manualId)
+    ? (liveDraft?.materialKey || work.channels[manualId]?.materialKey || resolveLocalCopy(work, manualId, platformName).materialKey || '')
+    : ''
+  function configureMaterials() {
+    props.setDialog({ type: 'material-paths', workId: work.id, platformId: manualId,
+      parent: { ...props.dialog, platformId: manualId, method: 'manual', scheduledAt: undefined,
+        accountDraft: { platforms: [...selection], targets, schedule: plan, ...botFields } } })
+  }
+  const renderManualChip = ({ id }) => {
+    const problem = materialError(work, id)
+    const base = basePlatform(id)
+    const chipName = groupedManual ? (desk.platformShortNames[base] ?? desk.platform(base)?.name ?? base) : channelName(id)
+    const own = hasDedicatedCopy(work, id)
+    const isPicked = manualId === id && (selected.includes(id) || Boolean(problem && !nonVideo(work, id)))
+    return <label key={id} className={`agent-check${isPicked ? ' is-selected' : ''}`}>
+      <input type="radio" name="platforms" value={id} checked={isPicked}
+        disabled={(Boolean(problem) && (id === 'stickers' || nonVideo(work, id))) || (plan.timed && id === 'stickers') || (copyDirty && id !== manualId)}
+        onChange={() => setManualId(id)} />
+      <Logo id={id} small /><span className="ps-plat-label">{chipName}</span>
+      {own && <span className="ps-own-tag">专属</span>}
+      {problem && <span className="form-error">{problem}</span>}
+    </label>
   }
   const close = next => { if (!busy) props.setDialog(next ?? props.dialog?.returnHandoff ?? null) }
   const invalid = !manual && selected.some(id => targetState(id).issue)
@@ -252,25 +304,25 @@ export function EnqueueDialog({ work, ...props }) {
     <form id="agent-enqueue-form" data-work-id={work.id} onSubmit={submit}>
       <DialogHeader id="agent-enqueue" titleId="agent-enqueue-title" title={manual ? '发布作品' : props.dialog?.returnHandoff ? '交接给 发布 Bot' : '交给发布 Bot'} />
       <div className="ps-sheet">
-        <SchedulePreview work={work} selected={selected} schedule={schedule} />
+        <SchedulePreview work={work} selected={selected} schedule={schedule} previewId={manual ? manualId : null} />
         <div className="ps-main">
         <PublishSchedule schedule={schedule} busy={busy} manual={manual} onMethodChange={changeMethod} />
         {manual ? <>
-          <h3 className="ps-platforms">发布平台</h3>
-          <div id="agent-plat-checks" className="ps-manual" role="radiogroup" aria-label="发布平台">
-            {platforms.map(({ id }) => {
-              const problem = materialError(work, id)
-              return <label key={id} className="agent-check">
-                <input type="radio" name="platforms" value={id} checked={selected.includes(id)}
-                  disabled={Boolean(problem) || (plan.timed && id === 'stickers')}
-                  onChange={() => setManualId(id)} />
-                <Logo id={id} small /><span>{channelName(id)}</span>
-                {problem && <span className="form-error">{problem}</span>}
-              </label>
-            })}
+          <div className="ps-spread ps-platforms"><h3>发布平台</h3>
+            {manualId && manualId !== 'stickers' && !nonVideo(work, manualId) &&
+              <button type="button" className="text-button" disabled={copyDirty} onClick={configureMaterials}>设置{platformName(manualId)}素材</button>}
+          </div>
+          <div id="agent-plat-checks" className={`ps-manual${groupedManual ? ' is-grouped' : ''}`} role="radiogroup" aria-label="发布平台">
+            {groupedManual ? manualGroups.map(group => <div key={group.kind} className="ps-kind-group">
+              <span className="ps-kind-title">{group.heading}</span>
+              <div className="ps-manual-grid">{group.items.map(renderManualChip)}</div>
+            </div>) : platforms.map(renderManualChip)}
           </div>
           {!platforms.length && <FormError message="这件作品暂无可发布的平台。" />}
-          {selected.length === 1 && manualId !== 'stickers' && <PlatformMaterial key={manualId} work={work} id={manualId} />}
+          {selected.length === 1 && manualId !== 'stickers' && <PlatformMaterial key={manualId} work={work} id={manualId}
+            platformName={platformName} editable liveDraft={liveDraft}
+            request={props.request} refresh={props.refresh}
+            onDraftChange={setLiveDraft} onDirtyChange={setCopyDirty} />}
         </> : <>
         <div className="ps-spread ps-platforms">
           <h3>发布平台 <small id="agent-pick-summary">{available.length ? `${platformCount} 个平台 · ${selected.length} 项` : '这件作品当前没有可入队的待发平台'}</small></h3>
@@ -304,9 +356,9 @@ export function EnqueueDialog({ work, ...props }) {
                 {active.has(id) ? <span className="agent-plat-tag queued">队列中</span> : ready(id) && <span className="agent-plat-tag ready">已备稿</span>}
               </label>
               <PlatformTime schedule={schedule} id={id} name={shortName} checked={checked} busy={busy} />
-              {written && (checked || problem || !binding) && <PlatformMaterial work={work} id={id} />}
+              {written && (checked || problem || !binding) && <PlatformMaterial work={work} id={id} platformName={platformName} />}
               {checked && !written && id !== 'stickers' && mixed && <details className="video-preview">
-                <summary>{shortName}素材</summary><PlatformMaterial work={work} id={id} />
+                <summary>{shortName}素材</summary><PlatformMaterial work={work} id={id} platformName={platformName} />
               </details>}
               {!written && problem && <p className="form-error material-issue" role="alert">{problem}</p>}
               {accounts && (checked || (written && !active.has(id) && !problem)) && <>
@@ -348,8 +400,8 @@ export function EnqueueDialog({ work, ...props }) {
           {manual ? <button key="manual" type="button" className="btn btn-primary" id="agent-enqueue-submit"
             data-method="manual" data-launch={work.id} data-channel={manualId}
             data-schedule={schedule.schedules?.[manualId] ?? ''}
-            data-material-key={manualId && nonVideo(work, manualId) ? work.channels[manualId]?.materialKey ?? '' : ''}
-            disabled={selected.length !== 1 || Boolean(timingError)}>打开发布页</button>
+            data-material-key={manualMaterialKey}
+            disabled={selected.length !== 1 || Boolean(timingError || liveDraft?.materialError) || copyDirty}>打开发布页</button>
           : <button key="bot" type="submit" className="btn btn-primary" id="agent-enqueue-submit" disabled={busy || reading || Boolean(accountsError || timingError) || !selected.length || invalid}>启动发布 Bot（{selected.length}）<ScheduleIcon name="arrow" /></button>}
         </footer>
         </div>

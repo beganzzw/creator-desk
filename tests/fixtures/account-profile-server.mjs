@@ -11,6 +11,7 @@ const observation = input => {
   appendFileSync(join(directory, 'session-calls.jsonl'), JSON.stringify(input) + '\n')
   const current = state()
   if (input.action === 'login') return { status: 'awaiting_login', profileId: input.profileId, taskSpaceId: 702, pageLabel: 'p1', reason: 'login_required' }
+  if (input.action === 'inspect' && current.reason === 'login_required' && current.handoffLogin) return { status: 'awaiting_login', profileId: input.profileId, taskSpaceId: 702, pageLabel: 'p1', reason: 'login_required' }
   if (current.reason) return { status: 'error', profileId: input.profileId, reason: current.reason }
   return { status: 'ok', profileId: input.profileId, taskSpaceId: input.taskSpaceId || 701, pageLabel: input.pageLabel || 'p1', identity: current.identity }
 }

@@ -203,6 +203,7 @@ async function run() {
     if (!entry?.name.startsWith(prefix) || entry.ownership !== 'agentDelegatedToUser') fail('invalid_resume')
     space = await takeOverTaskSpace(taskSpaceId)
   } else space = accountBinding ? await taskSpace(prefix + randomUUID(), { profileId: accountBinding.profileId }) : await taskSpace(prefix + randomUUID())
+  let followerChanges=[]
   let handedOff=false, readFailed=false, follower, followerError, observed, rechecking=false, cleanupAllowed=!accountBinding
   const identityFields = () => accountBinding ? { accountBinding, accountId: accountBinding.nativeId,
     ...(job.sourceAccount && { sourceAccount: job.sourceAccount }), observedAccount: observed.name } : {}
@@ -243,6 +244,11 @@ async function run() {
         follower = await read(page, { platform, account: readerAccount })
         if (!follower) fail('followers_unavailable')
         if (follower.account !== readerAccount || (accountBinding && follower.accountId != null && follower.accountId !== accountBinding.nativeId)) fail('account_mismatch')
+        // Optional daily detail must not erase an independently verified total.
+        const {readFanChanges}=await import('./traffic-fan-changes.mjs')
+        const changes=follower.changes ?? await readFanChanges(page,platform,follower).catch(()=>[])
+        delete follower.changes
+        followerChanges=changes.map(row=>({...row,account}))
         if (accountBinding) follower = { ...follower, account, accountId: accountBinding.nativeId, observedAccount: readerAccount }
       } catch (e) {
         if (mode === 'followers' || (accountBinding && /account|owner|identity/.test(safeReason(e)))) throw e
@@ -283,7 +289,7 @@ async function run() {
     }
     await verifyAfter()
     return {status:'ok',platform,...(job.contentType && { contentType: job.contentType }),platformName:platforms[platform][0],account,...(reply.accountId && {accountId:reply.accountId}),...identityFields(),complete:reply.complete,
-      ...(follower && { follower }), ...(followerError && { followerError }),
+      ...(follower && { follower, followerChanges }), ...(followerError && { followerError }),
       rows:mode==='account'?all:[...selected],skipped,...(reply.reason && {reason:safeReason(reply.reason)})}
   } catch(e) {
     readFailed = true
@@ -292,7 +298,7 @@ async function run() {
       // A work-list or detail failure can follow a separately verified account read.
       if (follower && !rechecking && !/account|owner|identity|profile|space/.test(reason)) {
         await verifyAfter()
-        return {status:'error',reason,platform,account,...identityFields(),follower}
+        return {status:'error',reason,platform,account,...identityFields(),follower,followerChanges}
       }
       throw e
     }

@@ -1,5 +1,6 @@
 import React, { useState } from 'react'
 import { useDesk } from './shared'
+import { videoAssets } from '../publish-material.mjs'
 import * as Menu from '@radix-ui/react-dropdown-menu'
 import { Action, FormError, SelectControl } from './FormControls'
 import { ArticleBody, ImageSet, isImageSet } from './PlatformMaterial'
@@ -347,7 +348,8 @@ export function TaskDetails({ entry, work, platformName, checkLabels, onClose, c
   const page = result.pageCheckpoint || result.checkpoint
   const space = result.taskSpaceId || page?.taskSpaceId || result.checkpoint?.taskSpaceId
   const label = result.pageLabel || page?.pageLabel || result.checkpoint?.pageLabel
-  const assets = details?.assets ?? packet?.assets ?? [channel?.video || work?.video, channel?.cover || work?.cover].filter(Boolean)
+  const media = work && !imageTask && !articleTask ? videoAssets(work, task.platform, channel) : null
+  const assets = details?.assets ?? packet?.assets ?? (media ? [media.video, ...media.covers].filter(Boolean) : [])
   const draft = safeHref(details?.draft?.href, true)
   const log = Array.isArray(result.log) ? result.log : []
   const history = log.length ? log : [

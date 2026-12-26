@@ -61,6 +61,18 @@ test('多渠道计划只保存候选，拒绝无效时间、重复渠道、外�
  const m=save({kind:'plan',plans:[p,skip]}).item;assert.ok(decide(m.id,1).items[0].adopted)
  assert.deepEqual(work.channels,{xhs:{status:'prepared'},channels:{status:'prepared'}})
 })
+test('仅设平台素材也能预检与保存快照，删除配置后不能采用旧稿',t=>{
+ const {work,run,save,decide}=fixture(t)
+ work.platformMaterials={youtube:{paths:{video:'备用.mp4'}}}
+ const platform='youtube'
+ assert.deepEqual(run({workId:'one',action:'preflight',platform}).errors,[])
+ const first=save({kind:'material',platform,expectedKey:'v1'}).item
+ assert.equal(first.materials[0].platform,platform)
+ assert.equal(work.channels[platform],undefined)
+ delete work.platformMaterials[platform]
+ assert.equal(decide(first.id,1).code,409)
+ assert.ok(run({workId:'one',action:'preflight',platform}).error)
+})
 test('已有草稿阻止彻底删除；清理锁阻止插入',t=>{
  const {db,work,save}=fixture(t);const g=taskGuards(db,'.',()=>[])
  g.reserve(['one'],true);assert.throws(()=>save(),/storage_locked/);g.release();assert.ok(save().item)

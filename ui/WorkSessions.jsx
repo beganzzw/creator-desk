@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { Action, FormError, SelectControl } from './FormControls'
+import { InlineSkeleton } from './LoadingSkeleton'
 import { DialogHeader, Modal } from './DialogParts'
 
 const endpoint = '/api/creative-sessions'
@@ -307,11 +308,11 @@ export function WorkSessions({ workId }) {
     <header><h3>关联会话</h3>
       <Action className="btn btn-soft btn-sm" disabled={busy} onClick={() => refresh()}>刷新会话</Action>
     </header>
-    {loading && <p role="status">正在读取会话…</p>}
+    {loading && <InlineSkeleton label="正在读取会话…" rows={2} compact />}
     {data && (data.items.length ? <ul>{data.items.map(item => <li key={item.id}>
       <div>{kinds[item.kind]}<small><time dateTime={item.createdAt}>{new Date(item.createdAt).toLocaleString('zh-CN')}</time> · {modelLabel(item.model)}</small></div>
       <Action className="btn btn-pill btn-sm" disabled={busy} onClick={event => openSession(event, item)}>继续</Action>
-    </li>)}</ul> : !loading && <p className="edition-empty">暂无关联会话</p>)}
+    </li>)}</ul> : !loading && <p className="section-empty">暂无关联会话</p>)}
   </section>
 }
 
@@ -350,7 +351,7 @@ export function PreferencesDialog({ close }) {
     <DialogHeader id="model-preferences" titleId="model-preferences-title" title="模型偏好" closeLabel="关闭模型偏好" />
     <div className="dialog-body" aria-busy={busy}>
       <FormError message={error} />
-      {loading && <p role="status">正在读取模型偏好…</p>}
+      {loading && <InlineSkeleton label="正在读取模型偏好…" rows={4} compact />}
       {preferences && Object.entries(kinds).map(([kind, label]) => {
         const value = modelKey(preferences[kind])
         const options = choices.some(([key]) => key === value) ? choices : [...choices, [value, modelLabel(preferences[kind])]]

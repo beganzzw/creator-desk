@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { closeSync, fstatSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { inspectMaterial } from './work-edition-assets.mjs'
+import { inspectMaterial } from './material-files.mjs'
 import { wechatImageCopy } from './publish-material.mjs'
 
 const digest = data => createHash('sha256').update(data).digest('hex')

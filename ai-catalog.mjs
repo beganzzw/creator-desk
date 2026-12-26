@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { fillContentCover, scanContentChannels } from './content-catalog.mjs'
-import { inspectMaterial } from './work-edition-assets.mjs'
+import { inspectMaterial } from './material-files.mjs'
 import { readdirSync, statSync } from 'node:fs'
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
@@ -122,7 +122,13 @@ export function scanAiDeliveries({ root, directories, read, link, normalizeStatu
       const checked = path && inspectMaterial(root, relative(root, path), kind, resolve(root, pack))
       const channel = channels.xhs ??= { status: 'pending' }
       channel[kind] = checked ? link(checked.path, title, kind) : null
-      if (!channel[kind]) (channel.assetErrors ??= []).push(`${title}文件无效，请核对发布清单。`)
+      if (!channel[kind]) {
+        const message = `${title}文件无效，请核对发布清单。`
+        channel.assetErrors ??= []
+        channel.assetErrorFields ??= {}
+        channel.assetErrors.push(message)
+        channel.assetErrorFields[kind] = message
+      }
     }
     if (reviewing) {
       if (isFile(resolve(root, materials, '小红书封面.png'))) channels.xhs ??= {}

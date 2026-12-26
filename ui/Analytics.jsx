@@ -3,12 +3,13 @@ import { useDesk } from './shared'
 import { Action, PageHead } from './ViewParts'
 import { DialogHeader, Modal } from './DialogParts'
 import AudienceCards, { useAudienceDay } from './AudienceCards'
+import FanAnalytics from './FanAnalytics'
 import OverviewMetrics from './OverviewMetrics'
 import TrafficSync, { useTrafficSync } from './TrafficSync'
 import { Review } from './Review'
 import { ArchiveWorks } from './Views'
 
-const views = [['overview', '运营概况'], ['performance', '作品表现'], ['compare', '作品对比']]
+const views = [['overview', '运营概况'], ['performance', '作品表现'], ['compare', '作品对比'], ['fans', '粉丝分析']]
 
 function Operations() {
   const { catalog } = useDesk()
@@ -42,6 +43,8 @@ export function Analytics({ filter = {}, setFilter, request, refresh }) {
         aria-pressed={view === id} onClick={() => setFilter({ ...filter, view: id })}>{label}</Action>)}
     </div>
     {view === 'overview' && <Operations />}
+    {view === 'fans' && <FanAnalytics initialPlatform={filter.fanPlatform} initialAccount={filter.fanAccount}
+      initialPeriod={filter.fanPeriod} initialDate={filter.fanDate} />}
     {view === 'performance' && <Review filter={filter} setFilter={setFilter} />}
     {view === 'compare' && <ArchiveWorks compare filter={filter} setFilter={setFilter} />}
     {open && <Modal id="analytics-collection" titleId="analytics-collection-title" aria-describedby={undefined} setDialog={close}

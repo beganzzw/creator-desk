@@ -1,4 +1,5 @@
-import { publishingTools } from './publishing-tools.js'
+import { publishingTools, supportsWechatHome } from './publishing-tools.js'
+import { originalTitle, savePublishCopy, savePublishTitle, titleStats } from './title-editor.js'
 import { activeEditor, editorSite, reserveEditor, runEditor } from './manual.js'
 import {
   adaptable,
@@ -32,13 +33,20 @@ let abortController = null
 let accountRequest = 0
 let accountsReady = false
 let receiptSaving = false
+let titleSaving = false
+let copySaving = false
+let titleRefresh
+const titleInput = find('publish-title')
+const copySourceSelect = find('copy-source')
+const copyBodyInput = find('publish-body')
+const copyTopicsInput = find('publish-topics')
 let receiptAccountState = { choices: [], disabled: true, loading: true, error: '' }
 const receiptAccountUI = mountReceiptAccount(find('receipt-account-root'), {
   onValueChange(value) { receipt.elements.account.value = value; tools.accountChanged(); syncReceiptSave() },
   onRefresh() { void loadReceiptAccounts() },
 })
 const tools = publishingTools({
-  context: () => ({ task: current, draft, ready: accountsReady, choices: receiptAccountState.choices, busy: pendingAction || receiptSaving }),
+  context: () => ({ task: current, draft, ready: accountsReady, choices: receiptAccountState.choices, busy: pendingAction || receiptSaving || titleSaving || copySaving }),
   feedback, setStep, updateReceipt() { receiptMode(); syncReceiptSave() },
 })
 const uploaded = new Set()
@@ -133,13 +141,171 @@ function assetRows() {
   }) : [element('p', '工作台暂未归档这件作品的成片或封面。', 'help')]
 }
 
+function sameSelection(a, b) {
+  return a && b && ['tabId','startedAt','workId','platform','origin','materialKey','method','scheduledAt']
+    .every(name => a[name] === b[name])
+}
+
+function titleChanged() {
+  return !find('title-editor').hidden && titleInput.value !== (draft.materials.title || '')
+}
+
+function copyChanged() {
+  if (find('copy-source-bar').hidden || find('copy-editor').hidden) return false
+  return copyBodyInput.value !== (draft.materials.body || '') ||
+    (!written(draft) && copyTopicsInput.value !== (draft.materials.topics || ''))
+}
+
+function titleBlocksFill() {
+  return titleSaving || copySaving || titleChanged() || copyChanged() || titleStats(current.platform, draft.materials.title || '').over
+}
+
+function syncCopy() {
+  const bar = find('copy-source-bar')
+  if (bar.hidden) return
+  const busy = pendingAction || receiptSaving || titleSaving || copySaving
+  const dirty = copyChanged()
+  const isWrittenDraft = written(draft)
+  copySourceSelect.disabled = busy || copySourceSelect.options.length <= 1
+  find('edit-copy').disabled = busy
+  find('edit-copy').textContent = find('copy-editor').hidden ? '编辑正文' : '收起编辑'
+  find('reset-copy').disabled = busy
+  copyBodyInput.disabled = busy
+  copyTopicsInput.disabled = busy
+  find('save-copy').disabled = busy || !dirty || (isWrittenDraft && !copyBodyInput.value.trim())
+  find('save-copy').textContent = copySaving ? '保存中…' : '保存文案'
+  find('cancel-copy').disabled = busy
+}
+
+function syncTitle() {
+  const busy = pendingAction || receiptSaving || titleSaving || copySaving
+  const dirty = titleChanged()
+  const value = titleInput.value.trim()
+  const { length, limit, over } = titleStats(current.platform, titleInput.value)
+  const count = find('title-count')
+  count.textContent = limit ? `${length} / ${limit} 字${over ? ' · 超限' : ''}` : `${length} 字${over ? ' · 超过 256 字' : ''}`
+  count.classList.toggle('error', over)
+  titleInput.setAttribute('aria-invalid', String(over))
+  titleInput.disabled = busy
+  find('save-title').disabled = busy || !dirty || over || (!value && draft.materials.title === originalTitle(draft))
+  find('save-title').textContent = titleSaving ? '保存中…' : '保存标题'
+  find('reset-title').hidden = draft.materials.title === originalTitle(draft)
+  find('reset-title').disabled = busy
+  find('cancel-title').hidden = !dirty
+  find('cancel-title').disabled = busy
+}
+
+async function saveTitle(title) {
+  if (!current || !draft || draft.blocked || pendingAction || receiptSaving || titleSaving || copySaving ||
+      find('title-editor').hidden || (title && titleStats(current.platform, title).over)) return
+  const task = current
+  const original = draft
+  titleSaving = true
+  syncButtons()
+  feedback('title-feedback', '')
+  try {
+    const next = await savePublishTitle(task, original, title)
+    const stored = (await chrome.storage.session.get(key))[key]
+    if (draft !== original || !sameSelection(current, task) || !sameSelection(stored, task)) return
+    const selection = { ...stored, materialKey: next.materialKey, freshTab: false }
+    if (next.sourceMaterialKey) selection.sourceMaterialKey = next.sourceMaterialKey
+    else delete selection.sourceMaterialKey
+    // onChanged may run before set resolves. Consume the refreshed draft exactly once.
+    titleRefresh = { selection, next }
+    await chrome.storage.session.set({ [key]: selection })
+    if (titleRefresh && draft === original && sameSelection(current, task)) await load(selection)
+  } catch (error) {
+    if (draft === original) feedback('title-feedback', error.message, 'error')
+  } finally {
+    titleRefresh = null
+    titleSaving = false
+    if (draft) syncButtons()
+  }
+}
+
+titleInput.addEventListener('input', () => {
+  feedback('title-feedback', '')
+  syncButtons()
+})
+find('save-title').addEventListener('click', () => saveTitle(titleInput.value.trim()))
+find('reset-title').addEventListener('click', () => saveTitle(''))
+find('cancel-title').addEventListener('click', () => {
+  titleInput.value = draft.materials.title || ''
+  feedback('title-feedback', '')
+  syncButtons()
+})
+
+async function saveCopy(patch, closeEditor = false) {
+  if (!current || !draft || draft.blocked || pendingAction || receiptSaving || titleSaving || copySaving ||
+      find('copy-source-bar').hidden) return
+  const task = current
+  const original = draft
+  copySaving = true
+  syncButtons()
+  feedback('copy-feedback', '')
+  try {
+    const next = await savePublishCopy(task, original, patch)
+    const stored = (await chrome.storage.session.get(key))[key]
+    if (draft !== original || !sameSelection(current, task) || !sameSelection(stored, task)) return
+    const selection = { ...stored, materialKey: next.materialKey, freshTab: false }
+    if (next.sourceMaterialKey) selection.sourceMaterialKey = next.sourceMaterialKey
+    else delete selection.sourceMaterialKey
+    if (closeEditor) find('copy-editor').hidden = true
+    titleRefresh = { selection, next }
+    await chrome.storage.session.set({ [key]: selection })
+    if (titleRefresh && draft === original && sameSelection(current, task)) await load(selection)
+  } catch (error) {
+    if (draft === original) feedback('copy-feedback', error.message, 'error')
+  } finally {
+    titleRefresh = null
+    copySaving = false
+    if (draft) syncButtons()
+  }
+}
+
+copySourceSelect.addEventListener('change', () => {
+  const value = copySourceSelect.value
+  if (!draft?.copySource) return
+  const currentVal = draft.copySource.mode === 'fallback' ? '__none__' : (draft.copySource.platform || current.platform)
+  if (value === currentVal) return
+  void saveCopy({ sourcePlatform: value }, true)
+})
+find('edit-copy').addEventListener('click', () => {
+  if (!draft) return
+  const opening = find('copy-editor').hidden
+  if (opening) {
+    copyBodyInput.value = draft.materials.body || ''
+    copyTopicsInput.value = draft.materials.topics || ''
+  }
+  find('copy-editor').hidden = !opening
+  feedback('copy-feedback', '')
+  syncButtons()
+})
+find('reset-copy').addEventListener('click', () => void saveCopy({ reset: true }, true))
+copyBodyInput.addEventListener('input', () => { feedback('copy-feedback', ''); syncButtons() })
+copyTopicsInput.addEventListener('input', () => { feedback('copy-feedback', ''); syncButtons() })
+find('save-copy').addEventListener('click', () => {
+  const patch = { body: copyBodyInput.value, ...(!written(draft) ? { topics: copyTopicsInput.value } : {}) }
+  void saveCopy(patch, true)
+})
+find('cancel-copy').addEventListener('click', () => {
+  copyBodyInput.value = draft.materials.body || ''
+  copyTopicsInput.value = draft.materials.topics || ''
+  find('copy-editor').hidden = true
+  feedback('copy-feedback', '')
+  syncButtons()
+})
+
 function syncButtons() {
+  syncTitle()
+  syncCopy()
   const site = adaptable[draft.platform.id]
   const manual = current.method === 'manual'
   const canPrepare = Boolean((site || written(draft)) && !draft.blocked)
   if (!canPrepare && manual) feedback('feedback', '当前平台视频需在平台手动上传并设置时间。', 'error')
-  const needsCheck = manual || ['wechat','bilibili','youtube'].includes(draft.platform.id)
-  const locked = pendingAction || receiptSaving || (needsCheck && !find('manual-account').checked)
+  const needsCheck = manual || ['wechat','bilibili','youtube','zhihu'].includes(draft.platform.id)
+  const locked = pendingAction || receiptSaving || titleSaving || copySaving || (needsCheck && !find('manual-account').checked)
+  const fillLocked = locked || titleBlocksFill()
   find('extra-only').disabled = locked
   syncReceiptSave()
   find('manual-account-label').hidden = !needsCheck
@@ -152,7 +318,7 @@ function syncButtons() {
 
   find('auto-box').hidden = !canPrepare
   find('fallback-actions').hidden = canPrepare || Boolean(draft.blocked)
-  find('auto-fill-all').disabled = locked
+  find('auto-fill-all').disabled = fillLocked
   find('auto-fill-all').textContent = pendingAction ? '正在自动填好…' : '一键自动填好'
   find('cancel-auto').hidden = !pendingAction
 
@@ -162,15 +328,15 @@ function syncButtons() {
 
   const fileHandedOff = uploaded.has(uploadKey(current))
   find('upload').textContent = fileHandedOff ? '成片已传' : '仅传成片'
-  find('upload').disabled = locked || fileHandedOff
-  find('autofill').disabled = locked
+  find('upload').disabled = fillLocked || fileHandedOff
+  find('autofill').disabled = fillLocked
   find('upload-cover').disabled = locked
 }
 
 function syncReceiptSave() {
   find('add-receipt-account').disabled = receiptSaving || pendingAction || !current || !draft
   receiptAccountUI.update({ ...receiptAccountState, value: receipt.elements.account.value, saving: receiptSaving || pendingAction })
-  receipt.querySelector('[type="submit"]').disabled = pendingAction || receiptSaving || !accountsReady || !receipt.elements.account.value || !current
+  receipt.querySelector('[type="submit"]').disabled = pendingAction || receiptSaving || titleSaving || copySaving || tools.matchPending || !accountsReady || !receipt.elements.account.value || !current
 }
 
 find('add-receipt-account').addEventListener('click', async event => {
@@ -211,6 +377,42 @@ function render() {
   find('draft').hidden = false
   const { work, platform, channel } = draft
   find('title').textContent = work.title
+  find('title-editor').hidden = Boolean(draft.blocked || platform.id === 'stickers' || live.has(channel.status) ||
+    channel.status === 'skipped' || channel.imageTaskId || channel.platformWorkId || channel.reportedWorkId ||
+    channel.publishedAt || channel.submittedAt)
+  titleInput.value = draft.materials.title || ''
+  feedback('title-feedback', '')
+  const editableCopy = !find('title-editor').hidden && Boolean(draft.copySource)
+  find('copy-source-bar').hidden = !editableCopy
+  find('copy-editor').hidden = true
+  feedback('copy-feedback', '')
+  if (editableCopy) {
+    const cs = draft.copySource
+    const badge = find('copy-source-badge')
+    const baseLabel = cs.mode === 'dedicated' ? '本平台专属文案' : cs.mode === 'reused' ? `复用自 · ${cs.label}` : '仅作品标题'
+    badge.textContent = draft.adapted ? `${baseLabel} · 已微调` : baseLabel
+    badge.className = cs.mode === 'dedicated' ? 'is-dedicated' : cs.mode === 'fallback' ? 'is-fallback' : ''
+    const sources = Array.isArray(draft.copySources) ? draft.copySources : []
+    const options = [
+      ...sources.filter(item => item.dedicated).map(item => [item.id, '本平台专属文案']),
+      ...sources.filter(item => !item.dedicated).map(item => [item.id, item.label]),
+      ...(!written(draft) ? [['__none__', '仅作品标题']] : []),
+    ]
+    copySourceSelect.replaceChildren(...options.map(([val, label]) => {
+      const opt = document.createElement('option')
+      opt.value = val
+      opt.textContent = label
+      return opt
+    }))
+    copySourceSelect.hidden = options.length <= 1
+    const selectedVal = cs.mode === 'fallback' ? '__none__' : (cs.platform || current.platform)
+    if (options.some(([val]) => val === selectedVal)) copySourceSelect.value = selectedVal
+    const hasOwn = sources.some(item => item.dedicated)
+    find('reset-copy').hidden = !(draft.adapted || (hasOwn && cs.mode !== 'dedicated') || (cs.mode === 'fallback' && sources.length > 0))
+    copyBodyInput.value = draft.materials.body || ''
+    copyTopicsInput.value = draft.materials.topics || ''
+    find('topics-field').hidden = written(draft)
+  }
   const manual = current.method === 'manual'
   const timed = Boolean(draft.scheduledAt)
   find('manual-account').checked = false
@@ -255,8 +457,8 @@ async function switchToTargetTab() {
   }
 }
 
-async function runAction(action, starting) {
-  if (pendingAction || receiptSaving || draft.blocked) return
+async function runAction(action, starting, usesTitle = false) {
+  if (pendingAction || receiptSaving || titleSaving || copySaving || draft.blocked || (usesTitle && titleBlocksFill())) return
   pendingAction = true
   let finish
   actionFinished = new Promise(resolve => { finish = resolve })
@@ -267,6 +469,7 @@ async function runAction(action, starting) {
   try {
     const latest = await fetchDraft(task.origin, task.workId, task.platform, task)
     if (latest.blocked) throw new Error(latest.blocked)
+    if (usesTitle && titleStats(task.platform, latest.materials.title || '').over) throw Error('发布标题超出字数限制。')
     if (latest.materialKey !== task.materialKey) throw new Error('发布素材已变更，请从工作台重新打开发布页。')
     if (current !== task || abortController.signal.aborted) return
     await action(task, latest, abortController.signal)
@@ -319,9 +522,9 @@ async function prepareManual(scheduleOnly) {
           userInitiated:true, accountVerified:find('manual-account').checked,
           onStep:({step,state,text}) => { if (current === task && step !== 'confirm') setStep(step,state,text) } })
         if (!result.ok || result.warnings.some(w => w.includes('视频'))) throw Error('视频上传状态未确认。')
-        uploaded.add(`${uploadKey(task)}/${tabId}`)
+        uploaded.add(`${uploadKey(task)}/${tabId}/${task.materialKey}`)
       }
-      if (!uploaded.has(`${uploadKey(task)}/${tabId}`)) throw Error('本次尚未核对视频和文案。')
+      if (!uploaded.has(`${uploadKey(task)}/${tabId}/${task.materialKey}`)) throw Error('本次尚未核对视频和文案。')
       await runEditor(task, details, tabId, signal, report, true)
     }
     if (current !== task || signal.aborted) return
@@ -330,7 +533,7 @@ async function prepareManual(scheduleOnly) {
     if (details.scheduledAt) setStep('schedule','done',details.scheduledAt.replace('T',' ') + ' 已回读')
     setStep('confirm','ready','待确认')
     report('')
-  }, '正在核对发布页…')
+  }, '正在核对发布页…', !scheduleOnly)
 }
 
 async function reserveConfirmedVideo(task, site, tabId, signal) {
@@ -344,12 +547,13 @@ async function reserveConfirmedVideo(task, site, tabId, signal) {
 }
 
 async function runAutoFill({ fromAutoStart = false } = {}) {
+  if (!current || !draft || titleBlocksFill()) return
   if (current?.method === 'manual') return fromAutoStart ? undefined : prepareManual(false)
   const site = adaptable[draft?.platform?.id]
   if (!site || draft.blocked) return
   const selection = current
   const wechat = site.id === 'wechat'
-  const confirmedVideo = ['bilibili','youtube'].includes(site.id)
+  const confirmedVideo = ['bilibili','youtube','zhihu'].includes(site.id)
   if ((wechat || confirmedVideo) && (fromAutoStart || !find('manual-account').checked)) return
   const permission = !fromAutoStart && allowCreatorPage(site).catch(error => error)
   if (fromAutoStart && !await hasCreatorPermission(site)) {
@@ -399,7 +603,7 @@ async function runAutoFill({ fromAutoStart = false } = {}) {
         : '请核对封面、发布设置和声明。'
       feedback('feedback', msg, 'good')
     }
-  }, `正在自动准备 ${site.name} 发布页…`)
+  }, `正在自动准备 ${site.name} 发布页…`, true)
 }
 
 function showWatch(watch) {
@@ -457,7 +661,9 @@ async function load(selection) {
     find('empty').hidden = false
     return
   }
-  if (!pendingAction && current?.tabId === selection.tabId && current.startedAt === selection.startedAt && current.workId === selection.workId && current.platform === selection.platform && current.origin === selection.origin && current.materialKey === selection.materialKey && draft) {
+  const refreshed = sameSelection(titleRefresh?.selection, selection) ? titleRefresh.next : null
+  titleRefresh = null
+  if (!refreshed && !pendingAction && sameSelection(current, selection) && draft) {
     current = selection
     if (selection.watch) showWatch(selection.watch)
     syncButtons()
@@ -471,7 +677,7 @@ async function load(selection) {
   find('empty').hidden = false
   find('empty').textContent = '正在读取发布素材…'
   try {
-    const details = await fetchDraft(selection.origin, selection.workId, selection.platform, selection)
+    const details = refreshed ?? await fetchDraft(selection.origin, selection.workId, selection.platform, selection)
     if (seq !== loading) return
     current = selection
     draft = details
@@ -480,6 +686,10 @@ async function load(selection) {
     feedback('watch-feedback', '')
     render()
     void loadReceiptAccounts()
+    if (refreshed) {
+      if (selection.watch) showWatch(selection.watch)
+      return
+    }
     void resumeWatch(selection, details, seq)
 
     await actionFinished
@@ -518,7 +728,7 @@ find('auto-start').addEventListener('change', () => {
 find('autofill').addEventListener('click', () => runAction(async (task, details) => {
   const site = adaptable[details.platform.id]
   await allowCreatorPage(site)
-  if (['bilibili','youtube'].includes(site.id) && await activeEditor(task,site) !== task.tabId) throw Error(`请切回本次 ${site.name}投稿页。`)
+  if (['bilibili','youtube','zhihu'].includes(site.id) && await activeEditor(task,site) !== task.tabId) throw Error(`请切回本次 ${site.name}投稿页。`)
   const results = await chrome.scripting.executeScript({
     target: { tabId: task.tabId },
     func: fillCreatorPage,
@@ -527,13 +737,13 @@ find('autofill').addEventListener('click', () => runAction(async (task, details)
   if (!results[0]?.result?.ok) throw new Error(results[0]?.result?.error ?? '发布表单暂时不可用。')
   setStep('copy', 'done', '标题与正文已填入并回读一致')
   if (current === task) feedback('feedback', '文案已填入并回读一致，请在平台核对。', 'good')
-}, '正在填写发布文案…'))
+}, '正在填写发布文案…', true))
 
 find('upload').addEventListener('click', () => runAction(async (task, details, signal) => {
   const site = adaptable[details.platform.id]
   const video = details.assets.find(asset => /\.mp4$/i.test(asset.path))
   await allowCreatorPage(site)
-  const options = ['bilibili','youtube'].includes(site.id) ? {userInitiated:true, accountVerified:find('manual-account').checked,
+  const options = ['bilibili','youtube','zhihu'].includes(site.id) ? {userInitiated:true, accountVerified:find('manual-account').checked,
     documentId:await reserveConfirmedVideo(task, site, task.tabId, signal)} : {}
   const result = await uploadCreatorVideo(task.tabId, site, video, `${task.origin}${video.href}`, (...progress) => {
     if (current === task) {
@@ -541,6 +751,7 @@ find('upload').addEventListener('click', () => runAction(async (task, details, s
       feedback('feedback', videoProgress(...progress))
     }
   }, signal, options)
+  if (site.id === 'zhihu' && !result?.ok) throw Error('知乎视频状态已变化，未重复上传。')
   if (site.id === 'youtube' && !result?.ok) throw Error('YouTube 视频状态已变化，未重复上传。')
   if (site.id === 'bilibili' && !result?.ok) throw Error('B站已有素材，未重复上传。')
   if (site.id === 'channels' && !result?.ok) throw Error('视频号已有素材或正在上传，未重复上传。')
@@ -548,7 +759,7 @@ find('upload').addEventListener('click', () => runAction(async (task, details, s
   if (current !== task) return
   setStep('video', 'done', '成片已交给发布页上传')
   feedback('feedback', '成片已交给平台，请查看上传进度。', 'good')
-}, '正在准备成片…'))
+}, '正在准备成片…', true))
 
 find('upload-cover').addEventListener('click', () => runAction(async (task, details, signal) => {
   const site = adaptable[details.platform.id]
@@ -585,7 +796,7 @@ async function bookingDraft(task, original, fields) {
     receipt.elements.status.value === 'booked' && receipt.elements.scheduledAt.value === at &&
     receipt.elements.account.value === observed.account && receipt.elements.reportedWorkId.value === observed.platformWorkId &&
     Date.parse(at + ':00+08:00') > Date.now()
-  const wxTimer = original.platform.id === 'wechat' && ['video','image_set'].includes(original.contentType || 'video') && observed?.platformWorkId === ''
+  const wxTimer = supportsWechatHome(original.platform.id, original.contentType) && observed?.platformWorkId === ''
   const biliTimer = original.platform.id === 'bilibili' && (original.contentType || 'video') === 'video' && /^BV[\da-zA-Z]{10}$/.test(observed?.platformWorkId)
   const ytTimer = original.platform.id === 'youtube' && (original.contentType || 'video') === 'video' && /^[\w-]{11}$/.test(observed?.platformWorkId)
   const managerTimer = ['zhihu','kuaishou','douyin','channels'].includes(original.platform.id) && !!observed?.platformWorkId
@@ -608,7 +819,7 @@ async function bookingDraft(task, original, fields) {
 receipt.elements.status.addEventListener('change', receiptMode)
 receipt.addEventListener('submit', async event => {
   event.preventDefault()
-  if (pendingAction || receiptSaving || !accountsReady || !receipt.elements.account.value || !current) return
+  if (pendingAction || receiptSaving || titleSaving || copySaving || tools.matchPending || !accountsReady || !receipt.elements.account.value || !current) return
   const task = current
   receiptSaving = true
   syncButtons()
@@ -620,12 +831,16 @@ receipt.addEventListener('submit', async event => {
     const manual = converted || task.method === 'manual'
     const evidence = tools.evidence
     const binding = converted ? await bookingDraft(task, draft, fields) : task
+    if (tools.matchPending || (evidence?.matchedTitle && tools.evidence !== evidence)) {
+      throw Error('平台实际标题匹配结果已变化，请重新读取平台结果。')
+    }
     if (evidence && tools.evidence === evidence && fields.status === evidence.status && fields.account === evidence.account &&
         (fields.reportedWorkId || '') === evidence.platformWorkId && (fields.url || '') === (evidence.url || '') &&
         (fields.submittedAt || '') === evidence.submittedAt && receipt.elements.scheduledAt.value === evidence.scheduledAt) {
       const phases = reportedPhases(evidence)
       if (!phases) throw Error('审核或上传状态与登记结果冲突，请重新读取。')
       Object.assign(fields, phases)
+      if (evidence.matchedTitle?.trim()) fields.platformTitle = evidence.matchedTitle
     }
     const result = await deskRequest(task.origin, manual ? '/api/publish-manual' : '/api/publish-receipt', {
       ...fields, workId:task.workId, platform:task.platform,
@@ -636,7 +851,7 @@ receipt.addEventListener('submit', async event => {
     if (task !== current) return
     if (manual) {
       draft = { ...draft, blocked:'该渠道已有提交记录。' }
-      find('receipt').hidden = find('auto-box').hidden = true
+      find('copy-source-bar').hidden = find('title-editor').hidden = find('receipt').hidden = find('auto-box').hidden = true
       find('status').textContent = ({ booked:'已预约', queued:'待审核', published:'已发布' })[result.status] + '（手动登记）'
       feedback('feedback','')
       return

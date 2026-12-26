@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { contentKind } from '../content-key.mjs'
 import { AdvancedBots, Logo, latestSnapshots, useDesk } from './shared'
 import { Action, SelectControl } from './FormControls'
+import { InlineSkeleton } from './LoadingSkeleton'
 import ResultContent from './ResultContent'
 import BotAvatar from './BotAvatar'
 import { metricChange, metricText, useTrafficSync } from './TrafficSync'
@@ -38,7 +39,7 @@ export function WorkComments({ work, request }) {
   const { catalog, platform } = useDesk()
   const channels = ['douyin', 'douyin__image_set'].filter(id => work.channels?.[id]?.status === 'published')
   const latest = latestSnapshots(catalog.snapshots || []).filter(item => item.workId === work.id)
-  if (!channels.length) return <p className="edition-empty">暂无已发布的抖音视频或图文</p>
+  if (!channels.length) return <p className="section-empty">暂无已发布的抖音视频或图文</p>
   return channels.map(id => <section key={id} className="work-review-platform">
     <h3><Logo id={id} small />{platform(id)?.name || id}</h3>
     <CommentCollection work={work} request={request} platform={id} snap={latest.find(item => item.platform === id)} />
@@ -214,7 +215,7 @@ export function WorkAnalysis({ reportId, work, request, refresh, instructions, s
     finally { if (mounted.current) setPending(false) }
   }
   return <div className="work-review-analysis">
-    {!advanced && loaded && !readError && !reviews.length && <p className="edition-empty">暂无复盘记录</p>}
+    {!advanced && loaded && !readError && !reviews.length && <p className="section-empty">暂无复盘记录</p>}
     {(advanced || running) && <div className="row-actions"><Action className="btn btn-soft btn-sm" data-review-chat={work.id}>进入复盘会话</Action></div>}
     {advanced && <form className="work-review-form" onSubmit={start}>
       <label htmlFor="work-review-instructions">复盘重点<textarea id="work-review-instructions" rows={2} maxLength={2000}
@@ -226,7 +227,7 @@ export function WorkAnalysis({ reportId, work, request, refresh, instructions, s
       {writeError && <p className="form-error" role="alert">{writeError}</p>}
     </form>}
     {readError && <div><p className="form-error" role="alert">{readError}</p><Action className="btn btn-pill btn-sm" onClick={() => retryRead(value => value + 1)}>重新读取</Action></div>}
-    {!loaded && !readError && <p className="work-sub" role="status">正在读取复盘记录…</p>}
+    {!loaded && !readError && <InlineSkeleton label="正在读取复盘记录…" rows={2} card />}
     {loaded && reportId && !reviews.some(review => review.id === reportId) && <p className="form-error" role="alert">未找到该作品的指定复盘报告。</p>}
     <div className="work-review-reports" aria-label="本作品复盘记录">
       {reviews.map(review => <article key={review.id} ref={review.id === reportId ? selectedReport : null} aria-current={review.id === reportId || undefined} className="work-review-report" data-status={review.status}>

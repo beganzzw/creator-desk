@@ -22,6 +22,9 @@
  * accounts: [{platform,account,capturedAt,complete,lastFullAt,items:[{id,url,title,workId|null,metrics,publishedAt}]}].
  * schedule: [{workId,platform,account,nextAt,lastAttemptAt,needsLogin}]. Timestamps are Beijing local time.
  * Full rounds also read account follower totals. An entry with mode:'followers' has no work targets.
+ * Optional reply.followerChanges and catalog.followerChanges contain daily account observations
+ * {platform,account,date,gained,lost,net,source,capturedAt}. Missing counts are null. Net is native only.
+ * report.followerChanges counts changed days independently of report.followerSnapshots.
  * report.followerSnapshots counts inserted/updated daily account observations. report.followerError is a reader reason.
  * catalog.followerSnapshots contains {platform,account,date,total,capturedAt,source,approximate?}; date is the Beijing
  * statistical day and capturedAt is the actual UTC ISO observation time, including for historical chart points.
@@ -63,7 +66,7 @@ import { app } from './runtime-paths.mjs'
 const executeFile = promisify(execFile)
 const sweepPlatforms = new Set(['bilibili', 'douyin', 'xhs', 'douyin__image_set', 'xhs__image_set'])
 const mixedPlatforms = new Set(platforms.filter(p => p.basePlatform).map(p => p.basePlatform))
-const followerPlatforms = new Set(['douyin', 'xhs', 'bilibili', 'channels', 'wechat', 'youtube'])
+const followerPlatforms = new Set(['douyin', 'xhs', 'bilibili', 'channels', 'wechat', 'youtube', 'zhihu'])
 const platformIds = new Set(platforms.map(p => p.id))
 const hour = 3_600_000
 const day = 24 * hour
@@ -288,8 +291,63 @@ function matchRows(all, rows, task, complete, skippedIds) {
   return proposals
 }
 
+// Chart series may arrive separately. A delayed response can fill a missing
+// metric without replacing a newer observation of another series on that day.
+function createFollowerChangeStore(db) {
+  const validDate = date => typeof date === 'string' && /^\d{4}-\d\d-\d\d$/.test(date) &&
+    Number.isFinite(Date.parse(date)) && new Date(date).toISOString().slice(0, 10) === date
+  const timestamp = /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/
+  db.exec(`CREATE TABLE IF NOT EXISTS traffic_follower_changes (
+    platform TEXT NOT NULL, account TEXT NOT NULL, date TEXT NOT NULL,
+    metric TEXT NOT NULL CHECK(metric IN ('gained','lost','net')), value INTEGER NOT NULL,
+    source TEXT NOT NULL, captured_at TEXT NOT NULL,
+    PRIMARY KEY(platform,account,date,metric))`)
+  const upsert = db.prepare(`INSERT INTO traffic_follower_changes
+    (platform,account,date,metric,value,source,captured_at) VALUES(?,?,?,?,?,?,?)
+    ON CONFLICT(platform,account,date,metric) DO UPDATE SET value=excluded.value,
+      source=excluded.source, captured_at=excluded.captured_at
+    WHERE excluded.captured_at > captured_at`)
+  const rows = db.prepare(`SELECT platform,account,date,metric,value,source,captured_at AS capturedAt
+    FROM traffic_follower_changes ORDER BY date DESC,platform,account,captured_at DESC,metric`)
+  return {
+    // Runs inside the sync transaction after account verification.
+    save(platform, account, points) {
+      const changed = new Set()
+      let accepted = false
+      for (const p of points) {
+        if (p?.platform !== platform || p.account !== account || !validDate(p.date) ||
+            typeof p.source !== 'string' || !p.source || p.source.length > 512 || p.source.trim() !== p.source || /[\x00-\x1f\x7f]/.test(p.source) ||
+            typeof p.capturedAt !== 'string' || !timestamp.test(p.capturedAt) || !validDate(p.capturedAt.slice(0, 10))) continue
+        const ms = Date.parse(p.capturedAt)
+        if (!Number.isFinite(ms) || p.date > beijingDay(ms)) continue
+        const capturedAt = new Date(ms).toISOString()
+        for (const metric of ['gained', 'lost', 'net']) {
+          const value = p[metric]
+          if (!Number.isSafeInteger(value) || (metric !== 'net' && value < 0)) continue
+          accepted = true
+          if (upsert.run(platform, account, p.date, metric, value, p.source, capturedAt).changes) changed.add(p.date)
+        }
+      }
+      return { accepted, changed: changed.size }
+    },
+    list() {
+      // A merged day exposes the newest contributing observation's provenance.
+      const days = []
+      for (const { platform, account, date, metric, value, source, capturedAt } of rows.iterate()) {
+        const last = days.at(-1)
+        if (!last || last.date !== date || last.platform !== platform || last.account !== account) {
+          days.push({ platform, account, date, gained: null, lost: null, net: null, source, capturedAt })
+        }
+        days.at(-1)[metric] = value
+      }
+      return days
+    },
+  }
+}
+
 export function createTrafficSync({ db, catalog, accountBinding = () => null, probe = readPlatform, now = Date.now, allowStartup = false, refreshComments, registry = () => [] }) {
   const followerStore = createFollowerStore(db)
+  const changeStore = createFollowerChangeStore(db)
   db.exec(`CREATE TABLE IF NOT EXISTS traffic_follower_attempts(platform TEXT,account TEXT,day TEXT NOT NULL,PRIMARY KEY(platform,account));
     CREATE TABLE IF NOT EXISTS traffic_follower_ids(platform TEXT,account TEXT,native_id TEXT NOT NULL,PRIMARY KEY(platform,account));
     CREATE TABLE IF NOT EXISTS traffic_state(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT NOT NULL);
@@ -306,7 +364,8 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
   const cadence = createCadence(db, instant, followerPlatforms)
   const followerId = db.prepare('SELECT native_id FROM traffic_follower_ids WHERE platform=? AND account=?')
   const pinFollowerId = db.prepare('INSERT OR IGNORE INTO traffic_follower_ids VALUES(?,?,?)')
-  const followerAccounts = db.prepare('SELECT DISTINCT platform,account FROM traffic_follower_days ORDER BY platform,account')
+  const followerAccounts = db.prepare(`SELECT platform,account FROM traffic_follower_days
+    UNION SELECT platform,account FROM traffic_follower_changes ORDER BY platform,account`)
   const followerAttempt = db.prepare('SELECT day FROM traffic_follower_attempts WHERE platform=? AND account=?')
   const markFollowerAttempt = db.prepare('INSERT OR REPLACE INTO traffic_follower_attempts VALUES(?,?,?)')
   const stateRow = db.prepare('SELECT payload FROM traffic_state WHERE id=1')
@@ -522,6 +581,14 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
 
   function select(body, items, resolve) {
     const { mode, platform, workIds } = body
+    if (mode === 'followers') {
+      const account = body.account
+      if (!followerPlatforms.has(platform) || !validAccount(account) || workIds !== undefined ||
+          ![...followerAccounts.all(), ...registry()].some(a => a.platform === platform && a.account === account)) {
+        return error('请选择已登记的粉丝账号。')
+      }
+      return {mode,platform,account,sourceAccount:account,targets:[]}
+    }
     if (!['works', 'account'].includes(mode) || !platformIds.has(platform) || (mode === 'account' && !sweepPlatforms.has(platform))) return error('请选择支持的平台和同步方式。')
     if (workIds !== undefined && (mode !== 'works' || !Array.isArray(workIds) || !workIds.length || workIds.some(id => !text(id)))) return error('请选择有效的作品。')
     if (body.account != null && (typeof body.account !== 'string' || body.account.length > 128 || /[\u0000-\u001f\u007f]/u.test(body.account))) return error('请输入有效的平台账号。')
@@ -540,12 +607,18 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
 
   function saveFollowers(task, reply) {
     const platform = basePlatform(task.platform), { account } = task, f = reply.follower
-    if (!f) return { followerError: reply.followerError ? readerReason(reply.followerError) : 'followers_unavailable' }
+    const points = Array.isArray(reply.followerChanges) ? reply.followerChanges : []
+    if (!f && !points.length) return { followerError: reply.followerError ? readerReason(reply.followerError) : 'followers_unavailable' }
     const pinned = [accountIdRow.get(platform, account), followerId.get(platform, account)].filter(Boolean)
-    const id = identifier(f.accountId)
-    if (f.account !== account || (f.accountId != null && !id) || pinned.some(p => p.native_id !== id) ||
-        (task.accountBinding && id !== task.accountBinding.nativeId) ||
-        (reply.accountId && f.accountId && reply.accountId !== f.accountId)) return { followerError: 'account_mismatch' }
+    const id = identifier(f ? f.accountId : reply.accountId)
+    if ((f && f.account !== account) || (f?.accountId != null && !id) || (reply.accountId != null && !identifier(reply.accountId)) ||
+        pinned.some(p => p.native_id !== id) || (task.accountBinding && id !== task.accountBinding.nativeId) ||
+        (reply.accountId && f?.accountId && reply.accountId !== f.accountId) ||
+        /account|owner|identity|profile|space/.test(reply.followerError ?? '')) return { followerError: 'account_mismatch' }
+    const changes = changeStore.save(platform, account, points)
+    const report = changes.accepted ? { followerChanges: changes.changed, followerSnapshots: 0 } : {}
+    if (changes.accepted && id) pinFollowerId.run(platform, account, id)
+    if (!f) return changes.accepted ? report : { followerError: 'invalid_follower_observation' }
     try {
       const date = beijingDay(Date.parse(f.capturedAt))
       const point = (day, row) => ({ platform, account, date: day, total: row.total, capturedAt: f.capturedAt,
@@ -564,9 +637,9 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
       const wakeAfterSave = cadence.recordFans(platform, account, f, now())
       const changed = followerStore.save([...[...history.values()].filter(Boolean).map(row => point(row.date, row)), point(date, f)])
       if (changed) wakeAfterSave?.()
-      if (id) pinFollowerId.run(platform, account, id)
-      return { followerSnapshots: changed }
-    } catch { return { followerError: 'invalid_follower_observation' } }
+      if (id && !changes.accepted) pinFollowerId.run(platform, account, id)
+      return { ...report, followerSnapshots: changed }
+    } catch { return { ...report, followerError: 'invalid_follower_observation' } }
   }
 
   function applyReply(task, reply, batch, comments) {
@@ -579,7 +652,7 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
     if ((reply.accountId != null && !accountId) || (pinned && pinned.native_id !== accountId)) throw new ObservationError('平台账号 ID 与原绑定不一致，已保留原记录。')
     if (task.mode === 'followers') {
       const report = saveFollowers(task, reply)
-      if (report.followerError) throw new ObservationError(report.followerError)
+      if (report.followerError && report.followerChanges == null) throw new ObservationError(report.followerError)
       return report
     }
     if (accountId) pinAccountId.run(base, account, accountId)
@@ -667,7 +740,7 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
         saveAccount.run(platform, account, JSON.stringify(view))
       }
     }
-    if (reply.follower || reply.followerError) Object.assign(report, saveFollowers(task, reply))
+    if (reply.follower || reply.followerError || reply.followerChanges?.length) Object.assign(report, saveFollowers(task, reply))
     return report
   }
 
@@ -937,7 +1010,7 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
         }
         if (reply?.status !== 'ok') {
           const reason = ['error', 'failed'].includes(reply?.status) && typeof reply.reason === 'string' ? readerReason(reply.reason) : 'unverified_result'
-          if (reply?.follower && reply.platform === basePlatform(t.platform) && reply.account === t.account && !/account|owner|identity|profile|space/.test(reason)) {
+          if ((reply?.follower || reply?.followerChanges?.length) && reply.platform === basePlatform(t.platform) && reply.account === t.account && !/account|owner|identity|profile|space/.test(reason)) {
             t.report = saveFollowers(t, reply)
           }
           failAttempt(t, reason, undefined, temporaryReaderReasons.has(reason))
@@ -946,7 +1019,8 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
         t.report = applyReply(t, reply, batch, comments)
         if (t.accountBinding && validAccount(reply.observedAccount)) t.observedAccount = reply.observedAccount
         if (t.mode !== 'followers' || job.interactive) unblock.run(basePlatform(t.platform), t.account)
-        setStatus(t, 'done', t.mode === 'followers' ? `已核验账号粉丝，写入 ${t.report.followerSnapshots} 份每日快照。` : `读取 ${t.report.observed} 条平台记录，匹配 ${t.report.matched} 件作品，新增 ${t.report.snapshots} 份快照。${reply.complete ? '' : '平台只返回了部分结果。'}`)
+        const changes = t.report.followerChanges == null ? '' : `，更新 ${t.report.followerChanges} 天粉丝变化`
+        setStatus(t, 'done', t.mode === 'followers' ? `已核验账号粉丝，写入 ${t.report.followerSnapshots} 份每日快照${changes}。` : `读取 ${t.report.observed} 条平台记录，匹配 ${t.report.matched} 件作品，新增 ${t.report.snapshots} 份快照。${reply.complete ? '' : '平台只返回了部分结果。'}`)
       })
     } catch (e) {
       update(t => failAttempt(t, e instanceof ObservationError ? e.reason : 'unverified_result', e instanceof ObservationError ? e.message : '平台读取结果无法保存。'))
@@ -1073,7 +1147,7 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
     return [...old, ...fresh].sort((a, b) => instant(b.capturedAt) - instant(a.capturedAt))
   }
 
-  return { state, noticeState: () => state(true), request: (body, automatic) => request(body, automatic), mergeSnapshots, followerSnapshots: followerStore.list,
+  return { state, noticeState: () => state(true), request: (body, automatic) => request(body, automatic), mergeSnapshots, followerSnapshots: followerStore.list, followerChanges: changeStore.list,
     active() { return inFlight || read().status === 'running' },
     start() {
       if (timer || stopped) return
@@ -1084,7 +1158,7 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
         } catch (e) { console.error('流量定时同步失败', e.message) }
       }, 60_000).unref()
       try {
-        if (allowStartup === true) request({ action: 'start', mode: 'works' }, true, true)
+        if (allowStartup === true && process.env.CREATOR_DESK_DEFER_FIRST_TRAFFIC !== '1') request({ action: 'start', mode: 'works' }, true, true)
         else pump()
       } catch (e) { console.error('流量启动同步失败', e?.message ?? e) }
     },

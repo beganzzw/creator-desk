@@ -1,4 +1,6 @@
 import React, { useLayoutEffect, useRef, useState } from 'react'
+import { basePlatform } from '../content-key.mjs'
+import { materialError } from './PlatformMaterial'
 import { workPlatforms } from './shared'
 import * as Dialog from '@radix-ui/react-dialog'
 
@@ -67,5 +69,19 @@ export function useDialogSave({ refresh, reportError, setDialog }) {
 
 export function publishPlatforms(work, { catalog, publishBlocked }) {
   const available = workPlatforms(work, catalog.platforms).filter(({ id }) => !publishBlocked.has(work.channels[id]?.status))
-  return [...available.filter(({ id }) => work.channels[id]), ...available.filter(({ id }) => !work.channels[id])]
+  const rank = ({ id }) => {
+    const ch = work.channels[id]
+    if (ch?.status === 'prepared' && !ch.reusedFrom) return 0
+    if (ch && !ch.reusedFrom) return 1
+    if (ch) return 2
+    return 3
+  }
+  return [...available].sort((a, b) => rank(a) - rank(b))
+}
+
+export function defaultChannelForBase(work, baseId, { catalog, publishBlocked }) {
+  if (!work || work.deliveryStage === 'review' || baseId === 'stickers') return null
+  const candidates = publishPlatforms(work, { catalog, publishBlocked })
+    .filter(({ id }) => basePlatform(id) === baseId && !materialError(work, id))
+  return candidates[0]?.id ?? null
 }

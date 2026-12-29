@@ -5,12 +5,28 @@ import { Action, SelectControl } from './FormControls'
 import { SegmentedControl } from './ViewParts'
 import { InlineSkeleton } from './LoadingSkeleton'
 import { basePlatform } from '../content-key.mjs'
-import { AdvancedBots, isBasePlatform, Logo, StickerListingLink, todayBeijing, useDesk } from './shared'
+import { AdvancedBots, isBasePlatform, Logo, todayBeijing, useDesk } from './shared'
 import { ArchiveCard } from './Views'
-import { publishAction } from './PlatformMaterial'
+import { episodeNumber } from './archive-order.mjs'
+import { materialKind, publishAction } from './PlatformMaterial'
 import { aliasMap, canonicalAccount } from '../accounts.mjs'
 import { fanReport, fanSummary } from './fan-report.mjs'
 import { useTrafficSync } from './TrafficSync'
+
+const secondary = 'btn btn-sm overview-action'
+const actionIcons = {
+  draft: 'M13 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-7M10 14l1-4 7-7a2.1 2.1 0 0 1 3 3l-7 7-4 1Z',
+  plan: 'M9 6h11M9 12h11M9 18h11M3 6l1 1 2-2M3 12l1 1 2-2M3 18l1 1 2-2',
+  calendar: 'M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM7 3v4m10-4v4M3 10h18M8 14h1m3 0h1m3 0h1M8 17h1m3 0h1',
+  collect: 'M12 3v12m-5-5 5 5 5-5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3',
+  plus: 'M12 4v16M4 12h16',
+  chart: 'M5 20V10m7 10V4m7 16v-7',
+  fans: 'M13 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM2 20c0-7 14-7 14 0M16 5a3.5 3.5 0 0 1 0 6.5M18 15c2.5.7 4 2.2 4 5',
+  grid: 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z',
+}
+function OverviewIcon({ name }) {
+  return <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={actionIcons[name]} /></svg>
+}
 
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 const clock = new Intl.DateTimeFormat('sv-SE', {
@@ -39,31 +55,52 @@ function HeroPublishButton({ work, ready }) {
   if (work.deliveryStage === 'review') {
     return <button type="button" className="btn btn-primary btn-sm" data-work={work.id}>查看审看版</button>
   }
-  if (!ready.length && work.channels.stickers?.status === 'approved') return <StickerListingLink work={work} className="btn btn-primary btn-sm" />
   if (ready.length === 1) {
     const { id } = ready[0]
     return <button type="button" className="btn btn-primary btn-sm" {...publishAction(work, id)}>发布到 {platform(id).name}</button>
   }
   return (
-    <button type="button" className={`btn ${ready.length ? 'btn-primary' : 'btn-soft'} btn-sm`} {...publishAction(work)}>
+    <button type="button" className={ready.length ? 'btn btn-primary btn-sm' : secondary} {...publishAction(work)}>
       {ready.length ? '选择平台发布' : '分发到更多平台'}
     </button>
   )
 }
 
 const seriesName = item => item.series?.trim() || '未分类'
-const heroLabel = item => `${seriesName(item)} - ${item.title}`
-function episodeNumber(item) {
-  const label = String(item.episode || item.title.match(/^第\s*(\d+)\s*期/)?.[1] || '')
-  const value = label.match(/^(?:第\s*)?(\d+)/)?.[1]
-  if (value) return Number(value)
-  const chinese = '一二三四五六七八九十'.indexOf(label.replace(/期$/, ''))
-  return label && chinese >= 0 ? chinese + 1 : 0
+const kindName = { video: '视频', image_set: '图文', article: '文章' }
+
+function HeroChannels({ work, entries }) {
+  const { catalog, live, platform, platformShortNames, publishBlocked } = useDesk()
+  if (!entries.length) return <div className="plats">尚未关联渠道</div>
+  const groups = Map.groupBy(entries, ({ channel }) =>
+    channel.status === 'booked' && channel.publicationSync?.status === 'booked'
+      ? '已预约' : catalog.states[channel.status] ?? channel.status)
+  return <div className="plats">
+    {[...groups].map(([label, rows]) => {
+      const published = live.has(rows[0].channel.status)
+      return <div key={label} role="group" aria-label={label} className="hero-channel-set">
+        <span>{label}{published ? ` ${rows.length}/${entries.length}` : rows.length > 1 ? ` ${rows.length}` : ''}</span>
+        <div className="hero-channels">
+          {rows.map(({ id, channel }) => {
+            const base = basePlatform(id)
+            const name = platformShortNames[base] ?? platform(id)?.name ?? id
+            const kind = materialKind(work, id)
+            const ready = work.deliveryStage !== 'review' && !publishBlocked.has(channel.status)
+            const action = ready ? publishAction(work, id) : { 'data-work': work.id, 'data-channel': id }
+            return <Action key={id} className="pl" {...action}
+              aria-label={`${name} · ${kindName[kind]} · ${label}`}>
+              <Logo id={id} />{kind !== 'video' && <span>{kindName[kind]}</span>}
+            </Action>
+          })}
+        </div>
+      </div>
+    })}
+  </div>
 }
 
 function HeroCard({ catalog, heroWorkId, onHeroChange }) {
   const advanced = React.useContext(AdvancedBots)
-  const { liveCount, byRecent, channelEntries, live, portraitCover, episodeLabel, platform, publishBlocked } = useDesk()
+  const { liveCount, byRecent, channelEntries, portraitCover, episodeLabel } = useDesk()
   const remembered = React.useRef(new Map())
   const touch = React.useRef(null)
   const { groups, featured } = React.useMemo(() => {
@@ -84,8 +121,6 @@ function HeroCard({ catalog, heroWorkId, onHeroChange }) {
   const index = list.indexOf(work)
   const choices = [...featured].map(([key, fallback]) => key === series ? work :
     groups.get(key).find(item => item.id === remembered.current.get(key)) ?? fallback)
-  const picks = choices.slice(0, 3)
-  if (!picks.includes(work)) picks[2] = work
   function select(id) {
     remembered.current.set(series, work.id)
     onHeroChange(id)
@@ -110,81 +145,46 @@ function HeroCard({ catalog, heroWorkId, onHeroChange }) {
 
   const reviewing = work.deliveryStage === 'review'
   const entries = channelEntries(work)
-  const published = liveCount(work)
   const ready = entries.filter(({ channel }) => ['prepared', 'planned'].includes(channel.status))
-  const queued = entries.filter(isQueued).length
-  const awaitingRelease = ready.length > 0 && !published
-  let badge = queued ? `${queued} 项待审核` : '准备中'
-  if (reviewing) badge = '待审看'
-  else if (awaitingRelease) badge = `${ready.length} 平台待发`
-  else if (work.channels.stickers?.status === 'approved') badge = '待上架'
-  else if (published) badge = `${published}/${entries.length} 平台已发`
-
   const cover = portraitCover(work)
-  const subtitle = [work.series, episodeLabel(work.episode)].filter(Boolean).join(' · ')
+  const createFirst = !reviewing && !ready.length
+  const create = <Action className={createFirst ? 'btn btn-primary btn-sm' : secondary}
+    data-work={work.id} data-tab="creation" aria-haspopup="dialog">继续创作</Action>
 
-  return (
-    <section className="panel hero" aria-label="焦点作品" onKeyDown={keyStep}>
-      <div className="ctabs" role="group" aria-label="切换作品系列">
-        {picks.map(item => {
-          const hasReady = Object.values(item.channels).some(channel => channel.status === 'prepared')
-          const dotClass = liveCount(item) ? 'ok' : hasReady ? 'warn' : 'wait'
-          return <Action key={seriesName(item)} className={`ct${item === work ? ' on' : ''}`} data-hero={item.id}
-            onClick={() => select(item.id)} aria-label={heroLabel(item)} aria-pressed={item === work}>
-            <i className={dotClass} /><span>{heroLabel(item)}</span>
-          </Action>
-        })}
-        {choices.length > 3 && <SelectControl className="hero-series-picker" menuClassName="hero-series-menu" label="全部系列"
-          choices={choices.map(item => [item.id, heroLabel(item)])} value={work.id} onValueChange={select} />}
-      </div>
-      <div className="hero-body">
-      {cover && <div className="amb" aria-hidden="true"><img className="amb-img" src={cover.href} alt="" /><div className="amb-mask" /></div>}
-      <div className="stage" onTouchStart={event => {
-        const point = event.touches[0]
-        touch.current = event.touches.length === 1 ? { x: point.clientX, y: point.clientY, id: work.id } : null
-      }} onTouchEnd={swipe} onTouchCancel={() => { touch.current = null }}>
-        <div className="hero-art">
-        <div className="cv" key={work.id}>
-          {cover ? <img src={cover.href} alt="" decoding="async" /> : <div className="cv-fallback"><span>{work.series}</span><b>{work.title}</b></div>}
-          <div className="glare" aria-hidden="true" />
-          <span className={`tagz b${awaitingRelease ? ' warn' : ''}`}><i />{badge}</span>
-        </div>
-        </div>
+  return <section className="panel hero" aria-label="焦点作品" onKeyDown={keyStep}>
+    <div className="hero-body" onTouchStart={event => {
+      const point = event.touches[0]
+      touch.current = event.touches.length === 1 ? { x: point.clientX, y: point.clientY, id: work.id } : null
+    }} onTouchEnd={swipe} onTouchCancel={() => { touch.current = null }}>
+      {cover && <div className="stage">
+        <img key={work.id} src={cover.href} alt="" decoding="async" />
+      </div>}
+      <div className="hero-nav">
+        {choices.length === 1 ? <span className="hero-series">{series}</span> :
+          <SelectControl className="hero-series-picker" menuClassName="hero-series-menu" label="全部系列"
+            choices={choices.map(item => {
+              const hasReady = Object.values(item.channels).some(channel => channel.status === 'prepared')
+              const state = liveCount(item) ? 'live' : hasReady ? 'ready' : 'other'
+              return [item.id, <React.Fragment key={item.id}>{seriesName(item)}<span className="hero-option" data-state={state}> - {item.title}</span></React.Fragment>]
+            })} value={work.id} onValueChange={select} />}
+        {work.episode && <span className="hero-episode">{episodeLabel(work.episode)}</span>}
         {list.length > 1 && <div className="hero-pager" role="group" aria-label={`${series}系列作品`}>
           <Action aria-label="同系列上一件作品" onClick={() => step(-1)}><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m12 5-5 5 5 5" /></svg></Action>
           <span>{index + 1} / {list.length}</span>
           <Action aria-label="同系列下一件作品" onClick={() => step(1)}><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m8 5 5 5-5 5" /></svg></Action>
         </div>}
       </div>
-      <div className="inf">
-        <h1 aria-live="polite" aria-atomic="true">{work.title}</h1>
-        {subtitle && <p className="subt">{subtitle}</p>}
-        <div className="plats">
-          {entries.length === 0 && <span className="gpill">尚未关联渠道</span>}
-          {entries.map(({ id, channel }) => {
-            const name = platform(id).name
-            const detail = catalog.states[channel.status] ?? channel.status
-            const isReady = !reviewing && !publishBlocked.has(channel.status)
-            const attrs = isReady ? publishAction(work, id) : { 'data-work': work.id, 'data-channel': id }
-            return (
-              <button key={id} type="button" className={`pl${live.has(channel.status) ? ' is-live' : isReady ? ' is-ready' : ''}`} {...attrs}>
-                <Logo id={id} small /><b>{name}</b><small>{detail}</small>
-              </button>
-            )
-          })}
-        </div>
-        <div className="hero-foot">
-          <div className="hero-btns">
-            <Action className="btn btn-primary btn-sm" data-work={work.id} data-tab="creation" aria-haspopup="dialog">继续创作</Action>
-            <HeroPublishButton work={work} ready={ready} />
-            {advanced && !reviewing && <Action className="btn btn-soft btn-sm" data-enqueue-work={work.id} aria-haspopup="dialog">交给发布 Bot</Action>}
-            {!reviewing && <button type="button" className="btn btn-pill btn-sm" data-work={work.id}>查看档案</button>}
-          </div>
-        </div>
+      <h1 aria-live="polite" aria-atomic="true">{work.title}</h1>
+      <HeroChannels work={work} entries={entries} />
+      <div className="hero-foot">
+        {createFirst && create}
+        <HeroPublishButton work={work} ready={ready} />
+        {!createFirst && create}
+        {advanced && !reviewing && <Action className={secondary} data-enqueue-work={work.id} aria-haspopup="dialog">交给发布 Bot</Action>}
+        {!reviewing && <Action className={secondary} data-work={work.id}>查看档案</Action>}
       </div>
-      </div>
-    </section>
-  )
+    </div>
+  </section>
 }
 
 function AccountMenu({ id, name }) {
@@ -411,14 +411,13 @@ function PlatformAccounts({ catalog, today, slots, aliases, login }) {
     const published = rows.filter(({ channel }) => live.has(channel.status)).length
     const ready = rows.filter(row => !row.schedule && isPendingRelease(row)).length
     const queued = rows.filter(row => !row.schedule && isQueued(row)).length
-    const approved = item.id === 'stickers' ? rows.filter(({ channel }) => channel.status === 'approved').length : 0
     const planned = rows.filter(row => row.schedule || ['planned','booked'].includes(row.status)).length
     const accounts = [...(accountsByPlatform.get(item.id) ?? [])]
       .sort((a, b) => (b.total ?? -1) - (a.total ?? -1) || a.account.localeCompare(b.account, 'zh-CN'))
     const names = accounts.length ? accounts.map(row => row.account) : [...workAccounts.get(item.id)]
     const fans = accounts.length ? platformFans(accounts, parseTime) : null
-    const released = item.id === 'stickers' ? '已上架' : '已发'
-    const counts = [[released, published, ''], ['待上架', approved, 'warn'], ['待发', ready, 'warn'], ['排期', planned, 'info'], ['待审', queued, '']]
+    const released = '已发'
+    const counts = [[released, published, ''], ['待发', ready, 'warn'], ['排期', planned, 'info'], ['待审', queued, '']]
     const primary = fans ? ['粉丝', fans.total] : counts.find(([, n]) => n > 0) ?? counts[0]
     const accountLabel = names.length === 1 ? names[0] : `${names.length} 个账号`
     return (
@@ -453,8 +452,8 @@ function PlatformAccounts({ catalog, today, slots, aliases, login }) {
     <div className="focus-head">
       <h2>平台账号</h2>
       <SegmentedControl label="粉丝动态周期" options={fanPeriods} value={period} onChange={choosePeriod} />
-      <button type="button" className="text-button" data-add-account="">新增账号</button>
-      <a className="link-more" href="#analytics">运营概况 ›</a>
+      <Action className={secondary} data-add-account=""><OverviewIcon name="plus" />新增账号</Action>
+      <a className={secondary} href="#analytics"><OverviewIcon name="chart" />运营概况</a>
     </div>
     <a href={fansHref} className="fan-summary" aria-live="polite">
       <div className="fan-rail-metrics">
@@ -469,7 +468,7 @@ function PlatformAccounts({ catalog, today, slots, aliases, login }) {
           </span>
         })}
       </div>
-      <strong className="fan-rail-cta"><span>粉丝动态</span><ChevronRight /></strong>
+      <strong className={secondary + ' fan-rail-cta'}><OverviewIcon name="fans" />粉丝动态</strong>
     </a>
     {!!platforms.length && <div className="pac-grid">{platforms.map(card)}</div>}
   </section>
@@ -498,13 +497,13 @@ function TaskLink({ href, title, status, ids = [] }) {
 }
 
 function Agenda({ slots, today, publications, traffic }) {
-  const { platform, parseTime } = useDesk()
+  const { platform, platformShortNames, parseTime } = useDesk()
   const start = parseTime(today)
   const planned = slots.flatMap(({ id, work, schedule, channel }) => {
     const at = schedule?.at ?? (channel.status === 'planned' ? channel.scheduledAt : null)
     const stamp = parseTime(at)
     if (!(stamp >= start && stamp < start + 2 * 86400000)) return []
-    return [{ work, id, stamp, label: schedule?.label ?? '仅计划' }]
+    return [{ work, id, stamp, label: schedule?.label ?? '仅计划', kind: materialKind(work, id) }]
   }).sort((a,b) => a.stamp - b.stamp)
   const logins = [], conflicts = []
   for (const { id, last } of publications.state?.platforms ?? []) {
@@ -530,20 +529,22 @@ function Agenda({ slots, today, publications, traffic }) {
   }
   return <div className="focus-agenda">
     <section className="panel" aria-label="待处理">
-      <div className="focus-head"><h2>待处理</h2><a href="#drafts">AI 草稿 ›</a><a href="#distribution">发布计划 ›</a></div>
+      <div className="focus-head"><h2>待处理</h2><a className={secondary} href="#drafts"><OverviewIcon name="draft" />AI 草稿</a><a className={secondary} href="#distribution"><OverviewIcon name="plan" />发布计划</a></div>
       {tasks.map(([href, title, status, ids]) => <TaskLink key={title + status} href={href} title={title} status={status} ids={ids} />)}
       {!tasks.length && (state && publications.state ? <p>暂无待处理事项</p> : <InlineSkeleton label="正在读取待处理事项…" rows={1} compact />)}
     </section>
-    <section className="panel" aria-label="今明排期">
-    <div className="focus-head"><h2>今明排期</h2><a href="#calendar">日历 ›</a></div>
+    <section className="panel focus-schedule" aria-label="今明排期">
+    <div className="focus-head"><h2>今明排期{planned.length > 0 && <small>{planned.length}</small>}</h2><a className={secondary} href="#calendar"><OverviewIcon name="calendar" />日历</a></div>
     {!planned.length ? <p>暂无排期</p> : <div className="focus-days">{[0, 1].map(day => {
       const rows = planned.filter(row => Math.floor((row.stamp - start) / 86400000) === day)
       if (!rows.length) return null
       return <div className="focus-day" key={day}>
         <h3>{day ? '明天' : '今天'} · {clock.format(start + day * 86400000).slice(5,10)}</h3>
-        {rows.map(({ work, id, stamp, label }) => <Action key={`${work.id}/${id}`} className="focus-event" data-work={work.id}>
+        {rows.map(({ work, id, stamp, label, kind }) => <Action key={`${work.id}/${id}`} className="focus-event" data-work={work.id}>
           <time>{clock.format(stamp).slice(11)}</time><Logo id={id} small />
-          <span>{work.title}<small>{platform(id)?.name}</small></span><small>{label}</small>
+          <span className="event-platform">{platformShortNames[basePlatform(id)] ?? platform(id)?.name}
+            {kind !== 'video' && ` · ${kindName[kind]}`}</span>
+          <span className="event-title">{work.title}</span><small>{label}</small>
         </Action>)}
       </div>
     })}</div>}
@@ -558,7 +559,7 @@ function RecentPublications({ slots, aliases }) {
   if (!rows.length) return null
   const date = text => clock.format(parseTime(text)).slice(0, text.length === 10 ? 10 : 16)
   return <section className="panel focus-recent" aria-label="最近发布">
-    <div className="focus-head"><h2>最近发布</h2><a href="#analytics?collection=1">数据采集 ›</a></div>
+    <div className="focus-head"><h2>最近发布</h2><a className={secondary} href="#analytics?collection=1"><OverviewIcon name="collect" />数据采集</a></div>
     {rows.map(({ work, id, channel }) => {
       const snap = snapshotFor(work.id, id)
       const base = basePlatform(id)
@@ -607,7 +608,7 @@ export default function Overview({ catalog, heroWorkId, onHeroChange, request, r
     </div>
     <PlatformAccounts catalog={catalog} {...audience} slots={slots} login={login} />
     {ready.length > 0 && <section className="focus-ready" aria-label="待发布作品">
-      <div className="focus-head"><h2>待发布作品</h2><Action className="text-button" data-goto="distribution" data-goto-stage="ready">查看全部 ›</Action></div>
+      <div className="focus-head"><h2>待发布作品</h2><Action className={secondary} data-goto="distribution" data-goto-stage="ready"><OverviewIcon name="grid" />查看全部</Action></div>
       <div className="archive-grid">{ready.map(work => <ArchiveCard key={work.id} work={work} />)}</div>
     </section>}
   </>

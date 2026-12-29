@@ -1,6 +1,8 @@
-"""Run with DESK_TEST_URL pointed at the frontend. All API requests use fixtures."""
+"""Run with DESK_TEST_URL pointed at an isolated frontend. All API requests use fixtures."""
 import os
+import re
 import unittest
+from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -8,6 +10,9 @@ from playwright.sync_api import expect, sync_playwright
 class StickerReminders(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.base = os.environ['DESK_TEST_URL'].rstrip('/')
+        if urlsplit(cls.base).port == 8789:
+            raise ValueError('DESK_TEST_URL must use an isolated frontend, not port 8789')
         cls.driver = sync_playwright().start()
         cls.browser = cls.driver.chromium.launch(channel=os.environ.get('CHROME_CHANNEL', 'chrome'))
 
@@ -20,10 +25,14 @@ class StickerReminders(unittest.TestCase):
         self.context = self.browser.new_context(service_workers='block')
         self.addCleanup(self.context.close)
         self.page = self.context.new_page()
+        self.main = self.page.locator('#main')
+        self.sticker_link = self.page.locator('.top-right .top-actions a[aria-label="微信表情"]')
         self.posts = []
         self.writes = []
         self.publication = {'platforms': [{'id': 'xhs', 'name': '小红书'}]}
         self.sync_actions = []
+        self.sticker_traffic = dict(status='idle', batch=None, task=None, version='0')
+        self.sticker_reply = None
         self.snapshots = []
         self.states = {'queued': '待审核', 'approved': '审核通过 · 待上架', 'listed': '已上架'}
         self.works = [{'id': 'work-1', 'series': '专辑', 'title': '测试专辑1', 'channels': {'stickers': {'status': 'listed'}}}]
@@ -85,8 +94,19 @@ class StickerReminders(unittest.TestCase):
             self.writes.append(endpoint)
         if endpoint == 'messages':
             return self.messages(route)
-        if endpoint in ('publication-sync', 'sticker-sync') and route.request.method == 'POST':
+        if endpoint in ('publication-sync', 'sticker-sync', 'traffic-sync', 'sticker-traffic') and route.request.method == 'POST':
             self.sync_actions.append((endpoint, route.request.post_data_json))
+        if endpoint == 'sticker-traffic':
+            if route.request.method == 'POST' and self.sticker_reply is not None:
+                self.sticker_traffic = self.sticker_reply
+            eligible = [dict(workId=w['id'], title=w['title'], platform='stickers', account=c.get('account'),
+                             publishedAt=c.get('publishedAt')) for w in self.works
+                        if (c := w['channels'].get('stickers')) and c['status'] == 'listed']
+            return route.fulfill(json=dict(self.sticker_traffic, eligible=eligible, accounts=[]))
+        if endpoint == 'traffic-sync':
+            return route.fulfill(json=dict(status='idle', batch=None, task=None, eligible=[], accounts=[]))
+        if endpoint == 'accounts':
+            return route.fulfill(json={'accounts': [], 'aliases': []})
         if endpoint == 'publication-sync':
             return route.fulfill(json=self.publication)
         if endpoint == 'sticker-sync':
@@ -96,6 +116,59 @@ class StickerReminders(unittest.TestCase):
         state = {'states': self.states, 'snapshots': self.snapshots, 'works': self.works,
                  'platforms': [{'id': 'xhs', 'name': '小红书'}, {'id': 'stickers', 'name': '微信表情开放平台'}]}
         route.fulfill(json=state if endpoint == 'catalog' else {})
+
+    def mixed_catalog(self):
+        self.states.update(published='已发布')
+        self.works[0]['channels']['stickers'].update(account='表情甲', publishedAt='2026-05-01')
+        self.works.extend([
+            dict(id='work-2', title='测试专辑2', series='专辑', channels={
+                'stickers': dict(status='listed', account='表情乙', publishedAt='2026-05-02')}),
+            dict(id='work-3', title='测试专辑3', series='专辑', channels={
+                'stickers': dict(status='approved', account='表情甲')}),
+            dict(id='video', title='普通作品', series='视频系列', channels={
+                'xhs': dict(status='published', account='视频甲', publishedAt='2026-04-01 12:00')}),
+        ])
+        self.snapshots = [
+            dict(workId='work-1', platform='stickers', capturedAt='2026-06-03', metrics={'累计下载': 127, '累计发送': 684}),
+            dict(workId='work-2', platform='stickers', capturedAt='2026-06-02', metrics={'累计下载': 93, '累计发送': 0}),
+            dict(workId='work-1', platform='stickers', capturedAt='2026-06-01', metrics={'累计下载': 42, '累计发送': 153}),
+            dict(workId='video', platform='xhs', capturedAt='2026-05-01', metrics={'观看数': 321}),
+            # An old snapshot alone must not add a sticker column to an ordinary work.
+            dict(workId='video', platform='stickers', capturedAt='2026-04-01', metrics={'累计下载': 451, '累计发送': 752}),
+        ]
+
+    def expect_stickers(self):
+        expect(self.page).to_have_url(self.base + '/#stickers')
+        expect(self.main.get_by_role('heading', name='微信表情', exact=True)).to_be_visible()
+        expect(self.main.locator('[data-album="work-1"]')).to_be_visible()
+
+    def expect_no_stickers(self):
+        # The top-right link remains available on all of these pages.
+        expect(self.main).not_to_contain_text(re.compile('微信表情|专辑|表情甲|表情乙|待上架|去上架|累计下载|累计发送|表情包下载|表情包发送'))
+        expect(self.main.locator('[data-album], [data-platform=stickers], [data-review-plat=stickers], '
+                                 '[data-channel=stickers], [data-platform-column=stickers], .sticker-sync-control')).to_have_count(0)
+
+    def expect_album_metrics(self, row, metrics):
+        # Tables can share column labels. Cards display the labels beside their values.
+        headers = self.main.get_by_role('columnheader').all_inner_texts()
+        for label, value in metrics.items():
+            amount = rf'(?<!\d){value}(?!\d)'
+            column = next((i for i, text in enumerate(headers) if label in text), None)
+            if column is not None:
+                expect(row.locator(':scope > *').nth(column)).to_contain_text(re.compile(amount))
+            else:
+                pair = rf'{label}\s*[:：]?\s*{amount}|{amount}\s*次?\s*{label}'
+                expect(row).to_contain_text(re.compile(pair), use_inner_text=True)
+
+    def open_album(self, work):
+        row = self.main.locator(f'[data-album="{work["id"]}"]')
+        label = '查看专辑 · ' + work['title']
+        button = row.get_by_role('button', name=label, exact=True)
+        expect(button).to_have_attribute('aria-label', label)
+        button.click()
+        dialog = self.page.get_by_role('dialog', name=work['title'], exact=True)
+        expect(dialog).to_have_attribute('data-work-id', work['id'])
+        return dialog
 
     def open_center(self):
         self.page.locator('#reminders-btn').click()
@@ -133,14 +206,16 @@ class StickerReminders(unittest.TestCase):
         self.assertEqual(self.posts[1:], [{'action': 'read', 'ids': [2]}] * 2)
         self.close_center()
         self.page.locator('a[data-view=distribution]').click()
-        expect(self.page.locator('.sticker-sync')).to_have_count(0)
-        sticker = self.page.locator('.publication-sync').get_by_role('button', name='微信表情核对')
-        self.page.get_by_role('button',name='核对详情').click()
-        expect(sticker).to_be_visible()
-        expect(self.page.locator('.page-head .sticker-sync-control')).to_have_count(0)
+        details = self.main.get_by_role('button', name='核对详情')
+        details.click()
+        expect(details).to_have_attribute('aria-expanded', 'true')
+        self.expect_no_stickers()
         self.page.reload()
-        self.page.get_by_role('button',name='核对详情').click()
-        expect(sticker).to_be_visible()
+        details.click()
+        expect(self.main.get_by_role('combobox', name='同步平台')).to_be_visible()
+        self.expect_no_stickers()
+        self.sticker_link.click()
+        self.expect_stickers()
         self.open_center()
         expect(self.dialog).to_contain_text('历史消息 · 2 组')
         expect(read_all).to_be_disabled()
@@ -200,8 +275,12 @@ class StickerReminders(unittest.TestCase):
         expect(select).to_contain_text('微信公众号')
         self.page.set_viewport_size({'width': 360, 'height': 800})
         self.assertTrue(sync.evaluate('el => el.scrollWidth <= el.clientWidth'))
-        with self.page.expect_response('**/api/sticker-sync'):
-            sync.get_by_role('button', name='微信表情核对').click()
+        self.expect_no_stickers()
+        self.sticker_link.click()
+        self.expect_stickers()
+        expect(sync).to_have_count(0)
+        with self.page.expect_response(lambda r: r.url.endswith('/api/sticker-sync') and r.request.method == 'POST'):
+            self.main.get_by_role('button', name='微信表情核对', exact=True).click()
         self.assertEqual(self.sync_actions, [('publication-sync', {'platform': 'all'}),
                                              ('publication-sync', {'platform': 'wechat'}),
                                              ('sticker-sync', {'action': 'start'})])
@@ -217,9 +296,12 @@ class StickerReminders(unittest.TestCase):
         expect(card).to_contain_text('登录已失效')
         button = card.get_by_role('button', name='已登录，继续核对', exact=True)
         expect(button).to_be_visible()
-        with self.page.expect_response('**/api/publication-sync'):
+        self.publication.update(running=True, current='xhs')
+        with self.page.expect_response(lambda r: r.url.endswith('/api/publication-sync') and r.request.method == 'POST'):
             button.click()
         expect(button).to_be_disabled()
+        self.publication.update(running=False, current=None)
+        expect(button).to_be_enabled(timeout=8000)
         self.assertEqual(self.sync_actions, [('publication-sync', {'platform': 'xhs'})])
 
     def test_channel_progress_and_registration(self):
@@ -269,6 +351,13 @@ class StickerReminders(unittest.TestCase):
         for text in ('历史备注', '原预约 ' + at, '已上传'):
             expect(detail).to_contain_text(text)
         expect(detail).not_to_contain_text('实际公开')
+        detail.get_by_role('button', name='登记', exact=True).click()
+        plan = page.get_by_role('dialog', name='登记计划与回执')
+        expect(plan.locator('[name=platform]')).to_have_value('xhs')
+        expect(plan.locator('[name=status]')).to_have_value('pending')
+        expect(plan.locator('[name=status] option[value=approved]')).to_have_count(0)
+        plan.get_by_role('button', name='取消', exact=True).click()
+        expect(detail).to_be_visible()
         # A refreshed registration supersedes old moderation evidence.
         failed.update(status='published', publicationStatus='published', publishedAt='2026-06-09 14:00')
         page.reload()
@@ -473,64 +562,234 @@ class StickerReminders(unittest.TestCase):
         self.works[0]['channels']['stickers'] = {'status': 'approved', 'stickerSync': {'manageUrl': detail}}
         self.works.append({'id': 'work-2', 'series': '专辑', 'title': '测试专辑2', 'channels': {'stickers': {'status': 'listed'}}})
         self.groups = [self.group(key, pending=True) for key in [1, 2]]
-        self.context.route(center + '**', lambda route: route.fulfill(body='管理页'))
-        self.page.goto(os.environ['DESK_TEST_URL'] + '/#distribution')
-        scope = self.page.locator('[aria-label="发布计划范围"]')
-        for label in ['待上架 (1)', '已归档 (1)']:
-            expect(scope.get_by_role('button', name=label, exact=True)).to_be_visible()
-        for label in ['待发布','待审核']:
-            expect(scope.get_by_role('button', name=label)).to_have_count(0)
+        self.context.route(center + '**', lambda route: route.fulfill(content_type='text/plain; charset=utf-8', body='管理页'))
+        self.page.goto(self.base + '/#stickers')
+        self.expect_stickers()
         self.open_center()
         expect(self.dialog.locator('[data-message-group]')).to_have_count(2)
         expect(self.dialog.get_by_role('link', name='去上架')).to_have_count(1)
         approved = self.dialog.locator('[data-message-item="stickers:1"]')
         expect(approved.get_by_role('link', name='去上架')).to_have_attribute('href', detail)
         self.close_center()
-        status = self.page.get_by_role('combobox', name='按包含状态筛选')
-        status.click()
-        self.page.get_by_role('option', name=self.states['approved']).click()
-        row = self.page.locator('#results .distribution-card')
-        expect(row).to_have_count(1)
+        row = self.main.locator('[data-album="work-1"]')
+        expect(row).to_contain_text('待上架')
         expect(row.locator('[data-launch],[data-agent-pick]')).to_have_count(0)
-        row.hover()
+        listed = self.main.locator('[data-album="work-2"]')
+        expect(listed).to_contain_text('已上架')
+        expect(listed.get_by_role('link', name='去上架')).to_have_count(0)
+        link = row.get_by_role('link', name='去上架')
+        expect(link).to_have_attribute('href', detail)
         with self.page.expect_popup() as opened:
-            row.get_by_role('link', name='去上架').click()
+            link.click()
         expect(opened.value).to_have_url(detail)
+        expect(opened.value.locator('body')).to_have_text('管理页')
         opened.value.close()
-        row.get_by_role('button', name='详情', exact=True).click()
-        dialog = self.page.get_by_role('dialog')
-        dialog.get_by_role('tab', name='发布', exact=True).click()
+        dialog = self.open_album(self.works[0])
+        dialog.get_by_role('tab', name='上架', exact=True).click()
         expect(dialog.locator('.st-chip')).to_contain_text(self.states['approved'])
         expect(dialog.get_by_role('link', name='去上架')).to_have_attribute('href', detail)
         dialog.get_by_role('button', name='登记', exact=True).click()
-        expect(dialog.locator('[name=status]')).to_have_value('approved')
-        dialog.locator('[name=platform]').select_option('xhs')
-        expect(dialog.locator('[name=status] option[value=approved]')).to_have_count(0)
-        dialog.get_by_role('button', name='取消', exact=True).click()
+        plan = self.page.get_by_role('dialog', name='登记计划与回执')
+        expect(plan.locator('[name=platform]')).to_have_value('stickers')
+        expect(plan.locator('[name=status]')).to_have_value('approved')
+        plan.get_by_role('button', name='取消', exact=True).click()
         dialog.get_by_role('button', name='关闭作品详情').click()
         expect(dialog).to_have_count(0)
-        self.page.get_by_role('combobox', name='按包含平台筛选').click()
-        self.page.get_by_role('option', name='小红书').click()
+        self.assertEqual(self.writes, [])
+
+    def test_toolbar_opens_albums_with_latest_metrics_and_matching_work_data(self):
+        self.mixed_catalog()
+        self.page.goto(self.base + '/#overview')
+        nav = self.page.get_by_role('navigation', name='工作台导航').get_by_role('link')
+        expect(nav).to_have_text(['总览', '作品', '发布', '数据分析'])
+        self.assertEqual(nav.evaluate_all('links => links.map(a => a.hash)'), ['#overview', '#archive', '#distribution', '#analytics'])
+        expect(self.sticker_link).to_have_attribute('href', '#stickers')
+        self.sticker_link.click()
+        self.expect_stickers()
+        expect(self.main.locator('[data-album]')).to_have_count(3)
+        expect(self.main).not_to_contain_text('普通作品')
+        expect(self.main).not_to_contain_text('观看数')
+        for work, downloads, sends in [(self.works[0], 127, 684), (self.works[1], 93, 0)]:
+            row = self.main.locator(f'[data-album="{work["id"]}"]')
+            expect(row).to_contain_text(work['title'])
+            metrics = {'累计下载': downloads, '累计发送': sends}
+            self.expect_album_metrics(row, metrics)
+            dialog = self.open_album(work)
+            tab = dialog.get_by_role('tab', name='数据', exact=True)
+            tab.click()
+            expect(tab).to_have_attribute('aria-selected', 'true')
+            for label, value in metrics.items():
+                metric = dialog.locator('.work-metrics > div').filter(has_text=label)
+                expect(metric.locator('dd')).to_have_text(str(value))
+            dialog.get_by_role('button', name='关闭作品详情').click()
+            expect(dialog).to_have_count(0)
+            self.expect_stickers()
+        self.assertEqual(self.writes, [])
+
+    def test_overview_archive_and_distribution_keep_only_ordinary_works(self):
+        self.mixed_catalog()
+        self.page.goto(self.base + '/#overview')
+        expect(self.main.get_by_role('region', name='焦点作品')).to_contain_text('普通作品')
+        expect(self.main.locator('[data-platform=xhs]')).to_be_visible()
+        self.expect_no_stickers()
+        self.page.locator('nav a[data-view=archive]').click()
+        cards = self.main.locator('#results .archive-card')
+        expect(cards).to_have_count(1)
+        expect(cards).to_contain_text('普通作品')
+        self.expect_no_stickers()
+        self.main.get_by_role('button', name='列表', exact=True).click()
+        expect(cards).to_have_count(1)
+        self.expect_no_stickers()
+        self.page.locator('nav a[data-view=distribution]').click()
+        scope = self.main.get_by_role('group', name='发布计划范围')
+        expect(scope.get_by_role('button', name='已归档 (1)', exact=True)).to_be_visible()
+        for label in ['待上架', '待发布', '待审核']:
+            expect(scope.get_by_role('button', name=label)).to_have_count(0)
+        scope.get_by_role('button', name='全部 (1)', exact=True).click()
+        expect(self.main.locator('.distribution-card')).to_contain_text('普通作品')
+        self.expect_no_stickers()
+        status = self.main.get_by_role('combobox', name='按包含状态筛选')
+        status.click()
+        expect(self.page.get_by_role('option', name='全部状态', exact=True)).to_be_visible()
+        expect(self.page.get_by_role('option', name='待上架')).to_have_count(0)
+        self.page.keyboard.press('Escape')
+        self.main.get_by_role('combobox', name='按包含平台筛选').click()
+        xhs = self.page.get_by_role('option', name='小红书')
+        expect(xhs).to_be_visible()
+        expect(self.page.get_by_role('option', name='微信表情')).to_have_count(0)
+        xhs.click()
         expect(status).to_contain_text('全部状态')
         status.click()
+        expect(self.page.get_by_role('option', name='已发布', exact=True)).to_be_visible()
         expect(self.page.get_by_role('option', name=self.states['approved'])).to_have_count(0)
         self.assertEqual(self.writes, [])
 
-    def test_approved_album_on_overview_and_review(self):
-        self.works[0]['channels']['stickers'].update(status='approved', account='表情作者')
-        self.snapshots = [{'platform': 'stickers', 'workId': 'work-1', 'capturedAt': '2026-06-01',
-                           'metrics': {'累计发送': 0}, 'metricGroups': [{}]}]
-        self.page.goto(os.environ['DESK_TEST_URL'] + '/#overview')
-        hero = self.page.get_by_role('region', name='焦点作品')
-        expect(hero.get_by_role('link', name='去上架')).to_be_visible()
-        expect(hero.locator('.tagz')).to_have_text('待上架')
+    def test_analytics_coverage_history_and_comparison_exclude_albums(self):
+        self.mixed_catalog()
+        self.page.goto(self.base + '/#analytics')
+        summary = self.main.get_by_role('region', name='账号概况')
+        expect(summary).to_contain_text('1 / 1 个已发渠道有快照')
+        self.expect_no_stickers()
+        self.main.get_by_role('button', name='作品表现', exact=True).click()
+        # The default seven-day range would hide older albums even without isolation.
+        self.main.get_by_role('combobox', name='按发布时间筛选').click()
+        self.page.get_by_role('option', name='全部时间', exact=True).click()
+        expect(self.main.locator('#results')).to_contain_text('普通作品')
+        history = self.main.locator('.review-history')
+        expect(history.locator(':scope > summary')).to_have_text('快照历史（1）')
+        history.locator(':scope > summary').click()
+        expect(history).to_contain_text('小红书观看 321')
+        self.expect_no_stickers()
+        self.main.get_by_role('button', name='作品对比', exact=True).click()
+        gallery = self.main.get_by_role('group', name='选择对比作品')
+        expect(gallery.get_by_role('checkbox')).to_have_count(1)
+        gallery.get_by_label('对比 普通作品', exact=True).click()
+        expect(self.main.locator('.cmp-table')).to_contain_text('观看数')
+        expect(self.main.locator('.cmp-table')).to_contain_text('321')
+        self.expect_no_stickers()
+        self.main.get_by_role('combobox', name='对比内容类型').click()
+        expect(self.page.get_by_role('option', name='视频', exact=True)).to_be_visible()
+        expect(self.page.get_by_role('option', name='表情专辑')).to_have_count(0)
+        self.page.keyboard.press('Escape')
+        self.main.get_by_role('button', name='粉丝分析', exact=True).click()
+        self.main.get_by_role('combobox', name='粉丝平台').click()
+        expect(self.page.get_by_role('option', name='小红书')).to_be_visible()
+        expect(self.page.get_by_role('option', name='微信表情')).to_have_count(0)
+        self.assertEqual(self.writes, [])
 
-        strip = self.page.locator('[data-platform=stickers]')
-        expect(strip.locator('.pac-foot')).to_contain_text('已上架 0')
-        expect(strip.locator('.pac-num')).to_have_text('1待上架')
-        strip.locator('.pac-name').click()
-        expect(self.page.locator('[data-review-plat=stickers]')).to_have_attribute('aria-pressed', 'true')
-        expect(self.page.locator('#results')).to_contain_text('暂无作品记录')
+    @staticmethod
+    def traffic_state(status, *, single=False):
+        login = dict(taskSpaceId=42, pageLabel='p1', platform='stickers', account='表情乙') if status == 'awaiting_login' else None
+        task = dict(id='solo' if single else 'task-2', platform='stickers', account='表情乙', mode='works', workIds=['work-2'],
+                    status=status, login=login, message='login_required' if login else '')
+        done = dict(id='task-1', platform='stickers', account='表情甲', mode='works', workIds=['work-1'], status='done')
+        batch = None if single else dict(id='batch-7', status=status, automatic=False, entries=[done, task])
+        return dict(status=status, batch=batch, task=task, login=login, message=task['message'], version=status)
+
+    def test_legacy_album_link_snapshots_and_single_work_read_stay_in_album_library(self):
+        self.mixed_catalog()
+        self.page.goto(self.base + '/#archive?work=work-1&tab=data')
+        dialog = self.page.locator('#detail')
+        expect(dialog).to_have_attribute('data-work-id', 'work-1')
+        expect(self.page).to_have_url(re.compile(r'/#stickers\?work=work-1&tab=data'))
+        history = dialog.locator('.snapshot-history')
+        history.locator('summary').click()
+        expect(history).to_contain_text('127')
+        expect(history).to_contain_text('42')
+        expect(dialog).not_to_contain_text('普通作品')
+        self.sticker_reply = self.traffic_state('done', single=True)
+        with self.page.expect_response(lambda r: r.url.endswith('/api/sticker-traffic') and r.request.method == 'POST'):
+            dialog.get_by_role('button', name='采集本作品数据').click()
+        self.assertEqual(self.sync_actions, [('sticker-traffic', {
+            'action': 'start', 'mode': 'works', 'platform': 'stickers', 'workIds': ['work-1']})])
+        dialog.get_by_role('button', name='关闭作品详情').click()
+        self.expect_stickers()
+        self.main.get_by_role('button', name='新建专辑').click()
+        expect(self.page.get_by_role('dialog', name='新建专辑').get_by_label('专辑名称')).to_be_visible()
+        self.page.keyboard.press('Escape')
+        self.assertEqual(self.writes, ['sticker-traffic'])
+
+    def test_sticker_traffic_starts_all_and_resumes_the_waiting_batch_entry(self):
+        self.mixed_catalog()
+        self.sticker_reply = self.traffic_state('awaiting_login')
+        self.page.goto(self.base + '/#stickers')
+        start = self.main.get_by_role('button', name='采集作品数据', exact=True)
+        expect(start).to_be_enabled()
+        self.assertEqual(self.writes, [])
+        start.click()
+        resume = self.main.get_by_role('button', name='登录后继续')
+        expect(resume).to_be_enabled()
+        expect(self.main.get_by_role('button', name='取消此项')).to_be_enabled()
+        expect(self.main.get_by_role('button', name='微信表情核对', exact=True)).to_be_enabled()
+        self.sticker_reply = self.traffic_state('done')
+        resume.click()
+        expect(resume).to_have_count(0)
+        expect(start).to_be_enabled()
+        self.assertEqual(self.sync_actions, [
+            ('sticker-traffic', {'action': 'start', 'scope': 'all', 'mode': 'works'}),
+            ('sticker-traffic', {'action': 'resume', 'taskId': 'task-2'}),
+        ])
+        self.assertEqual(self.writes, ['sticker-traffic'] * 2)
+
+    def test_sticker_traffic_cancels_existing_single_task_without_restarting(self):
+        self.mixed_catalog()
+        self.sticker_traffic = self.traffic_state('awaiting_login', single=True)
+        self.sticker_reply = self.traffic_state('cancelled', single=True)
+        self.page.goto(self.base + '/#stickers')
+        cancel = self.main.get_by_role('button', name='取消此项')
+        expect(cancel).to_be_enabled()
+        self.assertEqual(self.writes, [])
+        cancel.click()
+        expect(cancel).to_have_count(0)
+        expect(self.main.get_by_role('button', name='登录后继续')).to_have_count(0)
+        expect(self.main.get_by_role('button', name='采集作品数据', exact=True)).to_be_enabled()
+        self.assertEqual(self.sync_actions, [('sticker-traffic', {'action': 'cancel', 'taskId': 'solo'})])
+        self.assertEqual(self.writes, ['sticker-traffic'])
+
+    def test_message_actions_route_sticker_checks_and_traffic_by_platform(self):
+        entries = [('stickers', 'stickers', '查看表情'), ('traffic', 'stickers', '查看采集'), ('traffic', 'xhs', '查看采集')]
+        self.groups = []
+        for key, (kind, platform, action) in enumerate(entries, 1):
+            group = self.group(key, pending=True)
+            group.update(id=f'notice-{key}', platform=platform, action=action, target={'kind': kind},
+                         title='微信表情核对' if kind == 'stickers' else '采集需要登录', summary='待登录')
+            group['events'][0]['text'] = group['summary']
+            self.groups.append(group)
+        self.page.goto(self.base + '/#overview')
+        for group in self.groups:
+            self.open_center()
+            item = self.dialog.locator(f'[data-message-group="{group["id"]}"]')
+            item.get_by_role('button', name=group['action'], exact=True).click()
+            expect(self.dialog).to_have_count(0)
+            if group['platform'] == 'stickers':
+                self.expect_stickers()
+                self.page.locator('nav a[data-view=overview]').click()
+                expect(self.page).to_have_url(self.base + '/#overview')
+            else:
+                expect(self.page).to_have_url(self.base + '/#analytics?collection=1')
+                expect(self.page.get_by_role('dialog', name='采集工具')).to_be_visible()
+        self.assertEqual(self.posts, [{'action': 'read', 'ids': [key]} for key in (1, 2, 3)])
+        self.assertEqual(self.writes, ['messages'] * 3)
 
     def test_unverified_management_urls_use_the_official_center(self):
         center = 'https://sticker.weixin.qq.com/'
@@ -546,8 +805,8 @@ class StickerReminders(unittest.TestCase):
         for group, work in zip(self.groups, self.works):
             group['target']['workId'] = work['id']
             group['title'] = work['title']
-        self.page.goto(os.environ['DESK_TEST_URL'] + '/#archive')
-        links = self.page.locator('.archive-card').get_by_role('link', name='去上架')
+        self.page.goto(self.base + '/#stickers')
+        links = self.main.locator('[data-album]').get_by_role('link', name='去上架')
         expect(links).to_have_count(len(urls))
         self.assertEqual(links.evaluate_all('(a) => a.map(el => el.href)'), [center] * len(urls))
         self.open_center()

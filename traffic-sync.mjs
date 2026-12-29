@@ -1,5 +1,7 @@
 /**
- * UI contract — GET /api/traffic-sync and all successful POSTs return the same state.
+ * /api/traffic-sync covers media. /api/sticker-traffic is manual, works-only, with
+ * its own task, batch and version. Only one platform reader is allowed at a time.
+ * Explicit legacy POSTs for a single stickers platform return the sticker state.
  * POST {action:'start', mode:'works'|'account', platform, account?, workIds?:string[]}.
  * Omit workIds for all eligible works of this platform/account. Explicit [] is invalid.
  * POST {action:'resume'|'cancel', taskId} or {action:'settings', autoTrack?:boolean, startupSync?:boolean}.
@@ -68,6 +70,7 @@ const sweepPlatforms = new Set(['bilibili', 'douyin', 'xhs', 'douyin__image_set'
 const mixedPlatforms = new Set(platforms.filter(p => p.basePlatform).map(p => p.basePlatform))
 const followerPlatforms = new Set(['douyin', 'xhs', 'bilibili', 'channels', 'wechat', 'youtube', 'zhihu'])
 const platformIds = new Set(platforms.map(p => p.id))
+const mediaPlatforms = [...platformIds].filter(id => id !== 'stickers')
 const hour = 3_600_000
 const day = 24 * hour
 const leaseMs = 10 * 60_000
@@ -393,15 +396,78 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
   const blockedAccount = db.prepare('SELECT 1 FROM traffic_login_blocks WHERE platform=? AND account=?')
   const block = db.prepare('INSERT OR IGNORE INTO traffic_login_blocks VALUES(?,?)')
   const unblock = db.prepare('DELETE FROM traffic_login_blocks WHERE platform=? AND account=?')
-  let stopped = false, inFlight = false, timer
-  function read() {
-    const s = payload(stateRow.get()) || { status: 'idle', task: null, login: null, message: '', version: '0', autoTrack: false }
-    s.startupSync ??= true
-    s.strategy ??= s.startupSync || s.autoTrack ? 'smart' : 'off'
-    if (!s.batch && s.task && !s.task.status) Object.assign(s.task, { status: s.status, message: s.message, login: s.login })
+  let stopped = false, inFlight = false, timer, deferredStartup
+  function batchStatus(entries) {
+    const statuses = new Set(entries.map(t => t.status))
+    if (statuses.has('running') || statuses.has('queued')) return 'running'
+    if (statuses.has('awaiting_login')) return 'awaiting_login'
+    if (statuses.has('failed')) return statuses.has('done') || statuses.has('cancelled') ? 'partial' : 'failed'
+    if (statuses.has('cancelled')) return statuses.has('done') ? 'partial' : 'cancelled'
+    return 'done'
+  }
+
+  // Old versions stored media and sticker tasks in one batch. Project both views on
+  // read, keeping IDs, frozen targets, browser bindings and claims intact. Persist the
+  // split only as part of the next ordinary state write under the SQLite lock.
+  function legacyScope(source, albums) {
+    const belongs = t => (t.platform === 'stickers') === albums
+    function partition(batch) {
+      if (!batch) return null
+      const entries = batch.entries.filter(belongs)
+      if (!entries.length) return null
+      if (entries.length === batch.entries.length) return batch
+      const part = { ...batch, entries, status: batchStatus(entries) }
+      if (!entries.some(t => t.id === part.focusId)) delete part.focusId
+      if (albums) delete part.accounts
+      return part
+    }
+    function current(value) {
+      const batch = partition(value.batch)
+      if (batch) return { batch, task: null, status: batch.status, login: null, message: focused({ batch })?.message || '' }
+      if (!value.batch && value.task && belongs(value.task)) {
+        const t = value.task
+        return { batch: null, task: t, status: value.status, login: value.login ?? t.login, message: value.message ?? t.message }
+      }
+      return null
+    }
+    const s = albums ? { version: source.version } : { ...source }
+    delete s.waiting
+    s.lastAutomaticBatch = partition(source.lastAutomaticBatch)
+    const active = current(source)
+    const waiting = source.waiting && current(source.waiting)
+    if (waiting && !['running','awaiting_login'].includes(active?.status)) {
+      if (active?.batch) s.lastAutomaticBatch = active.batch
+      Object.assign(s, waiting)
+    } else {
+      Object.assign(s, active ?? { batch: null, task: null, status: 'idle', login: null, message: '' })
+      if (waiting) s.waiting = waiting
+    }
     return s
   }
-  function save(s) { s.version = randomUUID(); writeState.run(JSON.stringify(s)) }
+
+  function scopes() {
+    let { stickerTraffic, ...media } = payload(stateRow.get()) ?? { status: 'idle', task: null, login: null, message: '', version: '0', autoTrack: false }
+    media.startupSync ??= true
+    media.strategy ??= media.startupSync || media.autoTrack ? 'smart' : 'off'
+    for (const value of [media, media.waiting]) {
+      if (value?.task && !value.batch && !value.task.status) Object.assign(value.task, { status: value.status, message: value.message, login: value.login })
+    }
+    if (!stickerTraffic) {
+      const hasAlbums = [media, media.waiting].some(v => v?.task?.platform === 'stickers') ||
+        [media.batch, media.waiting?.batch, media.lastAutomaticBatch].some(b => b?.entries.some(t => t.platform === 'stickers'))
+      stickerTraffic = hasAlbums ? legacyScope(media, true) : { status: 'idle', version: '0', task: null, batch: null, login: null, message: '' }
+      if (hasAlbums) media = legacyScope(media, false)
+    }
+    return { media, albums: stickerTraffic }
+  }
+
+  function session(albums, both = scopes()) {
+    const state = albums ? both.albums : both.media
+    return { state, other: albums ? both.media : both.albums, save() {
+      state.version = randomUUID()
+      writeState.run(JSON.stringify({ ...both.media, stickerTraffic: both.albums }))
+    } }
+  }
   function atomic(fn) {
     db.exec('BEGIN IMMEDIATE')
     try { const result = fn(); db.exec('COMMIT'); return result } catch (e) { db.exec('ROLLBACK'); throw e }
@@ -543,7 +609,7 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
   }
   function taskView(t, batch) {
     if (!t) return null
-    const { targets, lease, claim, retryUsed, manualRetry, ...view } = t
+    const { targets, lease, claim, retryUsed, manualRetry, afterComments, ...view } = t
     return { ...view, workIds: targets.map(i => i.workId), attempts: attemptsOf(t), autoRetries: t.autoRetries ?? 0,
       lastFailure: latestFailure(t), canRetry: Boolean(batch && t.batchId === batch.id && t.status === 'failed' && batch.status !== 'running') }
   }
@@ -556,13 +622,14 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
     return entries.find(t => t.status === 'running') ?? entries.find(t => t.status === 'awaiting_login') ??
       entries.find(t => t.id === s.batch.focusId) ?? entries[0]
   }
-  function state(noticesOnly = false) {
-    const s = read(), { status, message, version, autoTrack } = s
+  function state(noticesOnly = false, albums = false) {
+    const { state: s, other } = session(albums)
+    const { status, message, version } = s
     const works = noticesOnly ? [] : catalog().data.works
-    const inventoryRows = noticesOnly ? [] : inventory(works)
+    const inventoryRows = noticesOnly ? [] : inventory(works).filter(i => (i.platform === 'stickers') === albums)
     const t = focused(s), items = noticesOnly ? [] : candidates(inventoryRows).filter(i => !i.conflict && !(instant(i.publishedAt) > now()))
     let rows = []
-    if (!noticesOnly && s.strategy === 'smart') {
+    if (!albums && !noticesOnly && s.strategy === 'smart') {
       // Reading a schedule never resolves or replaces a task's frozen browser binding.
       const aliases = new Map(registry().map(row=>[composite(row.platform,row.account),row.canonical]))
       const resolve = (platform,name) => {
@@ -570,13 +637,16 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
         return account && account !== name ? {account} : null
       }
       const targets = candidates(plannedItems(inventoryRows, resolve), [], resolve)
-      rows = plan({},targets,true,null,works,resolve,false,'smart',true)
+      rows = plan({},targets,true,null,works,resolve,false,'smart',{ preview: true })
     }
-    return { status, strategy:s.strategy, cadence:rows, task: taskView(t, s.batch), batch: batchView(s.batch, true), login: s.batch ? t?.login ?? null : s.login, message, version, autoTrack, startupSync: s.startupSync,
+    const scheduleRows = noticesOnly ? blocks.all().filter(b => (b.platform === 'stickers') === albums).map(b => ({ ...b, needsLogin:true })) : albums ? [] : schedule(items)
+    return { status, strategy:albums ? 'off' : s.strategy, cadence:rows, task: taskView(t, s.batch), batch: batchView(s.batch, true),
+      login: s.batch ? t?.login ?? null : s.login, message, version, autoTrack:!albums && s.autoTrack, startupSync:!albums && s.startupSync,
+      busyElsewhere: other.status === 'running',
       ...(s.waiting && { waitingBatch: batchView(s.waiting.batch), waitingTask: taskView(focused(s.waiting)) }),
       ...(s.lastAutomaticBatch && { lastAutomaticBatch: batchView(s.lastAutomaticBatch) }),
       eligible: items.map(({ workId, title, platformTitle, platform, account, publishedAt }) => ({ workId, title, platformTitle, platform, account, publishedAt })),
-      accounts: noticesOnly ? [] : accountViews(), schedule: noticesOnly ? blocks.all().map(b=>({...b,needsLogin:true})) : schedule(items) }
+      accounts: noticesOnly || albums ? [] : accountViews().filter(a => a.platform !== 'stickers'), schedule: scheduleRows }
   }
 
   function select(body, items, resolve) {
@@ -648,8 +718,10 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
     const { platform, account } = task
     const accountId = identifier(reply.accountId)
     if (task.accountBinding && accountId !== task.accountBinding.nativeId) throw new ObservationError('平台账号 ID 与任务绑定不一致。', 'account_mismatch')
-    const pinned = accountIdRow.get(base, account)
-    if ((reply.accountId != null && !accountId) || (pinned && pinned.native_id !== accountId)) throw new ObservationError('平台账号 ID 与原绑定不一致，已保留原记录。')
+    const pinned = [accountIdRow.get(base, account), followerId.get(base, account)].filter(Boolean)
+    if ((reply.accountId != null && !accountId) || pinned.some(p => p.native_id !== accountId)) {
+      throw new ObservationError('平台账号 ID 与原绑定不一致，已保留原记录。', 'account_mismatch')
+    }
     if (task.mode === 'followers') {
       const report = saveFollowers(task, reply)
       if (report.followerError && report.followerChanges == null) throw new ObservationError(report.followerError)
@@ -698,7 +770,7 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
         saveBinding.run(workId, platform, account, JSON.stringify(binding))
         report.matched++
         const { start, end } = trackingWindow(item)
-        const track = !task.automatic || batch?.startup || batch?.smart || (start <= Math.min(captured, completedAt) && Math.max(captured, completedAt) < end)
+        const track = !task.automatic || (platform === 'stickers' && task.manualRetry) || batch?.startup || batch?.smart || (start <= Math.min(captured, completedAt) && Math.max(captured, completedAt) < end)
         const measured = measuredNames(row.fields)
         if (track && measured.size) {
           const snapshot = { workId, platform, basePlatform: base, contentType: kind, account, ...attribution, capturedAt, ...row.fields, match, platformWorkId: binding.id || null,
@@ -740,7 +812,7 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
         saveAccount.run(platform, account, JSON.stringify(view))
       }
     }
-    if (reply.follower || reply.followerError || reply.followerChanges?.length) Object.assign(report, saveFollowers(task, reply))
+    if (followerPlatforms.has(base) && (reply.follower || reply.followerError || reply.followerChanges?.length)) Object.assign(report, saveFollowers(task, reply))
     return report
   }
 
@@ -762,7 +834,8 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
     Object.assign(t, { status, message, updatedAt: beijing(now()) })
     delete t.claim
     delete t.lease
-    if (status !== 'awaiting_login') t.login = null
+    if (status !== 'awaiting_login' && status !== 'queued') t.login = null
+    delete t.afterComments
   }
   function failAttempt(t, reason, message = failureLabels[reason] ?? `读取失败（${reason}）。`, temporary = false) {
     t.lastFailure = { reason, message, at: beijing(now()) }
@@ -772,7 +845,7 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
       setStatus(t, 'queued', `${message} 等待自动重试。`)
     } else setStatus(t, 'failed', message)
   }
-  function plan(body, items, automatic, lastMode, works, resolve, startup, strategy, preview = false) {
+  function plan(body, items, automatic, lastMode, works, resolve, startup, strategy, { preview = false, albums = false } = {}) {
     const { mode, accounts: extra } = body
     if (!automatic && (!['works', 'account'].includes(mode) || body.workIds !== undefined || body.account !== undefined)) return error('全平台同步请选择有效的采集方式，初始化账号请使用 accounts。')
     if (extra !== undefined && (mode !== 'account' || !Array.isArray(extra) || extra.some(a => !sweepPlatforms.has(a?.platform) || !validAccount(a.account)))) return error('账号清单须包含支持盘点的平台和有效账号名。')
@@ -794,7 +867,27 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
     }
     const groups = Map.groupBy(items, i => i.platform)
     const accountTargets = (platform, account) => (groups.get(platform) ?? []).filter(i => !i.conflict && i.candidate === account)
+    const known = knownAccounts.all().filter(a => (a.platform === 'stickers') === albums)
+      .map(a => ({ ...a, account: plannedAccount(a.platform, a.account, items, resolve) }))
+    function collectWorks(ids) {
+      const knownByPlatform = Map.groupBy(known, a => a.platform)
+      for (const platform of ids) {
+        const rows = groups.get(platform) ?? []
+        const byAccount = Map.groupBy(rows, i => !i.conflict && validAccount(i.candidate) ? i.candidate : '')
+        for (const { account } of knownByPlatform.get(platform) ?? []) if (!byAccount.has(account)) byAccount.set(account, [])
+        if (!byAccount.size && basePlatform(platform) === platform) byAccount.set('', [])
+        for (const [account, group] of byAccount) {
+          const reason = !group.length ? '此账号或平台没有已发布或已上架的作品。' : !account ? '作品账号未知或发布记录有冲突，已跳过。' : ''
+          add(mode, platform, account, group, reason)
+        }
+      }
+    }
+    if (albums) {
+      collectWorks(['stickers'])
+      return batch
+    }
     const configured = works.flatMap(w => Object.entries(w.channels).flatMap(([platform, c]) => {
+      if (platform === 'stickers') return []
       const source = text(c.account) || text(c.configuredAccount)
       const binding = resolve(platform, source, verifiedIdentity(platform, c.accountIdentity))
       const account = binding?.account ?? source
@@ -802,8 +895,7 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
       if ((account && setting && account !== setting) || !validAccount(account || setting)) return []
       return [{ platform, account: account || setting }]
     }))
-    const known = knownAccounts.all().map(a => ({ ...a, account: plannedAccount(a.platform, a.account, items, resolve) }))
-    const registered = registry().filter(a=>a.canonical && a.account === a.canonical)
+    const registered = registry().filter(a => a.platform !== 'stickers' && a.canonical && a.account === a.canonical)
     const addMissingFollowers = () => {
       const planned = new Set(batch.entries.filter(e => e.status === 'queued').map(e => composite(basePlatform(e.platform), e.account)))
       const today = beijingDay(now())
@@ -846,7 +938,7 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
         }
       }
       if (lastMode !== 'works') addWorks()
-      for (const a of accountSchedule().filter(due)) {
+      for (const a of accountSchedule().filter(a => a.platform !== 'stickers' && due(a))) {
         const canonical = plannedAccount(a.platform, a.account, items, resolve)
         add('account', a.platform, a.account, accountTargets(a.platform, canonical))
       }
@@ -862,17 +954,7 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
       }
       return addMissingFollowers()
     }
-    const knownByPlatform = Map.groupBy(known, a => a.platform)
-    for (const platform of platformIds) {
-      const rows = groups.get(platform) ?? []
-      const byAccount = Map.groupBy(rows, i => !i.conflict && validAccount(i.candidate) ? i.candidate : '')
-      for (const { account } of knownByPlatform.get(platform) ?? []) if (!byAccount.has(account)) byAccount.set(account, [])
-      if (!byAccount.size && basePlatform(platform) === platform) byAccount.set('', [])
-      for (const [account, group] of byAccount) {
-        const reason = !group.length ? '此账号或平台没有已发布或已上架的作品。' : !account ? '作品账号未知或发布记录有冲突，已跳过。' : ''
-        add(mode, platform, account, group, reason)
-      }
-    }
+    collectWorks(mediaPlatforms)
     return addMissingFollowers()
   }
   function reconcile(s, changed) {
@@ -882,12 +964,7 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
       return
     }
     if (changed) b.focusId = changed.id
-    const statuses = new Set(b.entries.map(t => t.status))
-    if (statuses.has('running') || statuses.has('queued')) b.status = 'running'
-    else if (statuses.has('awaiting_login')) b.status = 'awaiting_login'
-    else if (statuses.has('failed')) b.status = statuses.has('done') || statuses.has('cancelled') ? 'partial' : 'failed'
-    else if (statuses.has('cancelled')) b.status = statuses.has('done') ? 'partial' : 'cancelled'
-    else b.status = 'done'
+    b.status = batchStatus(b.entries)
     b.updatedAt = beijing(now())
     s.status = b.status
     const active = focused(s)
@@ -908,14 +985,15 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
       return i.account === ref.account ? i : null
     })
   }
-  function claim(s, t, targets) {
+  function claim(ctx, t, targets) {
+    const s = ctx.state
     const works = targets.map(i => ({ workId: i.workId, title: i.title, platformTitle: i.platformTitle,
       ...(i.body && t.platform === 'channels' ? { body: i.body } : {}), ...(i.id ? { id: i.id } : {}), ...(i.url ? { url: i.url } : {}) }))
     const base = basePlatform(t.platform)
     const job = { platform: base, ...(t.contentType && { contentType: t.contentType }), mode: t.mode, account: t.account, interactive: !t.automatic || Boolean(t.manualRetry), works,
       ...(t.sourceAccount && { sourceAccount: t.sourceAccount }),
       ...(t.accountBinding != null && { accountBinding: structuredClone(t.accountBinding) }),
-      ...(t.login && { taskSpaceId: t.login.taskSpaceId, pageLabel: t.login.pageLabel }) }
+      ...(t.login && { taskSpaceId: t.login.taskSpaceId, pageLabel: t.login.pageLabel, ...(!t.retryUsed && { keepOnRetry: true }) }) }
     const day = beijingDay(now())
     if (followerPlatforms.has(base)) {
       // Persist the decision on the task so a reclaimed lease retries the same read.
@@ -934,21 +1012,24 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
     if (t.mode === 'account') for (const name of new Set([t.account, ...(t.sourceAccounts ?? [])])) attemptAccount.run(now(), t.platform, name)
     else if (t.mode === 'works') for (const i of targets) saveAttempt.run(i.workId, t.platform, t.account, i.publishedAt || '', now())
     reconcile(s, t)
-    save(s)
+    ctx.save()
     return { id: t.id, token: t.claim, job }
   }
   // Claim at most one reader under the SQLite write lock. Expired claims may be replayed,
   // but a late reader cannot commit over its replacement, even with the same public task id.
-  function advance(s, items) {
+  function advance(ctx, items) {
+    const s = ctx.state
     if (stopped || inFlight || s.status !== 'running') return
     const entries = s.batch?.entries ?? [s.task]
     const active = entries.find(t => t.status === 'running')
     if (active && active.lease > now()) return
     if (active) {
       active.attempts = attemptsOf(active)
-      failAttempt(active, 'lease_expired', failureLabels.lease_expired, true)
+      // Work snapshots have already committed before optional comment refreshes.
+      if (active.afterComments) setStatus(active, 'done', active.afterComments)
+      else failAttempt(active, 'lease_expired', failureLabels.lease_expired, true)
       reconcile(s, active)
-      save(s)
+      ctx.save()
       if (s.status !== 'running') return
     }
     items ??= candidates(inventory(), s.batch?.accounts)
@@ -959,7 +1040,7 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
       if (t.automatic && !t.manualRetry && blockedAccount.get(basePlatform(t.platform), t.account)) reason = '此账号需要登录，已暂停自动采集。'
       let targets = resolveTargets(t, items)
       if (targets.some(i => !i)) reason = '所选作品的发布记录或账号已变化，已跳过。'
-      if (!reason && t.automatic && !s.batch?.startup && !s.batch?.smart && t.mode === 'works') {
+      if (!reason && t.automatic && t.platform !== 'stickers' && !s.batch?.startup && !s.batch?.smart && t.mode === 'works') {
         targets = targets.filter(i => { const { start, end } = trackingWindow(i); return start <= now() && now() < end })
         if (!targets.length || (t.attempts && targets.length !== t.targets.length)) reason = '原范围内有作品已超出自动跟踪期限。'
         if (!reason && !t.attempts) {
@@ -967,27 +1048,54 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
           t.targets = t.targets.filter(i => ids.has(i.workId))
         }
       }
-      if (!reason) return claim(s, t, targets)
+      if (!reason) return claim(ctx, t, targets)
       setStatus(t, s.batch ? 'skipped' : 'failed', reason)
       reconcile(s, t)
     }
-    save(s)
+    ctx.save()
   }
   function pump() {
     if (stopped || inFlight) return
-    const launch = atomic(() => advance(read()))
+    const launch = atomic(() => {
+      const both = scopes()
+      // A legacy mixed batch can have queued jobs on one side and a live
+      // lease on the other. Always settle that lease before advancing a queue.
+      const albumsFirst = focused(both.albums)?.status === 'running'
+      for (const albums of [albumsFirst, !albumsFirst]) {
+        const ctx = session(albums, both)
+        if (ctx.state.status !== 'running') continue
+        const job = advance(ctx)
+        if (job || ctx.state.status === 'running') return job
+      }
+    })
     if (launch) void run(launch)
+    else if (deferredStartup && !active()) {
+      const { version } = deferredStartup
+      deferredStartup = null
+      // A media batch started by another instance also satisfies this startup.
+      if (scopes().media.version === version) request({ action: 'start', mode: 'works' }, true, true)
+    }
+  }
+  function clearLoginBlock(t) {
+    const platform = basePlatform(t.platform)
+    unblock.run(platform, t.account)
+    if (!t.accountBinding) return
+    // Clear only aliases of the verified account. Never retarget a frozen job.
+    for (const row of registry()) {
+      if (row.platform === platform && row.canonical === t.account && row.account !== t.account) unblock.run(platform, row.account)
+    }
   }
   async function run({ id, token, job }) {
     inFlight = true
     const comments = []
     function update(fn) {
       atomic(() => {
-        const s = read(), t = focused(s)
+        const ctx = session(job.platform === 'stickers')
+        const s = ctx.state, t = focused(s)
         if (t?.id !== id || t.status !== 'running' || t.claim !== token) return
         fn(t, s.batch)
         reconcile(s, t)
-        save(s)
+        ctx.save()
       })
     }
     try {
@@ -999,7 +1107,7 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
           return
         }
         if (reply?.status === 'awaiting_login' || reply?.status === 'login_required') {
-          if (t.mode !== 'followers' || batch?.smart || t.manualRetry) block.run(basePlatform(t.platform), t.account)
+          block.run(basePlatform(t.platform), t.account)
           if (job.interactive && reply.status === 'awaiting_login' && Number.isSafeInteger(reply.taskSpaceId) && reply.taskSpaceId > 0 && reply.pageLabel === 'p1' &&
               (!t.login || (reply.taskSpaceId === t.login.taskSpaceId && reply.pageLabel === t.login.pageLabel))) {
             t.lastFailure = { reason: 'login_required', message: failureLabels.login_required, at: beijing(now()) }
@@ -1010,7 +1118,7 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
         }
         if (reply?.status !== 'ok') {
           const reason = ['error', 'failed'].includes(reply?.status) && typeof reply.reason === 'string' ? readerReason(reply.reason) : 'unverified_result'
-          if ((reply?.follower || reply?.followerChanges?.length) && reply.platform === basePlatform(t.platform) && reply.account === t.account && !/account|owner|identity|profile|space/.test(reason)) {
+          if (followerPlatforms.has(basePlatform(t.platform)) && (reply?.follower || reply?.followerChanges?.length) && reply.platform === basePlatform(t.platform) && reply.account === t.account && !/account|owner|identity|profile|space/.test(reason)) {
             t.report = saveFollowers(t, reply)
           }
           failAttempt(t, reason, undefined, temporaryReaderReasons.has(reason))
@@ -1018,27 +1126,45 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
         }
         t.report = applyReply(t, reply, batch, comments)
         if (t.accountBinding && validAccount(reply.observedAccount)) t.observedAccount = reply.observedAccount
-        if (t.mode !== 'followers' || job.interactive) unblock.run(basePlatform(t.platform), t.account)
+        if (t.mode !== 'followers' || job.interactive) clearLoginBlock(t)
         const changes = t.report.followerChanges == null ? '' : `，更新 ${t.report.followerChanges} 天粉丝变化`
-        setStatus(t, 'done', t.mode === 'followers' ? `已核验账号粉丝，写入 ${t.report.followerSnapshots} 份每日快照${changes}。` : `读取 ${t.report.observed} 条平台记录，匹配 ${t.report.matched} 件作品，新增 ${t.report.snapshots} 份快照。${reply.complete ? '' : '平台只返回了部分结果。'}`)
+        const message = t.mode === 'followers' ? `已核验账号粉丝，写入 ${t.report.followerSnapshots} 份每日快照${changes}。` : `读取 ${t.report.observed} 条平台记录，匹配 ${t.report.matched} 件作品，新增 ${t.report.snapshots} 份快照。${reply.complete ? '' : '平台只返回了部分结果。'}`
+        if (refreshComments && comments.length) {
+          // Keep the same database claim while reading comments, including across instances.
+          Object.assign(t, { afterComments: message, message: '作品数据已保存，正在核对评论。', lease: now() + leaseMs })
+        } else setStatus(t, 'done', message)
       })
     } catch (e) {
       update(t => failAttempt(t, e instanceof ObservationError ? e.reason : 'unverified_result', e instanceof ObservationError ? e.message : '平台读取结果无法保存。'))
     } finally {
-      if (refreshComments) for (const item of comments.sort((a,b)=>String(b.publishedAt).localeCompare(String(a.publishedAt)))) {
-        if (stopped || read().strategy !== 'smart') break
-        try { await refreshComments(item) } catch { console.error('评论更新失败，作品数据已保留。') }
-      }
+      try {
+        if (refreshComments && comments.length) {
+          for (const item of comments.sort((a,b)=>String(b.publishedAt).localeCompare(String(a.publishedAt)))) {
+            const { media } = scopes()
+            const t = focused(media)
+            if (stopped || media.strategy !== 'smart' || t?.claim !== token || !t.afterComments || t.lease <= now()) break
+            try { await refreshComments(item) } catch { console.error('评论更新失败，作品数据已保留。') }
+          }
+          update(t => setStatus(t, 'done', t.afterComments))
+        }
+      } catch { console.error('评论同步状态待恢复。') }
       inFlight = false
       try { pump() } catch (e) { console.error('流量同步队列推进失败', e?.message ?? e) }
     }
   }
 
-  function request(body, automatic = false, startup = false) {
+  function request(body, automatic = false, startup = false, albums = false) {
+    if (albums) {
+      if (!['start','resume','cancel','retry'].includes(body?.action) || (body.platform !== undefined && body.platform !== 'stickers') ||
+          (body.action === 'start' && (body.mode !== 'works' || body.accounts !== undefined))) {
+        return error('微信表情仅支持手动采集专辑作品。')
+      }
+    }
     let launch
     const result = atomic(() => {
       if (stopped) return error('工作台正在停止。', 409)
-      const s = read()
+      const ctx = session(albums)
+      const s = ctx.state
       if (body?.action === 'settings') {
         if (Object.hasOwn(body,'strategy')) {
           if (!['smart','full','off'].includes(body.strategy) || Object.keys(body).some(k=>!['action','strategy'].includes(k))) return error('请选择有效的采集策略。')
@@ -1046,7 +1172,7 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
           s.startupSync = s.strategy !== 'off'
           s.autoTrack = s.strategy === 'smart'
           delete s.legacyTracking
-          save(s)
+          ctx.save()
           return
         }
         const keys = ['autoTrack', 'startupSync'].filter(key => Object.hasOwn(body, key))
@@ -1054,9 +1180,10 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
         for (const key of keys) s[key] = body[key]
         s.legacyTracking = true
         s.strategy = s.startupSync ? 'full' : s.autoTrack ? 'smart' : 'off'
-        save(s)
+        ctx.save()
         return
       }
+      if (ctx.other.status === 'running') return error('已有采集任务正在执行。', 409)
       if (body?.action === 'retry') {
         if (!text(body.batchId) || (body.taskId !== undefined && !text(body.taskId)) || (body.version !== undefined && !text(body.version))) return error('请提供有效的批次和任务标识。')
         const b = s.batch
@@ -1072,27 +1199,28 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
           setStatus(t, 'queued', '等待手动重试。')
         }
         reconcile(s)
-        save(s)
-        launch = advance(s)
+        ctx.save()
+        launch = advance(ctx)
         return
       }
       if (!['start', 'resume', 'cancel'].includes(body?.action)) return error('未知同步操作。')
       if (s.status === 'running' || inFlight) {
-        launch = advance(s)
+        launch = advance(ctx)
         return error('已有采集任务正在执行。', 409)
       }
       if (body.action !== 'start') {
         const t = s.batch ? s.batch.entries.find(t => t.id === body.taskId) : s.task
         if (t?.status !== 'awaiting_login' || t.id !== body.taskId) return error('登录任务已变化，请刷新。', 409)
         if (body.action === 'cancel') {
+          if (albums) unblock.run('stickers', t.account)
           setStatus(t, 'cancelled', '已取消等待登录的同步任务。')
           reconcile(s, t)
-          save(s)
+          ctx.save()
           return
         }
         const targets = resolveTargets(t, candidates(inventory(), s.batch?.accounts))
         if (targets.some(i => !i)) return error('所选作品已变化，请取消原任务并重新选择。', 409)
-        launch = claim(s, t, targets)
+        launch = claim(ctx, t, targets)
         return
       }
       if (startup && (!s.startupSync || s.status === 'awaiting_login')) return
@@ -1106,10 +1234,11 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
       for (const work of works) for (const key of Object.keys(work.channels)) {
         if (key !== basePlatform(key) || work.channels[key].contentType === 'video') resolve.typed.add(basePlatform(key))
       }
-      const items = candidates(plannedItems(inventory(works), resolve), [], resolve)
+      const available = inventory(works).filter(i => (i.platform === 'stickers') === albums)
+      const items = candidates(plannedItems(available, resolve), [], resolve)
         .filter(i => !(instant(i.publishedAt) > now()))
       if (automatic || body.scope === 'all' || body.platform === undefined) {
-        const batch = plan(body, items, automatic, s.lastAutomaticMode, works, resolve, startup, smart ? 'smart' : undefined)
+        const batch = plan(body, items, automatic, s.lastAutomaticMode, works, resolve, startup, smart ? 'smart' : undefined, { albums })
         if (batch.error) return batch
         if (!batch.entries.length) return
         if (s.status === 'awaiting_login') s.waiting = { batch: s.batch ?? null, task: s.task, login: s.login, message: s.message, status: s.status }
@@ -1122,15 +1251,15 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
         if (s.batch?.automatic) s.lastAutomaticBatch = s.batch
         s.batch = null
         s.task = newTask(selection.mode, selection.platform, selection.account, selection.targets, false, undefined, resolve, selection.sourceAccount)
-        launch = claim(s, s.task, selection.targets)
+        launch = claim(ctx, s.task, selection.targets)
         return
       }
       reconcile(s)
-      save(s)
-      launch = advance(s, items)
+      ctx.save()
+      launch = advance(ctx, items)
     })
     if (launch) void run(launch)
-    return result || (automatic ? undefined : state())
+    return result || (automatic ? undefined : state(false, albums))
   }
 
   function mergeSnapshots(data) {
@@ -1147,19 +1276,34 @@ export function createTrafficSync({ db, catalog, accountBinding = () => null, pr
     return [...old, ...fresh].sort((a, b) => instant(b.capturedAt) - instant(a.capturedAt))
   }
 
-  return { state, noticeState: () => state(true), request: (body, automatic) => request(body, automatic), mergeSnapshots, followerSnapshots: followerStore.list, followerChanges: changeStore.list,
-    active() { return inFlight || read().status === 'running' },
+  function active() {
+    const both = scopes()
+    return inFlight || both.media.status === 'running' || both.albums.status === 'running'
+  }
+  const stickerRequest = body => request(body?.workIds && body.platform === undefined
+    ? { ...body, platform: 'stickers' } : body, false, false, true)
+  return { state: () => state(), stickerState: () => state(false, true), stickerRequest,
+    noticeState: () => ({ ...state(true), stickerTraffic: state(true, true) }),
+    request: (body, automatic) => !automatic && body?.action === 'start' && body.platform === 'stickers' && body.scope === undefined
+      ? stickerRequest(body) : request(body, automatic),
+    mergeSnapshots, followerSnapshots: followerStore.list, followerChanges: changeStore.list, active,
     start() {
       if (timer || stopped) return
       timer = setInterval(() => {
         try {
-          if (read().status === 'running') pump()
+          if (deferredStartup || active()) pump()
           else request({ action: 'start' }, true)
         } catch (e) { console.error('流量定时同步失败', e.message) }
       }, 60_000).unref()
       try {
-        if (allowStartup === true && process.env.CREATOR_DESK_DEFER_FIRST_TRAFFIC !== '1') request({ action: 'start', mode: 'works' }, true, true)
-        else pump()
+        if (allowStartup === true && process.env.CREATOR_DESK_DEFER_FIRST_TRAFFIC !== '1') {
+          const { media, albums } = scopes()
+          if (media.startupSync && !['running', 'awaiting_login'].includes(media.status)) {
+            if (albums.status === 'running') deferredStartup = { version: media.version }
+            else return request({ action: 'start', mode: 'works' }, true, true)
+          }
+        }
+        pump()
       } catch (e) { console.error('流量启动同步失败', e?.message ?? e) }
     },
     stop() { stopped = true; clearInterval(timer) },

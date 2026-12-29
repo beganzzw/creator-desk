@@ -12,6 +12,7 @@ import '../ui/archive-analytics.css'
 import '../ui/work-tabs.css'
 import '../ui/loading-skeleton.css'
 import '../ui/accounts-dialog.css'
+import '../ui/sticker-albums.css'
 
 export default function App({ Component, pageProps }) {
   return <Component {...pageProps} />

@@ -11,16 +11,16 @@ import { metricChange, metricText } from './TrafficSync'
 
 const interactionNames = new Set([
   '点赞数', '评论数', '收藏数', '分享数', '推荐数', '点赞人数', '推荐人数', '分享人数', '留言条数', '划线人数',
-  '投币数', '弹幕数', '点赞比', '喜欢总量', '赞同总数', '评论总量', '收藏总量', '转发总数', '分享总量', '累计下载',
+  '投币数', '弹幕数', '点赞比', '喜欢总量', '赞同总数', '评论总量', '收藏总量', '转发总数', '分享总量',
 ])
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 
 const dayMs = 24 * 60 * 60 * 1000
-const headlineMetrics = ['播放次数', '播放量', '播放总量', '观看次数', '观看数', '阅读人数', '阅读量', '累计发送', '累计下载']
+const headlineMetrics = ['播放次数', '播放量', '播放总量', '观看次数', '观看数', '阅读人数', '阅读量']
 const releaseClock = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 })
-const kindLabels = { video: '视频', image_set: '图文', article: '文章', stickers: '表情专辑' }
+const kindLabels = { video: '视频', image_set: '图文', article: '文章' }
 const pairKey = ({ platform, workId }) => `${platform}/${workId}`
 
 function channelName(platform, id) {
@@ -51,9 +51,9 @@ function reviewRows(catalog, snapshots, live, parseTime) {
   function add(workId, platform, snap) {
     const work = byWork.get(workId)
     const channel = work?.channels[platform]
-    if (platform === 'stickers' && channel?.status === 'approved') return
+    if (platform === 'stickers') return
     const publishedAt = channel?.publishedAt?.trim()
-    const kind = platform === 'stickers' ? 'stickers' : contentKind(platform)
+    const kind = contentKind(platform)
     const row = { workId, work, platform, base: basePlatform(platform), kind, snap, publishedAt, time: parseTime(publishedAt) }
     rows.set(pairKey(row), row)
   }
@@ -73,9 +73,8 @@ function reviewRows(catalog, snapshots, live, parseTime) {
 }
 
 function releaseText(row) {
-  const label = row.platform === 'stickers' ? '上架' : '发布'
-  if (!Number.isFinite(row.time)) return `${label}时间未知`
-  return `${label} ${row.publishedAt.length === 10 ? row.publishedAt : releaseClock.format(row.time)}`
+  if (!Number.isFinite(row.time)) return '发布时间未知'
+  return `发布 ${row.publishedAt.length === 10 ? row.publishedAt : releaseClock.format(row.time)}`
 }
 
 function WorkCell({ workId, work, channel, history, children }) {
@@ -471,7 +470,7 @@ function ScopedTotals({ rows }) {
   })
   const totals = []
   for (const [id, metric, label] of [['xhs', '观看数', '小红书观看'], ['channels', '播放次数', '视频号播放'],
-    ['youtube', '观看次数', 'YouTube 观看'], ['stickers', '累计发送', '表情包发送'], ['stickers', '累计下载', '表情包下载'], ...written]) {
+    ['youtube', '观看次数', 'YouTube 观看'], ...written]) {
     const items = rows.filter(row => row.platform === id)
     if (!items.length) continue
     const known = items.filter(row => Number.isFinite(row.snap?.metrics[metric]))
@@ -488,9 +487,7 @@ export function Review({ filter = {}, setFilter }) {
   const active = basePlatform(channel)
   const kind = filter.reviewKind ?? (active === channel ? '' : contentKind(channel))
   const query = filter.reviewQuery?.trim()
-  const stickers = active === 'stickers' || kind === 'stickers'
-  const rangeKey = stickers ? 'stickerRange' : 'range'
-  const range = filter[rangeKey] ?? (stickers ? 'all' : '')
+  const range = filter.range ?? ''
   const allTime = range === 'all'
   const days = range === '30' ? 30 : 7
   const duration = days * dayMs
@@ -532,7 +529,7 @@ export function Review({ filter = {}, setFilter }) {
   const visible = platformRows.filter(row => (!kind || row.kind === kind) &&
     (!query || matchesWork(row.work ?? {}, query, row.workId)) &&
     (filter.coverage === 'pending' ? !row.snap : filter.coverage !== 'captured' || row.snap) && (allTime || (
-      (row.platform !== 'stickers' || stickers) && row.time <= now && row.time > now - duration
+      row.time <= now && row.time > now - duration
     )))
   const selectedRow = selected && visible.find(row => pairKey(row) === selected.key)
   React.useLayoutEffect(() => {
@@ -543,7 +540,7 @@ export function Review({ filter = {}, setFilter }) {
   const history = snapshots.filter(snap => pairs.has(pairKey(snap)))
   const pending = visible.filter(row => !row.snap).length
   const histories = historyOpen && groupByWork(history.sort((a, b) => parseTime(b.capturedAt) - parseTime(a.capturedAt)))
-  const recentLabel = n => `${stickers ? '上架' : '发布'}未满 ${n} 天`
+  const recentLabel = n => `发布未满 ${n} 天`
   return <>
     <div className="filters">
       <div className="filter-pills" role="group" aria-label="按平台筛选作品">
@@ -555,8 +552,8 @@ export function Review({ filter = {}, setFilter }) {
       {(kinds.size > 1 || kind) && <FilterSelect name="reviewKind" label="按内容类型筛选"
         choices={[[ '', '全部内容类型'], ...Object.entries(kindLabels).filter(([id]) => kinds.has(id))]}
         filter={{ ...filter, platform: active, reviewKind: kind }} setFilter={setFilter} />}
-      <FilterSelect name={rangeKey} label="按发布时间筛选" choices={[['', recentLabel(7)], ['30', recentLabel(30)], ['all', '全部时间']]}
-        filter={{ ...filter, [rangeKey]: range }} setFilter={setFilter} />
+      <FilterSelect name="range" label="按发布时间筛选" choices={[['', recentLabel(7)], ['30', recentLabel(30)], ['all', '全部时间']]}
+        filter={{ ...filter, range }} setFilter={setFilter} />
       <FilterSelect name="coverage" label="按采集状态筛选" choices={[[ '', '全部采集状态'], ['captured', '已采集'], ['pending', '待采集']]}
         filter={filter} setFilter={setFilter} />
       <label className="search-field"><span className="nowrap">作品</span>

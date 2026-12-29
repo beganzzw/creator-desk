@@ -18,6 +18,10 @@ def batch(key, status, entries):
     return dict(id=key, status=status, entries=entries, automatic=False)
 
 
+def tab(tools, name):
+    return tools.get_by_role('tab', name=name, exact=True)
+
+
 class TrafficBrowser(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -54,6 +58,14 @@ class TrafficBrowser(unittest.TestCase):
     def drawer(self):
         tools = self.page.get_by_role('dialog', name='采集工具')
         expect(tools.get_by_role('button', name='关闭采集工具')).to_be_visible()
+        return tools
+
+    def inventory_desk(self, **extra):
+        catalog = {**CATALOG, 'platforms': [*PLATFORMS, {'id': 'douyin', 'name': '抖音'}, {'id': 'xhs', 'name': '小红书'}]}
+        self.context.route('**/api/catalog', lambda route: route.fulfill(json=catalog))
+        tools = self.desk(**extra)
+        tab(tools, '账号清单').click()
+        expect(tools.get_by_role('button', name='全平台采集账号清单')).to_be_enabled()
         return tools
 
     def test_agenda_groups_beijing_days_and_keeps_plan_distinct_from_booking(self):
@@ -114,6 +126,8 @@ class TrafficBrowser(unittest.TestCase):
         strategy = tools.get_by_role('combobox', name='采集策略')
         expect(strategy).to_be_enabled()
         expect(strategy).to_contain_text('智能采集')
+        expect(tab(tools, '采集进度')).to_have_attribute('aria-selected', 'true')
+        expect(tab(tools, '采集计划')).to_have_count(0)
         expect(tools.get_by_role('switch')).to_have_count(0)
         tools.get_by_role('button', name='关闭采集工具').click()
         expect(strategy).not_to_be_visible()
@@ -136,7 +150,14 @@ class TrafficBrowser(unittest.TestCase):
                 dict(platform='wechat', account='乙', workDays=None, followerDays=7, needsLogin=True,
                      nextWorkAt=None, nextFollowerAt=None)]
         tools = self.desk(strategy='smart', cadence=rows, autoTrack=True, schedule=[{'nextAt': '1999-01-01 10:00'}])
+        progress = tab(tools, '采集进度')
+        plan = tab(tools, '采集计划')
         table = tools.get_by_role('table', name='智能采集计划（北京时间）')
+        expect(plan).to_be_visible()
+        expect(progress).to_have_attribute('aria-selected', 'true')
+        expect(table).to_have_count(0)
+        plan.click()
+        expect(plan).to_have_attribute('aria-selected', 'true')
         first = table.get_by_role('row').filter(has_text='甲')
         for text in ['微信视频号', '已提频', '2026-12-10 00:05', '每天', '2026-12-12 23:59', '每 3 天']:
             expect(first).to_contain_text(text)
@@ -151,8 +172,266 @@ class TrafficBrowser(unittest.TestCase):
             tools.get_by_role('combobox', name='采集策略').click()
             self.page.get_by_role('option', name=label, exact=True).click()
             expect(tools.get_by_role('combobox')).to_contain_text(label)
+            expect(progress).to_have_attribute('aria-selected', 'true')
+            expect(plan).to_have_count(0)
             expect(table).to_have_count(0)
             expect(tools).not_to_contain_text('1999-01-01')
+            self.reply = {**self.state, 'strategy': 'smart'}
+            tools.get_by_role('combobox', name='采集策略').click()
+            self.page.get_by_role('option', name='智能采集', exact=True).click()
+            expect(tools.get_by_role('combobox', name='采集策略')).to_contain_text('智能采集')
+            expect(progress).to_have_attribute('aria-selected', 'true')
+            expect(plan).to_have_attribute('aria-selected', 'false')
+            expect(table).to_have_count(0)
+            plan.click()
+            expect(second.get_by_role('cell').last).to_have_text('每 7 天')
+        self.assertEqual(self.posts, [{'action': 'settings', 'strategy': s} for s in ('full', 'smart', 'off', 'smart')])
+
+    def test_large_batch_keeps_login_actions_in_view_and_success_details_accessible(self):
+        cadence = [dict(platform='channels', account=f'账号{i}', workDays=1, followerDays=3,
+                        nextWorkAt='2026-12-10 00:05:00', nextFollowerAt='2026-12-12 23:59:00') for i in range(10)]
+        done = [entry(f'ok-{i}', f'账号{i}', 'done', report={'observed': 2, 'matched': 1, 'snapshots': 1}) for i in range(10)]
+        done.append(entry('partial-list', '清单甲', 'done', report={
+            'observed': 3, 'matched': 2, 'snapshots': 1, 'complete': False, 'followerError': 'followers_unavailable',
+            'metricCoverage': {'播放量': 1}, 'skipped': [{'workId': 'missing', 'reason': 'metrics_unavailable'}],
+        }))
+        skipped = entry('skip', '空账号', 'skipped', message='此账号或平台没有已发布或已上架的作品。')
+        login = entry('login', '乙', 'awaiting_login', message='login_required', login={'taskSpaceId': 42, 'pageLabel': 'p1'})
+        tools = self.desk(batch('large', 'awaiting_login', [*done, skipped, login]), strategy='smart', cadence=cadence,
+                          eligible=[{'workId': 'missing', 'platform': 'channels', 'title': '缺少指标的作品'}])
+        expect(tab(tools, '采集进度')).to_have_attribute('aria-selected', 'true')
+        success = tools.get_by_text('成功 11 项', exact=True)
+        expect(success).to_be_visible()
+        progress = tools.get_by_role('progressbar')
+        expect(progress).to_have_attribute('value', '12')
+        expect(progress).to_have_attribute('max', '13')
+        # Check both viewports before any click can scroll the drawer.
+        for width, height in [(1280, 720), (390, 850)]:
+            self.page.set_viewport_size({'width': width, 'height': height})
+            expect(success).to_be_in_viewport(ratio=1)
+            expect(tools.get_by_text('登录窗口 42 p1')).to_be_in_viewport(ratio=1)
+            for action in ['登录后继续', '取消此项']:
+                button = tools.get_by_role('button', name=f'{action} · 微信视频号 · 乙 · 已发作品', exact=True)
+                expect(button).to_be_enabled()
+                expect(button).to_be_in_viewport(ratio=1)
+        results = tools.locator('details.traffic-results')
+        folded = tools.locator('details.traffic-folded')
+        expect(results).to_have_js_property('open', False)
+        expect(folded).to_have_js_property('open', False)
+        summary = results.locator(':scope > summary')
+        expect(summary.get_by_text('部分列表 1 项', exact=True)).to_be_visible()
+        expect(summary.get_by_text('粉丝读取失败 1 项', exact=True)).to_be_visible()
+        summary.click()
+        rows = results.locator('.traffic-result-entry')
+        expect(rows).to_have_count(11)
+        warning = rows.filter(has_text='清单甲')
+        warning.locator(':scope > summary').click()
+        expect(warning.get_by_text('部分列表', exact=True)).to_be_visible()
+        expect(warning.get_by_text('粉丝读取失败 · 后台未提供可核实的账号粉丝总数')).to_be_visible()
+        expect(warning.get_by_text('新快照指标覆盖')).to_be_visible()
+        expect(warning.get_by_text('缺少指标的作品')).to_be_visible()
+        expect(warning.get_by_text('平台未显示可读取的指标')).to_be_visible()
+        expect(folded).to_have_js_property('open', False)
+        folded.locator(':scope > summary').click()
+        expect(folded.get_by_text('无已发或已上架作品', exact=True)).to_be_visible()
+        tab(tools, '采集计划').click()
+        expect(tools.get_by_role('table', name='智能采集计划（北京时间）').locator('tbody tr')).to_have_count(10)
+        tab(tools, '采集进度').click()
+        expect(warning.get_by_text('缺少指标的作品')).to_be_visible()
+        expect(folded.get_by_text('无已发或已上架作品', exact=True)).to_be_visible()
+        self.assertEqual(self.posts, [])
+
+    def test_three_successes_stay_visible_and_cancel_targets_only_one_waiting_task(self):
+        done = [entry(f'ok-{i}', f'账号{i}', 'done') for i in range(3)]
+        first = entry('keep', '甲', 'awaiting_login', message='login_required')
+        second = entry('stop', '乙', 'awaiting_login', message='login_required')
+        tools = self.desk(batch('waiting', 'awaiting_login', [*done, first, second]))
+        summaries = tools.locator('.traffic-results .traffic-result-entry > summary')
+        expect(summaries).to_have_count(3)
+        expect(summaries.last).to_be_visible()
+        cancelled = {**second, 'status': 'cancelled', 'message': '已取消等待登录的同步任务。'}
+        self.reply = {'status': 'awaiting_login', 'batch': batch('waiting', 'awaiting_login', [*done, first, cancelled])}
+        cancel = tools.get_by_role('button', name='取消此项 · 微信视频号 · 乙 · 已发作品', exact=True)
+        cancel.click()
+        expect(cancel).to_have_count(0)
+        expect(tools.get_by_role('button', name='登录后继续 · 微信视频号 · 甲 · 已发作品')).to_be_enabled()
+        expect(tools.get_by_role('progressbar')).to_have_attribute('value', '4')
+        folded = tools.locator('.traffic-folded')
+        summary = folded.locator(':scope > summary')
+        expect(summary.get_by_text('已取消 1 项', exact=True)).to_be_visible()
+        summary.click()
+        expect(folded.get_by_text('微信视频号 · 乙', exact=True)).to_be_visible()
+        self.assertEqual(self.posts, [{'action': 'cancel', 'taskId': 'stop'}])
+
+    def test_inventory_draft_survives_tabs_and_submits_unique_platform_account_pairs(self):
+        tools = self.inventory_desk(strategy='smart', cadence=[dict(platform='douyin', account='甲', workDays=1)])
+        add = tools.get_by_role('button', name='添加首次盘点的账号')
+        submit = tools.get_by_role('button', name='全平台采集账号清单')
+        platforms = tools.get_by_role('combobox', name='新账号平台', exact=True)
+        names = tools.get_by_role('textbox', name='账号名称', exact=True)
+        draft = [('douyin', '  甲  '), ('xhs', '删除此行'), ('xhs', '甲'), ('douyin', '甲'), ('douyin', '乙')]
+        for platform, name in draft:
+            add.click()
+            expect(submit).to_be_disabled()
+            platforms.last.select_option(platform)
+            expect(submit).to_be_disabled()
+            names.last.fill(name)
+        tools.get_by_role('button', name='移除', exact=True).nth(1).click()
+        draft.pop(1)
+        expect(names).to_have_count(len(draft))
+        tab(tools, '采集进度').click()
+        expect(submit).to_have_count(0)
+        tab(tools, '采集计划').click()
+        expect(tools.get_by_role('table', name='智能采集计划（北京时间）')).to_be_visible()
+        tab(tools, '账号清单').click()
+        expect(names).to_have_count(len(draft))
+        for index, (platform, name) in enumerate(draft):
+            expect(platforms.nth(index)).to_have_value(platform)
+            expect(names.nth(index)).to_have_value(name)
+        self.assertEqual(self.posts, [])
+        targets = [{'platform': 'douyin', 'account': '甲'}, {'platform': 'xhs', 'account': '甲'},
+                   {'platform': 'douyin', 'account': '乙'}]
+        entries = [dict(**target, id=f'inventory-{i}', mode='account', status='queued' if i else 'running')
+                   for i, target in enumerate(targets)]
+        self.reply = {'status': 'running', 'batch': batch('inventory', 'running', entries)}
+        submit.click()
+        expect(tab(tools, '采集进度')).to_have_attribute('aria-selected', 'true')
+        expect(tools.get_by_role('button', name='采集中 0/3')).to_be_disabled()
+        self.assertEqual(self.posts, [{'action': 'start', 'scope': 'all', 'mode': 'account', 'accounts': targets}])
+        tab(tools, '账号清单').click()
+        expect(submit).to_be_disabled()
+        expect(names).to_have_count(0)
+
+    def test_accounts_keep_partial_full_and_daily_records_across_tabs(self):
+        self.page.set_viewport_size({'width': 360, 'height': 800})
+        record = dict(platform='xhs', account='盘点乙', complete=True, capturedAt='2026-12-03 00:05:00',
+                      items=[dict(id='row', workId='work-registered', title='此前的作品', metrics={'观看': 0})],
+                      history=[dict(date='2026-12-03', workCount=1, metrics={'播放量': 567})])
+        record['partial'] = {**record, 'complete': False, 'capturedAt': '2026-12-04 11:11:00',
+                             'items': [dict(id='latest', title='最新的作品', metrics={'观看': 56})]}
+        tools = self.inventory_desk(accounts=[record])
+        rows = tools.locator('.traffic-account-record details')
+        expect(rows).to_have_count(3)
+        expect(rows.first.locator('summary')).to_contain_text('部分列表')
+        count = rows.first.locator('.capture-account-count')
+        expect(count).to_have_text('1 件作品（未登记 1 件）')
+        self.assertTrue(count.evaluate('e => e.clientHeight <= 1.1 * parseFloat(getComputedStyle(e).lineHeight)'))
+        expect(rows.nth(1).locator('summary')).to_contain_text('上次完整列表')
+        for item in rows.all():
+            item.locator('summary').click()
+        expect(rows.first.get_by_text('最新的作品')).to_be_visible()
+        expect(rows.first.get_by_text('未登记', exact=True)).to_be_visible()
+        expect(rows.nth(1).get_by_text('观看 0')).to_be_visible()
+        expect(rows.nth(1).get_by_role('button', name='已登记')).to_have_attribute('data-work', 'work-registered')
+        expect(rows.last.get_by_text('播放量 567')).to_be_visible()
+        tab(tools, '采集进度').click()
+        expect(rows.first.get_by_text('最新的作品')).not_to_be_visible()
+        tab(tools, '账号清单').click()
+        expect(rows.first.get_by_text('最新的作品')).to_be_visible()
+        expect(rows.nth(1).get_by_text('此前的作品')).to_be_visible()
+        expect(rows.last.get_by_text('播放量 567')).to_be_visible()
+        self.assertTrue(tools.locator('.capture-body').evaluate('e => e.scrollWidth <= e.clientWidth + 1'))
+        self.assertEqual(self.posts, [])
+
+    def test_queued_tasks_collapse_without_hiding_the_active_account(self):
+        self.page.set_viewport_size({'width': 360, 'height': 800})
+        entries = [entry(f'queued-{i}', f'排队账号{i}', 'queued') for i in range(33)]
+        entries.append(entry('active', '当前账号', 'running', message='正在读取作品'))
+        tools = self.desk(batch('busy', 'running', entries), strategy='smart',
+                          cadence=[dict(platform='channels', account='当前账号', workDays=1)])
+        expect(tools.get_by_role('progressbar')).to_have_attribute('max', '34')
+        expect(tools.locator('.capture-segments')).to_have_count(0)
+        expect(tools.get_by_text('正在读取作品')).to_be_in_viewport(ratio=1)
+        capture = tools.get_by_role('button', name='采集中 0/34')
+        expect(capture).to_be_disabled()
+        self.assertGreater(capture.bounding_box()['x'], tools.get_by_role('tablist').evaluate('e => e.getBoundingClientRect().right'))
+        waiting = tools.locator('.traffic-queued')
+        expect(waiting).to_have_js_property('open', False)
+        expect(waiting.locator(':scope > summary')).to_have_text('排队中 33')
+        waiting.locator(':scope > summary').click()
+        expect(waiting.locator('.traffic-result-entry')).to_have_count(33)
+        expect(waiting.get_by_text('微信视频号 · 排队账号32', exact=True)).to_be_visible()
+        self.assertEqual(self.posts, [])
+
+    def test_read_failure_blocks_actions_and_reloads_without_submitting(self):
+        self.context.route('**/api/traffic-sync', lambda route: route.fulfill(status=503, json={'error': '状态暂不可用'}), times=1)
+        tools = self.desk()
+        expect(tools.get_by_role('alert')).to_contain_text('状态暂不可用')
+        start = tools.get_by_role('button', name='立即全量采集')
+        expect(start).to_be_disabled()
+        expect(tools.get_by_role('combobox', name='采集策略')).to_be_disabled()
+        tools.get_by_role('button', name='重读状态').click()
+        expect(tools.get_by_role('alert')).to_have_count(0)
+        expect(start).to_be_enabled()
+        self.assertEqual(self.posts, [])
+
+    def test_rejected_inventory_keeps_the_account_tab_and_editable_draft(self):
+        tools = self.inventory_desk()
+        tools.get_by_role('button', name='添加首次盘点的账号').click()
+        platform = tools.get_by_role('combobox', name='新账号平台', exact=True)
+        name = tools.get_by_role('textbox', name='账号名称', exact=True)
+        platform.select_option('xhs')
+        name.fill('盘点乙')
+        self.response_status = 409
+        self.reply = {'error': '批次已变化'}
+        submit = tools.get_by_role('button', name='全平台采集账号清单')
+        submit.click()
+        expect(tools.get_by_role('alert')).to_contain_text('批次已变化')
+        expect(tab(tools, '账号清单')).to_have_attribute('aria-selected', 'true')
+        expect(platform).to_have_value('xhs')
+        expect(name).to_have_value('盘点乙')
+        expect(name).to_be_editable()
+        expect(submit).to_be_enabled()
+        self.assertEqual(self.posts, [{'action': 'start', 'scope': 'all', 'mode': 'account',
+                                       'accounts': [{'platform': 'xhs', 'account': '盘点乙'}]}])
+
+    def test_single_task_uses_top_level_login_and_resumes_without_a_batch(self):
+        task = entry('solo', '单项甲', 'awaiting_login', workIds=['one', 'two'])
+        tools = self.desk(status='awaiting_login', task=task, login={'taskSpaceId': 51, 'pageLabel': 'p2'}, message='login_required')
+        expect(tools.get_by_text('登录窗口 51 p2')).to_be_visible()
+        expect(tools.get_by_text('待登录 · 账号需要登录')).to_be_visible()
+        self.reply = {'status': 'running', 'task': {**task, 'status': 'running'}, 'message': '正在读取作品'}
+        tools.get_by_role('button', name='登录后继续 · 微信视频号 · 单项甲 · 已发作品').click()
+        expect(tools.locator('.traffic-status strong')).to_have_text('采集中')
+        expect(tools.get_by_role('button', name='取消此项')).to_have_count(0)
+        row = tools.locator('.traffic-result-entry')
+        expect(row.get_by_text('正在读取作品')).to_be_visible()
+        row.locator(':scope > summary').click()
+        expect(row.get_by_text('目标作品 2 件')).to_be_visible()
+        self.assertEqual(self.posts, [{'action': 'resume', 'taskId': 'solo'}])
+
+    def test_four_successes_fold_and_parked_single_task_is_read_only(self):
+        done = [entry(f'ok-{i}', f'账号{i}', 'done') for i in range(4)]
+        current = {**batch('auto', 'running', [*done, entry('active', '丙', 'running')]), 'automatic': True}
+        held = entry('parked', '暂存乙', 'awaiting_login', message='login_required', login={'taskSpaceId': 72, 'pageLabel': 'p3'})
+        tools = self.desk(current, waitingTask=held)
+        results = tools.locator('details.traffic-results')
+        expect(results).to_have_js_property('open', False)
+        expect(results.locator(':scope > summary')).to_be_visible()
+        expect(tools.get_by_text('暂存的手动采集', exact=True)).to_be_visible()
+        expect(tools.get_by_text('登录窗口 72 p3')).to_be_visible()
+        expect(tools.get_by_role('button', name='登录后继续')).to_have_count(0)
+        expect(tools.get_by_role('button', name='取消此项')).to_have_count(0)
+        expect(tools.get_by_role('button', name='重试')).to_have_count(0)
+        self.assertEqual(self.posts, [])
+
+    def test_escape_from_account_tab_restores_collection_trigger_focus(self):
+        self.state = {'status': 'idle'}
+        self.page.goto(os.environ['DESK_TEST_URL'] + '/#analytics')
+        trigger = self.page.get_by_role('button', name='采集工具', exact=True)
+        trigger.click()
+        tools = self.drawer()
+        tab(tools, '采集进度').press('ArrowRight')
+        accounts = tab(tools, '账号清单')
+        expect(accounts).to_be_focused()
+        accounts.press('Enter')
+        expect(accounts).to_have_attribute('aria-selected', 'true')
+        self.page.keyboard.press('Escape')
+        expect(tools).to_have_count(0)
+        expect(trigger).to_be_focused()
+        expect(trigger).to_have_attribute('aria-expanded', 'false')
+        expect(self.page).to_have_url(os.environ['DESK_TEST_URL'] + '/#analytics')
+        self.assertEqual(self.posts, [])
 
     def test_single_and_bulk_retries_keep_the_original_batch_and_account(self):
         first = entry('A', '甲', 'failed', message='browser_timeout', attempts=2, autoRetries=1, canRetry=True)
@@ -252,6 +531,7 @@ class TrafficBrowser(unittest.TestCase):
         expect(progress).to_have_attribute('max', '3')
         expect(tools.get_by_text('成功 1 项', exact=True)).to_be_visible()
         row = tools.locator('.traffic-results .traffic-result-entry')
+        expect(row.locator(':scope > summary')).to_be_visible()
         expect(row).to_contain_text('读取 0')
         expect(row).to_contain_text('匹配 0')
         expect(row).to_contain_text('快照 0')

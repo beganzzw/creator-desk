@@ -5,30 +5,95 @@ import { Action, SelectControl } from './FormControls'
 import { InlineSkeleton } from './LoadingSkeleton'
 import ResultContent from './ResultContent'
 import BotAvatar from './BotAvatar'
-import { metricChange, metricText, useTrafficSync } from './TrafficSync'
+import { metricDelta, metricText, metricUnit, useTrafficSync } from './TrafficSync'
 
 const endpoint = '/api/agent/work-reviews'
 const activeStatus = status => ['queued', 'running'].includes(status)
 const statusLabel = { queued: '排队中', running: '分析中', done: '已完成', failed: '分析失败', cancelled: '已取消' }
 const failureText = error => typeof error === 'string' ? error : error?.detail || error?.message || ''
 
-function WorkCollection({ work, request, refresh }) {
-  const { platform, live } = useDesk()
-  const { state, pending, error, update } = useTrafficSync(request, refresh)
-  const channels = Object.entries(work.channels || {}).filter(([, channel]) => live.has(channel.status))
-  const [chosen, setChosen] = useState(channels[0]?.[0] || '')
-  const selected = channels.some(([id]) => id === chosen) ? chosen : channels[0]?.[0] || ''
+const detailIcons = {
+  list: 'M4 6h16M4 12h16M4 18h16', left: 'M15 5l-7 7 7 7', right: 'M9 5l7 7-7 7', down: 'M6 9l6 6 6-6',
+  spark: 'M10 3C9 10 8 11 2 12c6 1 7 2 8 9 1-7 2-8 8-9-6-1-7-2-8-9ZM19 2v6m-3-3h6',
+  comment: 'M21 11.5c0 5-4 8.5-9 8.5a10 10 0 0 1-3.5-.5L3 21l1.5-5A9 9 0 0 1 3 11.5C3 6.7 7 3 12 3s9 3.7 9 8.5Z M8 10h8m-8 4h5',
+  sync: 'M20 9a8.5 8.5 0 0 0-14.7-3L3 9m0-6v6h6M4 15a8.5 8.5 0 0 0 14.7 3l2.3-3m0 6v-6h-6',
+  history: 'M3 12a9 9 0 1 0 9-9C8.6 3 5.7 4.7 3.4 7.6M3 3v5h5m4-1v5l3.5 2',
+  eye: 'M2 12s3.4-7 10-7 10 7 10 7-3.4 7-10 7S2 12 2 12Zm13 0a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z',
+  like: 'M6.5 10v11H3V10zM6.5 11 11 6l.7-3c2-.4 3.5.6 3.2 3l-.8 3h4a2.6 2.6 0 0 1 2.6 3.2l-1.3 6.1c-.4 1.9-1.4 2.7-3.3 2.7H6.5',
+  share: 'M3 19c1-7 4-11 11-11V3l8 8-8 8v-5c-5 0-8 1-11 5Z',
+  star: 'm12 2 3.1 6.45L22 9.47l-5 4.9 1.18 6.9L12 18l-6.18 3.27L7 14.37l-5-4.9 6.9-1.02Z',
+  pen: 'm4 16 1-4L16 1l4 4-11 11-5 1ZM2 21h20M13 4l4 4',
+  bars: 'M5 20V10M12 20V4M19 20v-7', equal: 'M5 9h14M5 15h14',
+}
+
+export function DetailIcon({ name }) {
+  return <svg className="detail-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+    strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={detailIcons[name]} /></svg>
+}
+
+export function useWorkSnapshots(work, preferred, enabled) {
+  const { catalog, live, parseTime } = useDesk()
+  const [chosen, select] = useState()
+  const histories = React.useMemo(() => {
+    const result = new Map()
+    if (!enabled) return result
+    for (const [id, channel] of Object.entries(work.channels)) {
+      if (live.has(channel.status)) result.set(id, [])
+    }
+    const seen = new Set()
+    for (const snap of catalog.snapshots || []) {
+      if (snap.workId !== work.id || !snap.platform || (snap.contentType && snap.contentType !== contentKind(snap.platform))) continue
+      const key = JSON.stringify(snap)
+      if (seen.has(key)) continue
+      seen.add(key)
+      if (!result.has(snap.platform)) result.set(snap.platform, [])
+      result.get(snap.platform).push(snap)
+    }
+    for (const rows of result.values()) {
+      rows.reverse().sort((a, b) => (parseTime(b.capturedAt) || 0) - (parseTime(a.capturedAt) || 0))
+    }
+    return result
+  }, [catalog.snapshots, work, enabled, live, parseTime])
+  const ids = [...histories.keys()]
+  const selected = [chosen, preferred].find(id => histories.has(id)) ?? ids.find(id => histories.get(id).length) ?? ids[0]
+  return { ids, selected, select, rows: histories.get(selected) ?? [] }
+}
+
+function WorkCollection({ work, data, request, refresh }) {
+  const { platform, live, when, platformShortNames } = useDesk()
+  const { ids, selected, select, rows } = data
+  const album = selected === 'stickers'
+  const { state, pending, error, readError, update } = useTrafficSync(request, refresh, album ? '/api/sticker-traffic' : undefined)
+  const channel = work.channels[selected]
   const task = state?.task
   const ownTask = task?.mode === 'works' && task.platform === selected && task.workIds?.length === 1 && task.workIds[0] === work.id
-  const busy = ['running', 'awaiting_login'].includes(state?.status)
+  const busy = !state || !!readError || state.busyElsewhere || ['running', 'awaiting_login'].includes(state.status)
+  const canCollect = live.has(channel?.status)
+  const collecting = pending || (ownTask && task.status === 'running')
+  const account = channel?.account || rows[0]?.account
+  const label = platform(selected)?.name || selected
+  const multiple = ids.length > 1
   return <section className="work-review-collection" aria-label="本作品数据采集">
-    <SelectControl label="本作品采集平台" value={selected} onValueChange={setChosen} disabled={!channels.length || pending || busy}
-      choices={channels.map(([id]) => [id, platform(id)?.name || id])} emptyLabel="暂无已发渠道" />
-    <Action className="btn btn-soft btn-sm" disabled={!selected || pending || busy}
-      onClick={() => void update({ action: 'start', mode: 'works', platform: selected, workIds: [work.id] })}>
-      {pending || (ownTask && task.status === 'running') ? '采集中…' : '采集本作品数据'}
-    </Action>
-    {ownTask && task.status === 'awaiting_login' && <Action className="btn btn-soft btn-sm" disabled={pending}
+    {multiple && <fieldset className="material-picker" aria-label="本作品采集平台">
+      {ids.map(id => <label key={id}>
+        <input type="radio" name="data-platform" value={id} checked={id === selected} disabled={pending} onChange={() => select(id)} />
+        <Logo id={id} small />{platformShortNames[id] ?? platform(id)?.name ?? id}
+      </label>)}
+    </fieldset>}
+    <div className="snapshot-platform">
+      {!multiple && <Logo id={selected} />}
+      <div>
+        <strong>{multiple && account ? account : label}</strong>
+        {!multiple && account && <span>{account}</span>}
+        {channel?.publishedAt && <span>{album ? '上架于' : '发布于'} <time>{when(channel.publishedAt)}</time></span>}
+      </div>
+    </div>
+    {canCollect && <Action className="btn btn-sm snapshot-collect" aria-label={collecting ? '采集中…' : '采集本作品数据'}
+      disabled={pending || busy} onClick={() => void update({ action: 'start', mode: 'works', platform: selected, workIds: [work.id] })}>
+      <DetailIcon name="sync" />{collecting ? '采集中…' : '采集数据'}
+    </Action>}
+    {state?.busyElsewhere && <span className="work-sub" role="status">{album ? '自媒体' : '微信表情'}正在采集</span>}
+    {ownTask && task.status === 'awaiting_login' && <Action className="btn btn-soft btn-sm" disabled={pending || !!readError || state.busyElsewhere}
       onClick={() => void update({ action: 'resume', taskId: task.id })}>登录后继续采集</Action>}
     {ownTask && <span className="work-sub" role="status">{({ running: '正在采集本作品', awaiting_login: '等待登录', done: '本轮采集完成', failed: '本轮采集失败', cancelled: '采集已取消' })[task.status] || task.status}</span>}
     {error && <p className="form-error" role="alert">{error}</p>}
@@ -110,53 +175,133 @@ function CommentCollection({ work, request, platform, snap }) {
   </div>
 }
 
-function Snapshot({ snap, previous }) {
-  const { when } = useDesk()
-  const source = snap.source
-  const title = typeof source === 'string' ? source : source?.title || source?.href
-  return <div className="work-snapshot">
-    <p className="work-sub">{[`采集 ${when(snap.capturedAt)}`, snap.account, snap.window].filter(Boolean).join(' · ')}
-      {title && <> · {/^https?:\/\//i.test(source.href) ? <a className="asset-link" href={source.href} target="_blank" rel="noopener noreferrer">{title}</a> : title}</>}
-    </p>
-    <dl className="review-values">{Object.keys(snap.metrics || {}).map(name => {
-      const change = previous?.metrics && previous.account === snap.account && previous.window === snap.window &&
-        previous.platformWorkId === snap.platformWorkId && previous.capturedAt !== snap.capturedAt && metricChange(snap, previous, name)
-      return <div key={name}><dt>{name}</dt><dd>{metricText(snap, name)}{change && <small>{change}</small>}</dd></div>
-    })}</dl>
-    {snap.metricGroups?.map((group, index) => <details className="traffic-history" key={index}>
-      <summary>{(typeof group.source === 'string' ? group.source : group.source?.title) || '作品分析指标'}</summary>
-      <Snapshot snap={{ ...group, source: null, capturedAt: group.capturedAt || snap.capturedAt }} />
-    </details>)}
+function MetricIcon({ name }) {
+  const icon = /阅读|观看|播放|曝光/.test(name) ? 'eye' : /赞/.test(name) ? 'like' : /分享|转发/.test(name) ? 'share'
+    : /推荐|收藏/.test(name) ? 'star' : /留言|评论|弹幕/.test(name) ? 'comment' : /划线/.test(name) ? 'pen' : 'bars'
+  return <DetailIcon name={icon} />
+}
+
+function MetricValue({ row, name }) {
+  const unit = typeof row.metrics?.[name] === 'number' ? metricUnit(row, name) : ''
+  const text = metricText(row, name)
+  return unit ? <>{text.slice(0, -unit.length)}<em>{unit}</em></> : text
+}
+
+function compareMetrics(current, previous, parseTime) {
+  // Keep each observation visible even when the pair cannot establish a change.
+  const comparable = previous && parseTime(current.capturedAt) > parseTime(previous.capturedAt) &&
+    ['account', 'accountId', 'platformAccountId', 'platformWorkId', 'window'].every(key => current[key] === previous[key])
+  const names = new Set([...Object.keys(current.metrics ?? {}), ...Object.keys(previous?.metrics ?? {})])
+  return [...names].map(name => ({ name, change: comparable ? metricDelta(current, previous, name) : null }))
+}
+
+function Change({ change }) {
+  if (!change) return '—'
+  return <span className={change.delta > 0 ? 'gain' : change.delta < 0 ? 'loss' : undefined}>{change.text}</span>
+}
+
+function Changes({ metrics }) {
+  const moved = metrics.filter(item => item.change?.delta)
+  const level = metrics.filter(item => item.change?.delta === 0).length
+  if (!moved.length && !level) return null
+  return <div className="snapshot-changes">
+    {!moved.length ? <><DetailIcon name="equal" />{level} 项指标与上次持平</> : <>
+      较上次{moved.map(({ name, change }) => <span key={name}>{name} <Change change={change} /></span>)}
+      {level > 0 && <span>{level} 项持平</span>}
+    </>}
   </div>
 }
 
-export function WorkData({ work, request, refresh }) {
-  const { catalog, platform, when, parseTime, live } = useDesk()
-  const histories = new Map(Object.entries(work.channels || {}).filter(([, channel]) => live.has(channel.status)).map(([id]) => [id, []]))
-  const seen = new Set()
-  for (const snap of catalog.snapshots || []) {
-    if (snap.workId !== work.id || !snap.platform || (snap.contentType && snap.contentType !== contentKind(snap.platform))) continue
-    const key = JSON.stringify(snap)
-    if (seen.has(key)) continue
-    seen.add(key)
-    if (!histories.has(snap.platform)) histories.set(snap.platform, [])
-    histories.get(snap.platform).push(snap)
-  }
+function Source({ source }) {
+  const title = typeof source === 'string' ? source : source?.title || source?.href
+  return /^https?:\/\//i.test(source?.href) ? <a className="asset-link" href={source.href} target="_blank" rel="noopener noreferrer">{title}</a> : title
+}
+
+function SnapshotGroups({ snap }) {
+  const { when } = useDesk()
+  return snap.metricGroups?.map((group, index) => <details className="traffic-history" key={index}>
+    <summary>{(typeof group.source === 'string' ? group.source : group.source?.title)?.split(/\s+[·•]\s+/).at(-1) || '作品分析指标'}</summary>
+    <p className="work-sub">{[when(group.capturedAt || snap.capturedAt), group.account, group.window].filter(Boolean).join(' · ')}
+      {group.source && <> · <Source source={group.source} /></>}
+    </p>
+    <dl className="review-values">{Object.keys(group.metrics ?? {}).map(name =>
+      <div key={name}><dt>{name}</dt><dd>{metricText(group, name)}</dd></div>)}</dl>
+    <SnapshotGroups snap={group} />
+  </details>)
+}
+
+function SnapshotTable({ rows }) {
+  const { when, shortDate, parseTime } = useDesk()
+  const [offset, setOffset] = useState(0)
+  const index = Math.min(offset, rows.length - 2)
+  const current = rows[index], previous = rows[index + 1]
+  const metrics = compareMetrics(current, previous, parseTime)
+  const pair = [previous, current]
+  const showChange = metrics.some(item => item.change?.delta !== 0)
   return <>
-    <WorkCollection work={work} request={request} refresh={refresh} />
-    {[...histories].map(([id, snapshots]) => {
-      const channel = work.channels?.[id]
-      const [current, ...history] = snapshots.reverse().sort((a, b) => (parseTime(b.capturedAt) || 0) - (parseTime(a.capturedAt) || 0))
-      return <section key={id} className="work-review-platform">
-        <h3><Logo id={id} small />{platform(id)?.name || id}</h3>
-        {channel?.publishedAt && <p className="work-sub">{[channel.account, `发布 ${when(channel.publishedAt)}`].filter(Boolean).join(' · ')}</p>}
-        {current ? <Snapshot snap={current} previous={history[0]} /> : <p className="work-sub">尚无数据快照</p>}
-        {history.length > 0 && <details className="traffic-history"><summary>以往采集（{history.length}）</summary>
-          {history.map((snap, index) => <Snapshot key={`${snap.capturedAt}/${index}`} snap={snap} previous={history[index + 1]} />)}
-        </details>}
-      </section>
-    })}
+    {rows.length > 2 && <div className="snapshot-pages">
+      <Action disabled={index === rows.length - 2} onClick={() => setOffset(index + 1)}><DetailIcon name="left" />更早一组</Action>
+      <SelectControl label="选择采集记录" menuClassName="snapshot-choices" value={String(index)}
+        choices={rows.slice(0, -1).map((row, i) => [String(i), `第 ${rows.length - i - 1}–${rows.length - i} 次`])}
+        onValueChange={value => setOffset(Number(value))} />
+      <Action disabled={index === 0} onClick={() => setOffset(index - 1)}>更新一组<DetailIcon name="right" /></Action>
+    </div>}
+    <table className="snapshot-table" aria-label="采集记录对照">
+      <thead><tr><th scope="col">指标</th>
+        {pair.map((row, i) => <th scope="col" key={i}>{i ? '本次' : '上次'}<time>{shortDate(row.capturedAt)}</time></th>)}
+        {showChange && <th scope="col">变化</th>}</tr></thead>
+      <tbody>{metrics.map(({ name, change }) => <tr key={name}>
+        <th scope="row"><MetricIcon name={name} />{name}</th>
+        <td><MetricValue row={previous} name={name} /></td>
+        <td><MetricValue row={current} name={name} /></td>
+        {showChange && <td><Change change={change} /></td>}
+      </tr>)}</tbody>
+    </table>
+    <div className="snapshot-sources" aria-live="polite">
+      {pair.map((row, i) => <div key={index + '/' + i}>
+        <b>{i ? '本次' : '上次'}</b> <time>{when(row.capturedAt)}</time>
+        <div>{[row.account, row.window].filter(Boolean).join(' · ')}{row.source && <> <Source source={row.source} /></>}</div>
+        <SnapshotGroups snap={row} />
+      </div>)}
+    </div>
   </>
+}
+
+function Snapshot({ rows, channel }) {
+  const { shortDate, when, parseTime } = useDesk()
+  const [current, previous] = rows
+  const [open, setOpen] = useState(false)
+  const history = useRef(null)
+  React.useLayoutEffect(() => {
+    if (open) history.current?.scrollIntoView({ block: 'nearest' })
+  }, [open])
+  const keys = Object.keys(current.metrics ?? {})
+  return <div className="work-snapshot">
+    {keys.length > 0 && <dl className="work-metrics">{keys.map(name => <div key={name}>
+      <dt><MetricIcon name={name} />{name}</dt><dd><MetricValue row={current} name={name} /></dd>
+    </div>)}</dl>}
+    <div className="snapshot-meta">
+      <Changes metrics={compareMetrics(current, previous, parseTime)} />
+      <div>{current.account && channel?.account && current.account !== channel.account && <span>采集账号 {current.account}</span>}
+        {current.window && <span>{current.window}</span>}<Source source={current.source} /></div>
+    </div>
+    <SnapshotGroups snap={current} />
+    {previous ? <details className="snapshot-history" ref={history} onToggle={event => setOpen(event.currentTarget.open)}>
+      <summary><span><DetailIcon name="history" />采集记录 <b>{rows.length}</b></span>
+        <span>最近采集 {shortDate(current.capturedAt)}<DetailIcon name="down" /></span></summary>
+      {open && <SnapshotTable rows={rows} />}
+    </details> : <p className="snapshot-once"><DetailIcon name="history" />采集时间 <time>{when(current.capturedAt)}</time></p>}
+  </div>
+}
+
+export function WorkData({ work, data, request, refresh }) {
+  const { selected, rows } = data
+  if (!selected) return <p className="section-empty">{work.channels.stickers ? '专辑尚未上架' : '暂无已发渠道'}</p>
+  return <div className="work-data">
+    <WorkCollection work={work} data={data} request={request} refresh={refresh} />
+    {rows.length ? <Snapshot key={selected + '/' + rows[0].capturedAt} rows={rows} channel={work.channels[selected]} />
+      : <p className="section-empty">尚无数据快照</p>}
+  </div>
 }
 
 export function WorkAnalysis({ reportId, work, request, refresh, instructions, setInstructions, enabled = true }) {

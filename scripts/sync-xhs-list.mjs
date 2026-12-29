@@ -21,7 +21,7 @@ function validate(job) {
   if (typeof account !== 'string' || !account.trim() || account !== account.trim() || account.length > 128 ||
     !validAccountIdentity('xhs', { nativeType: 'xhs.user', nativeId }) ||
     (job.platform != null && job.platform !== 'xhs') || (job.profileId != null && job.profileId !== b?.profileId)) fail('invalid_input')
-  return { ...(b && {accountBinding:b}), account, nativeId, interactive:job.interactive===true }
+  return { ...(b && {accountBinding:b}), account, nativeId, interactive:job.interactive===true, monitor:job.monitor===true }
 }
 
 // Read only card metadata. Never classify from the title, action buttons, metrics or the clock.
@@ -55,7 +55,43 @@ export function parseXhsCard({ id, title, type, duration, time, tags = [] }) {
     ...(!invalid && evidence), status: invalid ? 'unknown' : evidence.status || 'unknown' }
 }
 
-function readView({ url, name, published, action }) {
+const monitorRules = [
+  ['violation', /^(?:笔记|内容)?(?:存在违规|已违规|违规|违反社区规范)(?:[：:]\s*\S.*)?$/],
+  ['limited', /^(?:笔记|内容)?(?:不予推荐|不被推荐|暂不推荐|限制推荐|推荐受限|减少推荐|流量受限|已限流|限流|限制曝光|曝光受限)$/],
+  ['removed', /^(?:笔记|内容)?(?:已被|已|被)?(?:下架|移除|屏蔽|下线)$/],
+  ['private', /^(?:笔记)?(?:仅自己可见|仅本人可见|私密|私密笔记|已设为私密)$/],
+  ['deleted', /^(?:笔记|内容)?(?:已被|已|被)删除$/]
+]
+// A single restored permission says nothing about the other restrictions.
+const overallNormal = /^(?:笔记|内容)?(?:整体)?(?:状态)?(?:正常|已恢复正常)$/
+
+function monitorEvidence(rows) {
+  const labels = [...new Set(rows.flatMap(row => [...row.monitorLabels, ...row.permissions]))]
+  if (labels.some(s => /^(?:定时|预约|草稿|未发布|发布失败|审核中|待审核|正在审核|笔记审核中)/.test(s))) return null
+  const flags = monitorRules.filter(([, rule]) => labels.some(s => rule.test(s))).map(([flag]) => flag)
+  const evidence = labels.join(' ')
+  if (flags.length) return { flags, evidence, clear: false }
+  const states = labels.filter(s => !/^(?:已发布|发布于|置顶|已置顶|原创|视频|图文|公开可见|审核通过)$/.test(s))
+  if (states.length) {
+    const clear = states.every(s => overallNormal.test(s)) && rows.some(r => r.monitorLabels.some(s => overallNormal.test(s)))
+    return clear ? { flags, evidence, clear } : null
+  }
+  return rows.some(r => r.inPublishedTab) || labels.includes('已发布') || labels.includes('发布于')
+    ? { flags, evidence: '已发布', clear: false } : null
+}
+
+// Keep explicit restrictions even if a note disappears from the published filter.
+function monitorRows(all, published) {
+  const groups = new Map()
+  for (const row of [...all, ...published]) {
+    if (!row.id) continue
+    if (!groups.has(row.id)) groups.set(row.id, [])
+    groups.get(row.id).push(row)
+  }
+  return Array.from(groups, ([id, rows]) => ({ id, monitor: monitorEvidence(rows) }))
+}
+
+function readView({ url, name, published, action, monitor }) {
   if (location.origin + location.pathname.replace(/\/$/, '') !== url) return { error: 'creator_page_unverified' }
   const shown = (root, selector) => [...root.querySelectorAll(selector)].filter(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden')
   const text = el => el.innerText.trim()
@@ -90,6 +126,7 @@ function readView({ url, name, published, action }) {
     const type=note?.noteType ?? note?.type
     return { id: note?.noteId, type: video ? (type==null || type==='video' ? 'video' : null) : type, title: one(card, '.note-card__title'),
       time: one(card, '.note-card__time'), duration: play || one(card, '[class*="duration"]'),
+      ...(monitor && { permissions: shown(card, '.permission_msg').map(text) }),
       tags: shown(card, '.status,.note-card__schedule,.note-card__status,[class*="note-card__tag"],.note-card__row--tags-placeholder,.note-card__row--time').flatMap(el => text(el).split(/\n+/).map(s => s.trim())) }
   }) }
 }
@@ -101,26 +138,37 @@ async function readTab(page, ctx, deadline) {
     if (view.error) fail(view.error)
     return view
   }
-  let view = await sample(), rows = view.cards.map(parseXhsCard)
+  const parse = card => {
+    const row = parseXhsCard(card)
+    if (ctx.monitor) {
+      row.inPublishedTab = !!ctx.published
+      row.permissions = card.permissions.filter(Boolean)
+      row.monitorLabels = [...card.tags, card.time].filter(Boolean)
+        .map(s => s.replace(/^(已发布|发布于)?\s*(?:20\d\d[-/.年])?\d{1,2}[-/.月]\d{1,2}日?(?:\s+\d{1,2}:\d\d(?::\d\d)?)?$/, '$1')).filter(Boolean)
+    }
+    return row
+  }
+  let view = await sample(), rows = view.cards.map(parse)
   const total = view.total
   for (let step = 0; ; step++) {
     const ids = new Set(rows.map(r => r.id))
     const unique = !ids.has(null) && ids.size === rows.length
     const complete = unique && (total == null ? view.ended && rows.length > 0 : rows.length === total)
-    if (complete || !unique || !rows.length || view.ended || (total != null && rows.length >= total) || step >= 40 || Date.now() >= deadline) {
+    if (complete || !unique || !rows.length || view.ended || (total != null && rows.length >= total) || step >= (ctx.monitor ? 200 : 40) || Date.now() >= deadline) {
       return { rows, complete: !!complete }
     }
     await sample('scroll')
-    let next
-    for (let poll = 0; poll < 16; poll++) {
-      await page.waitForTimeout(250)
-      next = await sample()
-      if (next.cards.length !== rows.length || next.ended) break
-    }
+    // The published tab can display a provisional footer count while more cards load.
+    await page.waitForFunction(count => [...document.querySelectorAll('.notes-container .d-tabs-pane > .content')]
+      .some(el => el.getClientRects().length && el.querySelectorAll('.note-card').length !== count), rows.length,
+    { timeout: Math.min(4000, Math.max(1, deadline - Date.now())) }).catch(error => {
+      if (!/timeout|timed out/i.test(error.message)) throw error
+    })
+    const next = await sample()
     if (next.total !== total || rows.some((r,i) => r.id !== next.cards[i]?.id) ||
       (next.cards.length === rows.length && !next.ended)) return { rows, complete: false }
     view = next
-    rows = view.cards.map(parseXhsCard)
+    rows = view.cards.map(parse)
   }
 }
 
@@ -179,13 +227,15 @@ export async function collectXhsList(input, runtime = globalThis) {
           (el.querySelector('.note-card') || /^(暂无笔记|暂无作品|还没有发布作品|暂无内容|暂无数据)$/.test(el.innerText.trim())))
     }, previousPane, { timeout: 10000 })
     await waitForList()
-    const ctx = { url, name: first.name }, deadline = Date.now() + 22000
+    const ctx = { url, name: first.name, monitor: job.monitor }, deadline = Date.now() + (job.monitor ? 45000 : 22000)
     const all = await readTab(page, ctx, deadline)
+    let publishedRows = []
     const selection = await page.evaluate(readView, { ...ctx, action: 'published' })
     if (selection.error) fail(selection.error)
     if (selection.selected) {
       await waitForList(selection.previousPane)
       const published = await readTab(page, { ...ctx, published: true }, deadline)
+      publishedRows = published.rows
       const confirmed = new Map()
       for (const r of published.rows) {
         if (r.id) confirmed.set(r.id, confirmed.has(r.id) ? null : r)
@@ -210,7 +260,7 @@ export async function collectXhsList(input, runtime = globalThis) {
     await checkSpace()
     completed = true
     return { identity: { nativeType: last.nativeType, nativeId: last.nativeId, profileId }, account: job.account,
-      observedAccount: last.name, ...all }
+      observedAccount: last.name, ...all, ...(job.monitor && { rows: monitorRows(all.rows, publishedRows) }) }
   } catch (error) {
     if (safeSessionReason(error) === 'browser_control_required') controlled = false
     throw error

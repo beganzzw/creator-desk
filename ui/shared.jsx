@@ -7,6 +7,36 @@ import { scheduleStore, scheduleCaption } from './publish-schedule.mjs'
 export const AdvancedBots = React.createContext(false)
 export const CatalogContext = React.createContext(null)
 
+// A work can have both a historic album record and ordinary publications.
+// Keep its stable ID in both views, but never transfer a channel or metric.
+export function splitCatalog(catalog) {
+  if (!catalog) return {}
+  const media = [], albums = []
+  for (const work of catalog.works) {
+    if (!work.channels.stickers) {
+      media.push(work)
+      continue
+    }
+    const { stickers, ...channels } = work.channels
+    albums.push({ ...work, channels: { stickers } })
+    if (Object.keys(channels).length || work.video) media.push({ ...work, channels })
+  }
+  function project(works, stickers) {
+    const ids = new Set(works.map(w => w.id))
+    const include = id => (id === 'stickers') === stickers
+    const result = {
+      ...catalog, works,
+      platforms: catalog.platforms.filter(p => include(p.id)),
+      snapshots: catalog.snapshots.filter(row => include(row.platform) && ids.has(row.workId)),
+    }
+    for (const key of ['agentTasks', 'tasks', 'accountAliases', 'accountRegistry', 'followerSnapshots', 'followerChanges']) {
+      if (Array.isArray(catalog[key])) result[key] = catalog[key].filter(row => include(row.platform))
+    }
+    return result
+  }
+  return { media: project(media, false), albums: project(albums, true) }
+}
+
 export const isBasePlatform = ({ id }) => basePlatform(id) === id
 export function workPlatforms(work, platforms, { includeStickers = false } = {}) {
   if (!work) return platforms.filter(isBasePlatform)

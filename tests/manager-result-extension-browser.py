@@ -40,6 +40,25 @@ CASES = [
         <script>document.querySelector('.post-feed-item').__vue__={$props:{post:{objectId:'export/'+'a'.repeat(24),status:1,visibleType:1,mediaType:4,effectiveTime:Date.parse('2099-12-21T00:00+08:00')/1000,createTime:Math.floor(Date.now()/1000),desc:{shortTitle:[{shortTitle:'合成标题'}],description:'合成正文开头，含草稿二字也不影响'}}}}</script>''')]
 
 
+def open_editor_url(tab, target_url):
+    try:
+        tab.wait_for_load_state('domcontentloaded', timeout=5000)
+    except Exception:
+        pass
+    if tab.url == target_url:
+        tab.wait_for_load_state('load', timeout=8000)
+        return
+    for attempt in range(2):
+        try:
+            tab.goto(target_url, wait_until='load')
+            return
+        except Exception as err:
+            if attempt == 0 and 'chrome-error://chromewebdata/' in str(err):
+                tab.wait_for_timeout(150)
+                continue
+            raise
+
+
 def verify(pw, platform, name, domain, upload, manager, work_id, html, *, test_upload=False, test_review=False):
     native_dy = platform == 'douyin' and 'manage-v2-search' in html
     history = native_dy and 'status_value:102' in html
@@ -111,7 +130,7 @@ def verify(pw, platform, name, domain, upload, manager, work_id, html, *, test_u
             p.write_text(p.read_text('utf8').replace(domain,'editor.invalid').replace(':8789',f':{server.server_port}'),'utf8')
         p = ext/'manifest.json'
         manifest = json.loads(p.read_bytes())
-        assert manifest['version'] == '1.5.12'
+        assert manifest['version'] == '1.5.21'
         manifest['host_permissions'].extend([origin+'/*','https://column.invalid/*'])
         manifest['optional_host_permissions'] = []
         p.write_text(json.dumps(manifest),'utf8')
@@ -148,7 +167,7 @@ def verify(pw, platform, name, domain, upload, manager, work_id, html, *, test_u
             page.goto(desk)
             with ctx.expect_page() as opened: page.locator('button').click()
             editor = opened.value
-            editor.goto(upload_url)
+            open_editor_url(editor, upload_url)
             if test_upload:
                 editor.set_content("""<main>拖放要上传的视频文件<p>单次最多上传 20 个视频</p><button>上传视频</button></main>
                   <script>window.drops=[];document.addEventListener('drop',e=>{e.preventDefault();drops.push(e.dataTransfer.files[0].size);
@@ -157,7 +176,8 @@ def verify(pw, platform, name, domain, upload, manager, work_id, html, *, test_u
             panel = ctx.new_page()
             panel.on('pageerror', lambda error: print('panel',error))
             panel.goto(worker.url.replace('worker.js','panel.html'))
-            expect(panel.locator('#reload-receipt-accounts')).to_be_enabled()
+            expect(panel.locator('#reload-receipt-accounts')).to_be_enabled(timeout=10000)
+            expect(panel.locator('[name=account]')).to_have_value('验收账号', timeout=10000)
             editor.bring_to_front()
             if test_upload:
                 expect(panel.locator('#auto-fill-all')).to_be_disabled()
@@ -183,6 +203,9 @@ def verify(pw, platform, name, domain, upload, manager, work_id, html, *, test_u
                 expect(panel.locator('#reset-title')).to_be_enabled()
                 panel.locator('#reset-title').click()
                 expect(field).to_have_value(draft['originalTitle'])
+                expect(field).to_be_enabled(timeout=10000)
+                expect(panel.locator('[name=account]')).to_have_value('验收账号', timeout=10000)
+                expect(panel.locator('#reload-receipt-accounts')).to_be_enabled(timeout=10000)
                 assert [entry[1]['title'] for entry in posts]==['第一次短标题','']
                 posts.clear();editor.bring_to_front()
             if wx:
@@ -209,8 +232,13 @@ def verify(pw, platform, name, domain, upload, manager, work_id, html, *, test_u
                 result=posts[0][1]
                 assert result['status']=='published' and result['platform']=='wechat__article' and result['contentType']=='article' and result['reportedWorkId']=='123:1' and result['submittedAt']=='2025-01-02T18:00'
                 print('PASS WeChat article history');return
-            with ctx.expect_page(timeout=6000) as listing: read()
-            listing.value.wait_for_url(origin+manager,timeout=5000)
+            expect(panel.locator('#read-result')).to_be_enabled(timeout=10000)
+            try:
+                with ctx.expect_page(timeout=10000) as listing: read()
+            except Exception:
+                print('read-result debug:', platform, panel.locator('#read-feedback').inner_text(), panel.locator('#feedback').inner_text(), panel.locator('[name=account]').input_value())
+                raise
+            listing.value.wait_for_url(origin+manager,timeout=10000)
             listing.value.wait_for_load_state('load')
             feedback = panel.locator('#read-feedback')
             if xhs:

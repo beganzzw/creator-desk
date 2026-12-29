@@ -1,6 +1,6 @@
 {
   "name": "creator-desk",
-  "version": "4.1.0",
+  "version": "4.2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/beganzzw/creator-desk.git"
@@ -27,6 +27,9 @@
     "ui/work-archive.mjs",
     "server.mjs",
     "publication-sync.mjs",
+    "work-monitor.mjs",
+    "work-monitor-store.mjs",
+    "ui/WorkMonitor.jsx",
     "scripts/sync-xhs-list.mjs",
     "scripts/sync-wechat-list.mjs",
     "scripts/sync-native-list.mjs",
@@ -155,6 +158,8 @@
     "ui/Review.jsx",
     "ui/review-advice.mjs",
     "ui/TrafficSync.jsx",
+    "ui/StickerAlbums.jsx",
+    "ui/sticker-albums.css",
     "ui/shared.jsx",
     "ui/ViewParts.jsx",
     "ui/LoadingSkeleton.jsx",

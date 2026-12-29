@@ -22,7 +22,7 @@ const hooks = registerHooks({
 const { workReport, default: OverviewMetrics } = await import('../ui/OverviewMetrics.jsx')
 const { default: Overview } = await import('../ui/Overview.jsx')
 const { OverviewCapture, default: TrafficSync } = await import('../ui/TrafficSync.jsx')
-const { CatalogContext, useDesk } = await import('../ui/shared.jsx')
+const { CatalogContext, useDesk, splitCatalog } = await import('../ui/shared.jsx')
 hooks.deregister()
 const h = React.createElement
 const live = { status: 'published', account: '作者' }
@@ -57,6 +57,29 @@ test('缺指标、近似值、单位错误、冲突记录和不可比身份不�
   assert.equal(missing.playback.period.total, 20)
 })
 
+test('同一作品的自媒体和专辑渠道、账号与快照分别展示，原始目录不变', () => {
+  const album = { status: 'listed', account: '艺术家' }
+  const platforms = ['stickers', 'wechat', 'wechat__article', 'channels'].map(id => ({ id }))
+  const mixed = { id: 'both', channels: { wechat: live, wechat__article: live, stickers: album, channels: live } }
+  const works = [{ id: 'album', channels: { stickers: album } }, mixed, { id: 'empty', channels: {} }]
+  const rows = platforms.map(({ id }) => ({ platform: id, workId: 'both' }))
+  const source = { works, platforms, snapshots: [...rows, { platform: 'stickers', workId: 'empty' }],
+    accountAliases: rows, accountRegistry: rows, agentTasks: rows, followerChanges: rows, followerSnapshots: rows }
+  const original = structuredClone(source)
+  const { media, albums } = splitCatalog(source)
+  assert.deepEqual(media.works.map(w => w.id), ['both', 'empty'])
+  assert.deepEqual(albums.works.map(w => w.id), ['album', 'both'])
+  assert.deepEqual(Object.keys(media.works[0].channels), ['wechat', 'wechat__article', 'channels'])
+  assert.deepEqual(albums.works[1].channels, { stickers: album })
+  assert.deepEqual(media.platforms, platforms.slice(1))
+  assert.deepEqual(albums.platforms, platforms.slice(0, 1))
+  for (const key of ['snapshots', 'accountAliases', 'accountRegistry', 'agentTasks', 'followerChanges', 'followerSnapshots']) {
+    assert.deepEqual(media[key], rows.slice(1))
+    assert.deepEqual(albums[key], rows.slice(0, 1))
+  }
+  assert.deepEqual(source, original)
+})
+
 test('30 天按完整边界排名，排除图文、阅读人数和发送，评论单独以条统计', () => {
   const works = [{ ...work, channels: { douyin: live, xhs: live, xhs__image_set: live, wechat: live, stickers: live } }]
   const snapshots = ['douyin', 'xhs', 'xhs__image_set', 'wechat', 'stickers'].flatMap(platform => ['2026-11-15', '2026-12-15'].map((date, i) => snap(date, 0, 0, {
@@ -81,8 +104,13 @@ test('总览保留平台复盘事件，紧凑登录与完整管理使用同一�
   const recent = { ...catalog, works: [{ ...work, channels: { douyin: { ...live, publishedAt: '2026-12-15 10:00' } } }] }
   const html = render(h(Overview, { catalog: recent, request() {}, publicationSync: { state: {} } }), recent)
   assert.match(html, /data-goto="review" data-goto-platform="douyin"/)
-  assert.match(html, /href="#analytics">运营概况/)
-  assert.match(html, /href="#analytics\?collection=1">数据采集/)
+  for (const [href, label] of [['#analytics', '运营概况'], ['#analytics?collection=1', '数据采集']]) {
+    const link = html.match(/<a\b[^>]*>[\s\S]*?<\/a>/g)?.find(a => a.includes(`href="${href}"`))
+    assert.ok(link, href)
+    assert.match(link, /class="[^"]*overview-action/)
+    assert.match(link, /<svg [^>]*aria-hidden="true"/)
+    assert.equal(link.replace(/<[^>]+>/g, '').trim(), label)
+  }
   assert.doesNotMatch(html, /id="traffic-heading"/)
 })
 

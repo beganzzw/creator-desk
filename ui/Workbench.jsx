@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { isImageSet } from './PlatformMaterial'
 import * as Menu from '@radix-ui/react-dropdown-menu'
 import { Modal, DialogHeader } from './DialogParts'
@@ -6,18 +6,19 @@ import { InlineSkeleton, WorkbenchLoadError, WorkbenchSkeleton } from './Loading
 import { PreferencesDialog } from './WorkSessions'
 import { Analytics } from './Analytics'
 import { DraftBoard } from './CreativeDrafts'
-import { AdvancedBots, CatalogContext, todayBeijing } from './shared'
+import { AdvancedBots, CatalogContext, splitCatalog, todayBeijing } from './shared'
 import Storage from './Storage'
 import Overview from './Overview'
 import useMessages from './useMessages'
-import useStickerSync from './useStickerSync'
+import StickerAlbums from './StickerAlbums'
 import { usePublicationSync } from './PublicationSync'
+import { WorkMonitorProvider } from './WorkMonitor'
 import { Distribution, Archive, AgentQueue } from './Views'
 import Dialogs from './Dialogs'
 import { registerPublishWatch, watchSkipped, fetchDraft } from '../chrome-extension/desk-api'
 
 const views = { overview: '总览', archive: '作品', distribution: '发布', analytics: '数据分析' }
-const sections = { overview: Overview, distribution: Distribution, analytics: Analytics, archive: Archive, storage: Storage, drafts: DraftBoard, agent: AgentQueue }
+const sections = { stickers: StickerAlbums, overview: Overview, distribution: Distribution, analytics: Analytics, archive: Archive, storage: Storage, drafts: DraftBoard, agent: AgentQueue }
 const useIsoLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
 
 async function request(path, body, signal) {
@@ -128,7 +129,7 @@ export default function Workbench() {
     return target
   }), [])
   useEffect(() => {
-    if (!catalog || view !== 'archive' || !location.hash.startsWith('#archive?')) return
+    if (!catalog || !['archive', 'stickers'].includes(view) || !location.hash.startsWith('#' + view + '?')) return
     const hash = new URLSearchParams(location.hash.split('?')[1])
     if (!hash.has('work') || dialog && dialog.type !== 'detail') return
     if (dialog) {
@@ -140,7 +141,7 @@ export default function Workbench() {
     } else {
       hash.delete('work'); hash.delete('tab'); hash.delete('report'); hash.delete('reportId')
     }
-    history.replaceState(null, '', `${location.pathname}${location.search}#archive${hash.size ? `?${hash}` : ''}`)
+    history.replaceState(null, '', `${location.pathname}${location.search}#${view}${hash.size ? `?${hash}` : ''}`)
   }, [catalog, dialog, view])
   const [heroWorkId, setHero] = useState('')
   const [calendarMonth, setCalendarMonth] = useState(todayBeijing)
@@ -171,7 +172,18 @@ export default function Workbench() {
     }
   }, [])
 
-  const stickerSync = useStickerSync(request, refresh)
+  const { media, albums } = useMemo(() => splitCatalog(catalog), [catalog])
+  const pageCatalog = view === 'stickers' ? albums : Object.hasOwn(views, view) ? media : catalog
+  const albumDialog = dialog?.platformId === 'stickers' || (dialog?.workId && albums?.works.some(w => w.id === dialog.workId) &&
+    (view === 'stickers' || !media?.works.some(w => w.id === dialog.workId)))
+  const dialogCatalog = ['accounts', 'reminders'].includes(dialog?.type) ? catalog : albumDialog ? albums : pageCatalog
+  // Preserve previously shared #archive?work=… links to dedicated albums.
+  useEffect(() => {
+    if (view !== 'archive' || !albumDialog || dialog?.type !== 'detail') return
+    setView('stickers')
+    setFilter({})
+    history.replaceState(null, '', location.hash.replace(/^#archive/, '#stickers'))
+  }, [view, albumDialog, dialog])
   const publicationSync = usePublicationSync(['overview', 'distribution'].includes(view) && Boolean(catalog), request, refresh)
   const messages = useMessages(request, dialog?.type === 'reminders', openMessage)
   const unreadChanges = messages.data?.unreadCount ?? 0
@@ -185,8 +197,8 @@ export default function Workbench() {
     if (!source) { reportError('无法刷新消息对应的任务。'); setDialog(null); return }
     await refresh({quiet:true,saved:source})
     updateDialog(null)
+    if (kind==='stickers' || (kind==='traffic' && group.platform==='stickers')) return go('stickers', {})
     if (kind==='traffic') return go('analytics?collection=1',{view:'overview',collection:'1'})
-    if (kind==='stickers') return go('distribution',{platform:'stickers'})
     if (kind==='accounts') return setDialog({type:'accounts',platform:group.platform})
     if (kind==='work') {
       if (source.works.some(w=>w.id===workId)) return setDialog({type:'detail',workId})
@@ -221,7 +233,7 @@ export default function Workbench() {
         const target = legacyReport ? `archive?work=${encodeURIComponent(workId)}&tab=review` : collection ? 'analytics?collection=1' : analyticsView === 'overview' ? 'analytics' : `analytics?view=${analyticsView}`
         history.replaceState(null, '', `${location.pathname}${location.search}#${target}`)
       }
-      if (name === 'archive' && workId && !legacyData) {
+      if ((name === 'archive' || name === 'stickers') && workId && !legacyData) {
         updateDialog({ type: 'detail', workId, tab, reportId: params.get('report') || params.get('reportId') })
       } else if (name === 'overview' && params.has('accounts')) {
         updateDialog({type:'accounts', platform:params.get('accounts'), add:true})
@@ -408,7 +420,7 @@ export default function Workbench() {
     else if ('openReminders' in data) setDialog({ type: 'reminders' })
     else if ('addAccount' in data) setDialog({ type: 'accounts', add:true })
     else if (data.manageAccounts) setDialog({ type: 'accounts', platform: data.manageAccounts })
-    else if ('create' in data) setDialog({ type: 'work' })
+    else if ('create' in data) setDialog({ type: 'work', platformId: data.channel })
     else if (data.choosePublish) setDialog({ type: 'publish', workId: data.choosePublish, platformId: data.channel })
     else if (data.launch) setDialog({ type: 'help', workId: data.launch, platformId: data.channel, method: data.method, scheduledAt: data.schedule, materialKey: data.materialKey })
     else if (data.enqueueWork) setDialog({ type: 'enqueue', workId: data.enqueueWork, platformId: data.channel, method: data.method })
@@ -496,6 +508,11 @@ export default function Workbench() {
             <div className="top-right">
               {messages.disconnected && <span role="alert" className="form-error">连接异常</span>}
               <div className="top-actions">
+                <a className="btn btn-pill album-link" href="#stickers" aria-label="微信表情" aria-current={view === 'stickers' ? 'page' : undefined}>
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M21 12a9 9 0 1 0-9 9c2.7 0 4-1.4 6.1-3.5C20 15.6 21 14.5 21 12Z"/><path d="M13 21c2.2-1.5.3-4.1 2.2-6 1.9-1.9 4.5.1 5.8-2.3M8.8 9.3v.6m6.4-.6v.6M8.6 14a4 4 0 0 0 3 1.6"/>
+                  </svg><span>微信表情</span>
+                </a>
                 <button id="refresh" type="button" className="btn btn-pill" aria-label="同步作品" aria-busy={syncing} disabled={syncing} onMouseDown={preserveEditingFocus} onClick={syncManually}>
                   <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 10a8.3 8.3 0 0 0-14-4L3 9m0-6v6h6m-5 5a8.3 8.3 0 0 0 14 4l3-3m0 6v-6h-6"/></svg>
                 </button>
@@ -514,9 +531,13 @@ export default function Workbench() {
             <div id="content" className="content">
               {actionError && <p className="form-error" role="alert">{actionError}</p>}
               {catalog ? (
-                <Section toggleAdvanced={toggleAdvanced} dialogOpen={!!dialog} runningSessions={running} catalog={catalog} filter={filter} setFilter={view === 'agent' ? setAgentFilter : view === 'analytics' ? setAnalyticsFilter : setFilter} calendarMonth={calendarMonth}
+                <CatalogContext.Provider value={pageCatalog}>
+                <WorkMonitorProvider active={['overview', 'archive', 'distribution'].includes(view)} request={request}>
+                <Section toggleAdvanced={toggleAdvanced} dialogOpen={!!dialog} runningSessions={running} catalog={pageCatalog} filter={filter} setFilter={view === 'agent' ? setAgentFilter : view === 'analytics' ? setAnalyticsFilter : setFilter} calendarMonth={calendarMonth}
                   setCalendarMonth={setCalendarMonth} heroWorkId={heroWorkId} onHeroChange={setHero}
-                  onReport={openReport} pendingAgentActions={pendingAgentActions} publicationSync={publicationSync} stickerSync={stickerSync} request={request} refresh={refresh} preserveEditingFocus={preserveEditingFocus} />
+                  onReport={openReport} pendingAgentActions={pendingAgentActions} publicationSync={publicationSync} request={request} refresh={refresh} preserveEditingFocus={preserveEditingFocus} />
+                </WorkMonitorProvider>
+                </CatalogContext.Provider>
               ) : error ? (
                 <WorkbenchLoadError error={error} syncing={syncing} onRetry={syncManually} />
               ) : (
@@ -525,7 +546,9 @@ export default function Workbench() {
             </div>
           </main>
         </div>
-        {catalog && <Dialogs archiveFilter={view === 'archive' ? filter : undefined} reviewEnabled={catalog.agentBots?.find(bot => bot.id === 'local-review')?.enabled !== false} dialog={dialog} setDialog={setDialog} refresh={refresh} actionError={actionError} reportError={reportError} request={request} messages={{ ...messages, running, openSession: id => { updateDialog(null); go('agent', {messageTask:{id}}) } }} />}
+        {catalog && <CatalogContext.Provider value={dialogCatalog}>
+          <Dialogs archiveFilter={view === 'archive' || view === 'stickers' ? filter : undefined} reviewEnabled={catalog.agentBots?.find(bot => bot.id === 'local-review')?.enabled !== false} dialog={dialog} setDialog={setDialog} refresh={refresh} actionError={actionError} reportError={reportError} request={request} messages={{ ...messages, running, openSession: id => { updateDialog(null); go('agent', {messageTask:{id}}) } }} />
+        </CatalogContext.Provider>}
         {settings === 'about' && <ServiceVersion disconnected={messages.disconnected} close={closeSettings} />}
         {settings === 'ai' && <PreferencesDialog close={closeSettings} />}
         {settings === 'advanced' && <Modal id="advanced" titleId="advanced-title" className="desk-settings-dialog" setDialog={closeSettings} aria-describedby={undefined}>

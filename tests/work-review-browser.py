@@ -2,8 +2,9 @@
 import copy
 import json
 import os
+import re
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit, parse_qs
 from playwright.sync_api import expect, sync_playwright
 
@@ -65,7 +66,9 @@ class WorkReviewBrowser(unittest.TestCase):
                 self.reviews.append(task)
                 return route.fulfill(json=dict(review=task))
             if path == 'traffic-sync':
-                return route.fulfill(json=dict(status='done', task=dict(id='capture-one', mode='works', workIds=['one'], platform='douyin', status='done')))
+                task = dict(id='capture-one', mode=body.get('mode'), workIds=body.get('workIds'),
+                            platform=body.get('platform'), status='done')
+                return route.fulfill(json=dict(status='done', task=task))
             if path == 'work-comments':
                 return route.fulfill(json=dict(status='ready', items=[dict(id='c1', text='只属于作品甲的评论')], hasMore=True))
             return route.fulfill(json={})
@@ -88,6 +91,212 @@ class WorkReviewBrowser(unittest.TestCase):
         expect(detail.get_by_role('button', name='AI 复盘', exact=True)).to_have_attribute('aria-expanded', 'true')
         expect(detail.get_by_label('复盘重点', exact=True)).to_be_visible()
         return detail
+
+    def visit_data(self, width=1500):
+        detail = self.visit(width)
+        review = detail.get_by_role('button', name='AI 复盘', exact=True)
+        review.click()
+        expect(review).to_have_attribute('aria-expanded', 'false')
+        expect(detail.get_by_role('tab', name='数据', exact=True)).to_have_attribute('aria-selected', 'true')
+        return detail
+
+    def set_history(self, *samples):
+        """Replace only 作品甲's captures, oldest first. Keep 作品乙's XHS data as a scope check."""
+        now = datetime.fromisoformat(self.now)
+        channel = self.work['channels']['douyin']
+        channel.update(publishedAt=(now - timedelta(days=1)).isoformat(), platformWorkId='7000000000000000001')
+        units = {'播放次数': '次', '点赞数': '次', '评论数': '条', '收藏数': '次', '分享数': '次', '涨粉数': '人', '完播率': '%'}
+        rows = []
+        for index, metrics in enumerate(samples, start=1):
+            captured = now - timedelta(hours=len(samples) - index)
+            rows.append(dict(workId=self.work['id'], platform='douyin', account=channel['account'],
+                             platformWorkId=channel['platformWorkId'], window='发布以来', capturedAt=captured.isoformat(),
+                             metrics=dict(metrics), units={name: units[name] for name in metrics}))
+        self.catalog['snapshots'] = rows + [s for s in self.catalog['snapshots'] if s['workId'] != self.work['id']]
+        return rows
+
+    def open_history(self, *, all_flat=False):
+        self.page.locator('#detail .snapshot-history > summary').click()
+        table = self.page.locator('#detail table[aria-label="采集记录对照"]')
+        expect(table).to_be_visible()
+        headers = ['指标', '上次', '本次'] + ([] if all_flat else ['变化'])
+        expect(table.locator('thead th')).to_have_count(len(headers))
+        expect(table.locator('thead th')).to_contain_text(headers)
+        expect(table.locator('thead time')).to_have_count(2)
+        return table
+
+    def assert_history_rows(self, table, expected):
+        rows = table.locator('tbody tr')
+        expect(rows).to_have_count(len(expected))
+        for name, cells in expected.items():
+            row = rows.filter(has=self.page.get_by_text(name, exact=True))
+            expect(row.locator('th')).to_have_text(name)
+            expect(row.locator('td')).to_have_text(cells)
+
+    def assert_no_delta(self):
+        changes = self.page.locator('#detail .snapshot-changes')
+        expect(changes.filter(has_text=re.compile(r'持平|(?:[+−-]|增加|减少|增长|下降)\s*\d'))).to_have_count(0)
+
+    def assert_no_overflow(self):
+        self.assertTrue(self.page.locator('#detail').evaluate('el => el.scrollWidth <= el.clientWidth + 1'))
+        self.assertTrue(self.page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1'))
+
+    def test_six_zero_metrics_have_one_summary_and_six_unchanged_rows(self):
+        zeros = {'播放次数': 0, '点赞数': 0, '评论数': 0, '收藏数': 0, '分享数': 0, '涨粉数': 0}
+        self.catalog['works'] = [self.work]
+        self.catalog['snapshots'] = []
+        self.set_history(zeros, zeros)
+        detail = self.visit_data(390)
+        values = ['0次', '0次', '0条', '0次', '0次', '0人']
+        expect(detail.locator('.work-snapshot .work-metrics dd')).to_have_text(values)
+        changes = detail.locator('.snapshot-changes')
+        expect(changes).to_be_visible()
+        expect(changes).to_have_text('6 项指标与上次持平')
+        for name in ('切换作品', '上一篇作品', '下一篇作品'):
+            expect(detail.get_by_role('button', name=name, exact=True, disabled=False)).to_have_count(0)
+        table = self.open_history(all_flat=True)
+        self.assert_history_rows(table, {name: [value, value] for name, value in zip(zeros, values)})
+        expect(detail.get_by_text(re.compile('持平'))).to_have_count(1)
+        self.assert_no_overflow()
+        self.assertEqual(self.errors, [])
+
+    def test_history_preserves_units_estimates_missing_values_and_changed_fields(self):
+        before, current = self.set_history(
+            {'播放次数': 7, '点赞数': 3, '分享数': 5, '评论数': 9, '收藏数': 0, '完播率': None},
+            {'播放次数': 7, '点赞数': 6, '分享数': 8, '评论数': None, '涨粉数': 0, '完播率': 12})
+        before['units']['播放次数'] = '人'
+        before['approximateMetrics'] = ['点赞数']
+        current['approximateMetrics'] = ['分享数']
+        detail = self.visit_data()
+        expect(detail.locator('.work-snapshot .work-metrics dd')).to_have_text(['7次', '6次', '约 8次', '—', '0人', '12%'])
+        self.assert_no_delta()
+        self.assert_history_rows(self.open_history(), {
+            '播放次数': ['7人', '7次', '—'], '点赞数': ['约 3次', '6次', '—'], '分享数': ['5次', '约 8次', '—'],
+            '评论数': ['9条', '—', '—'], '收藏数': ['0次', '—', '—'], '涨粉数': ['—', '0人', '—'],
+            '完播率': ['—', '12%', '—'],
+        })
+        self.assertEqual(self.errors, [])
+
+    def test_history_rejects_each_identity_window_or_time_conflict(self):
+        conflicts = [('account', '另一账号'), ('platformWorkId', '7000000000000000002'),
+                     ('window', '近 7 天'), ('capturedAt', self.now)]
+        for plays, (field, value) in enumerate(conflicts, start=17):
+            with self.subTest(field=field):
+                before, _ = self.set_history({'播放次数': plays, '点赞数': 0}, {'播放次数': plays + 10, '点赞数': 0})
+                before[field] = value
+                # A hash-only navigation would reuse the previous case's catalog.
+                if self.page.url != 'about:blank':
+                    self.page.reload()
+                detail = self.visit_data()
+                expect(detail.locator('.work-snapshot .work-metrics dd')).to_have_count(2)
+                self.assert_no_delta()
+                table = self.open_history()
+                expect(table.locator('tbody tr td:last-child')).to_have_text(['—', '—'])
+                cells = table.locator('tbody tr').filter(has_text='播放次数').locator('td')
+                expected = [f'{plays}次', f'{plays + 10}次', '—']
+                if field == 'capturedAt':
+                    # Both distinct captures must survive, in either tie order.
+                    self.assertCountEqual(cells.all_text_contents(), expected)
+                else:
+                    expect(cells).to_have_text(expected)
+                self.assertEqual(self.errors, [])
+
+    def test_history_browses_every_adjacent_pair_without_moving_latest_metrics(self):
+        first, second, third, last = self.set_history(
+            {'播放次数': 0, '完播率': 10}, {'播放次数': 4, '完播率': 12},
+            {'播放次数': 3, '完播率': 12}, {'播放次数': 13, '完播率': 14})
+        first['units']['完播率'] = '‰'
+        self.catalog['snapshots'] = [third, first, last, second, copy.deepcopy(third)]
+        detail = self.visit_data()
+        latest = detail.locator('.work-snapshot .work-metrics dd')
+        expect(latest).to_have_text(['13次', '14%'])
+        table = self.open_history()
+        pairs = [
+            {'播放次数': ['3次', '13次', '+10次'], '完播率': ['12%', '14%', '+2 个百分点']},
+            {'播放次数': ['4次', '3次', re.compile(r'^[−-]1次$')], '完播率': ['12%', '12%', '持平']},
+            {'播放次数': ['0次', '4次', '+4次'], '完播率': ['10‰', '12%', '—']},
+        ]
+        self.assert_history_rows(table, pairs[0])
+        expect(detail.get_by_role('button', name='更新一组', disabled=False)).to_have_count(0)
+        for direction, index in [('更早一组', 1), ('更早一组', 2), ('更新一组', 1), ('更新一组', 0)]:
+            detail.get_by_role('button', name=direction, exact=True).click()
+            self.assert_history_rows(table, pairs[index])
+            expect(latest).to_have_text(['13次', '14%'])
+            if index == 2:
+                expect(detail.get_by_role('button', name='更早一组', disabled=False)).to_have_count(0)
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.errors, [])
+
+    def test_collection_uses_only_selected_platform_even_without_a_snapshot(self):
+        self.work['channels']['xhs'] = dict(self.other['channels']['xhs'])
+        self.set_history({'播放次数': 17, '点赞数': None})
+        detail = self.visit_data()
+        metrics = detail.locator('.work-snapshot .work-metrics dd')
+        expect(metrics).to_have_text(['17次', '—'])
+        expect(detail.locator('table[aria-label="采集记录对照"]')).to_have_count(0)
+        self.assert_no_delta()
+        xhs = detail.locator('input[name="data-platform"][value="xhs"]')
+        xhs.check()
+        expect(xhs).to_be_checked()
+        expect(detail.get_by_text('尚无数据快照', exact=True)).to_be_visible()
+        expect(metrics).to_have_count(0)
+        self.assertEqual(self.posts, [])
+        detail.get_by_role('button', name='采集本作品数据', exact=True).click()
+        expect(detail.get_by_text('本轮采集完成', exact=True)).to_be_visible()
+        detail.locator('input[name="data-platform"][value="douyin"]').check()
+        expect(metrics).to_have_text(['17次', '—'])
+        expect(detail.get_by_text('尚无数据快照', exact=True)).to_have_count(0)
+        expect(detail.get_by_text('本轮采集完成', exact=True)).to_have_count(0)
+        self.assertEqual(self.posts, [('traffic-sync', dict(action='start', mode='works', platform='xhs', workIds=['one']))])
+        self.assertEqual(self.errors, [])
+
+    def test_keyboard_work_switching_keeps_data_selected_on_desktop_and_mobile(self):
+        self.other['channels']['xhs']['publishedAt'] = (datetime.fromisoformat(self.now) - timedelta(days=2)).isoformat()
+        one, two = self.catalog['snapshots']
+        one['units'] = {'播放次数': '次', '点赞数': '次'}
+        two['units'] = {'观看数': '次'}
+        self.visit_data()
+        detail = self.page.locator('#detail')
+        current = self.page.locator('.work-switch-item[aria-current]:visible')
+
+        def assert_work(title, values):
+            expect(self.page.get_by_role('dialog', name=title, exact=True)).to_be_visible()
+            expect(detail.get_by_role('tab', name='数据', exact=True)).to_have_attribute('aria-selected', 'true')
+            expect(detail.get_by_role('button', name='AI 复盘', exact=True)).to_have_attribute('aria-expanded', 'false')
+            expect(detail.locator('.work-snapshot .work-metrics dd')).to_have_text(values)
+
+        expect(current).to_be_visible()
+        expect(current).to_contain_text('作品甲')
+        current.press('ArrowRight')
+        assert_work('作品乙', ['999次'])
+        expect(current).to_be_focused()
+        self.page.keyboard.press('ArrowLeft')
+        assert_work('作品甲', ['17次', '0次'])
+        expect(current).to_be_focused()
+        detail.get_by_role('tab', name='数据', exact=True).press('ArrowLeft')
+        expect(detail.get_by_role('tab', name='发布', exact=True)).to_be_focused()
+        assert_work('作品甲', ['17次', '0次'])
+        detail.get_by_role('button', name='下一篇作品', exact=True).press('Enter')
+        assert_work('作品乙', ['999次'])
+        expect(current).to_contain_text('作品乙')
+        detail.get_by_role('button', name='上一篇作品', exact=True).press('Space')
+        assert_work('作品甲', ['17次', '0次'])
+        expect(current).to_contain_text('作品甲')
+
+        self.page.set_viewport_size(dict(width=390, height=1000))
+        expect(current).to_be_hidden()
+        detail.get_by_role('button', name='切换作品', exact=True).press('Enter')
+        expect(current).to_be_visible()
+        expect(current).to_contain_text('作品甲')
+        self.assert_no_overflow()
+        target = self.page.locator('.work-switch-item:visible').filter(has_text='作品乙')
+        expect(target).to_be_visible()
+        target.press('Enter')
+        assert_work('作品乙', ['999次'])
+        expect(detail.get_by_role('button', name='切换作品', exact=True)).to_be_focused()
+        self.assert_no_overflow()
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.errors, [])
 
     def test_selecting_a_work_scopes_metrics_and_history(self):
         self.reviews = [dict(id='report-a', workId='one', status='done', report='甲的历史复盘', createdAt=self.now),

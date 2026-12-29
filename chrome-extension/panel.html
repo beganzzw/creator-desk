@@ -9,109 +9,135 @@
 </head>
 <body>
   <header class="header">
-    <strong>洞察发布助手</strong>
-    <a href="http://127.0.0.1:8789/#distribution" target="_blank" rel="noopener noreferrer">返回工作台</a>
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 18 18" aria-hidden="true">
+        <rect width="18" height="18" rx="5" fill="#1d1d1f"/>
+        <rect x="4.5" y="9.5" width="2" height="4.5" rx="1" fill="#fff"/>
+        <rect x="8" y="6.5" width="2" height="7.5" rx="1" fill="#fff"/>
+        <rect x="11.5" y="4" width="2" height="10" rx="1" fill="#fff"/>
+      </svg>
+      <strong>洞察发布助手</strong>
+    </div>
+    <div class="header-actions">
+      <button id="toggle-picker" type="button" aria-expanded="false" aria-controls="picker">切换作品</button>
+      <a id="desk-link" href="http://127.0.0.1:8789/#distribution" target="_blank" rel="noopener noreferrer">返回工作台</a>
+    </div>
   </header>
   <main>
     <p id="empty" role="status" hidden></p>
-    <div id="draft" hidden>
-      <header class="work">
-        <div class="work-tags"><span id="platform"></span><span id="status"></span></div>
-        <h1 id="title"></h1>
-        <p id="account"></p>
-        <p id="timing" hidden></p>
-      </header>
 
-      <section id="copy-source-bar" hidden>
-        <div class="auto-head">
-          <h2>文案来源</h2>
-          <span id="copy-source-badge"></span>
-        </div>
-        <div class="copy-source-controls">
-          <select id="copy-source" aria-label="文案来源"></select>
-          <button id="edit-copy" type="button">编辑正文</button>
-          <button id="reset-copy" type="button" hidden>恢复原稿</button>
-        </div>
-        <div id="copy-editor" hidden>
-          <label>正文<textarea id="publish-body" rows="5"></textarea></label>
-          <label id="topics-field" hidden>话题 / 标签<input id="publish-topics" maxlength="1000" autocomplete="off"></label>
-          <div class="actions">
-            <button id="save-copy" class="primary" type="button">保存文案</button>
-            <button id="cancel-copy" type="button">取消</button>
-          </div>
-        </div>
-        <p id="copy-feedback" role="status" hidden></p>
-      </section>
-
-      <section id="title-editor" hidden>
-        <div class="auto-head">
-          <h2><label for="publish-title">发布标题</label></h2>
-          <span id="title-count" aria-live="polite"></span>
-        </div>
-        <input id="publish-title" aria-describedby="title-count" autocomplete="off">
-        <div class="actions">
-          <button id="save-title" class="primary" type="button">保存标题</button>
-          <button id="reset-title" type="button">恢复原题</button>
-          <button id="cancel-title" type="button" hidden>取消</button>
-        </div>
-        <p id="title-feedback" role="status" hidden></p>
-      </section>
-
-      <section id="auto-box" hidden>
-        <div class="auto-head">
-          <h2>自动准备</h2>
-          <label class="toggle" id="auto-start-label"><input id="auto-start" type="checkbox"><span>打开即填</span></label>
-        </div>
-        <label class="toggle" id="manual-account-label" hidden><input id="manual-account" type="checkbox"><span>已核对当前发布页、账号和作品</span></label>
-        <div class="actions" id="page-actions">
-          <button id="auto-fill-all" class="primary" type="button">一键自动填好</button>
-          <button id="schedule-only" type="button" hidden>仅设置定时</button>
-          <button id="cancel-auto" type="button" hidden>停止</button>
-          <button id="open-page" type="button">切回发布页</button>
-        </div>
-        <details id="preferences" class="manual-tools">
-          <summary>发布设置</summary>
-          <form id="extra-form">
-            <b id="scope"></b>
-            <label>合集<input name="collection" maxlength="120"></label>
-            <label>分类或分区<input name="category" maxlength="80"></label>
-            <label>可见范围<input name="visibility" maxlength="60"></label>
-            <label>本次短标题<input name="shortTitle" maxlength="120"></label>
-            <label>本次 AI 声明<input name="declaration" maxlength="100"></label>
-            <div class="actions"><button type="button" id="remember">保存合集、分类和可见范围</button><button type="button" id="extra-only">仅补填设置</button></div>
-            <p id="extra-feedback" role="status" hidden></p>
-          </form>
-        </details>
-        <ol class="steps" id="steps">
-          <li data-step="video"><i class="dot"></i><div><b>1. 上传成片</b><span>待开始</span></div></li>
-          <li data-step="copy"><i class="dot"></i><div><b>填写标题、正文与话题</b><span>待开始</span></div></li>
-          <li data-step="cover"><i class="dot"></i><div><b>3. 封面与平台声明</b><span>待核对</span></div></li>
-          <li data-step="extra" hidden><i class="dot"></i><div><b>发布设置</b><span></span></div></li>
-          <li data-step="schedule" hidden><i class="dot"></i><div><b>平台定时</b><span></span></div></li>
-          <li data-step="confirm"><i class="dot"></i><div><b>4. 你确认并点击平台「发布」</b><span></span></div></li>
-        </ol>
-        <details class="manual-tools">
-          <summary>分步控制与选项</summary>
-          <div class="opts">
-            <label class="toggle"><input id="opt-topics" type="checkbox" checked><span>正文自动附带话题 / 标签</span></label>
-            <label class="toggle"><input id="opt-cover" type="checkbox" checked><span>检测到唯一封面控件时自动传封面</span></label>
-          </div>
-          <div class="actions">
-            <button id="upload" type="button" hidden>仅传成片</button>
-            <button id="autofill" type="button" hidden>仅填文案</button>
-            <button id="upload-cover" type="button" hidden>仅传封面</button>
-          </div>
-        </details>
-      </section>
-
-      <div class="actions" id="fallback-actions" hidden>
-        <button id="open-page-fallback" type="button">切回发布页</button>
+    <section id="picker" class="surface-card picker" aria-label="选择作品" hidden>
+      <div class="picker-head">
+        <h2>选择作品</h2>
+        <span id="picker-detected" class="picker-chip" hidden></span>
+        <button id="picker-refresh" type="button" class="picker-refresh" aria-label="刷新作品列表">刷新</button>
       </div>
+      <div class="picker-filters">
+        <label class="picker-search">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.8" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.7 10.7 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          <input id="picker-search" type="search" aria-label="搜索作品" autocomplete="off">
+        </label>
+        <div class="picker-selects">
+          <select id="picker-platform" aria-label="按平台筛选"></select>
+          <select id="picker-series" aria-label="按系列筛选"></select>
+        </div>
+        <div class="picker-scope-row">
+          <div class="picker-scope" role="group" aria-label="状态筛选">
+            <button id="picker-scope-pending" type="button" class="picker-pill" aria-pressed="true">待发布</button>
+            <button id="picker-scope-all" type="button" class="picker-pill" aria-pressed="false">全部</button>
+          </div>
+          <span id="picker-count" class="picker-count"></span>
+        </div>
+      </div>
+      <p id="picker-error" role="status" class="error" hidden></p>
+      <div id="picker-list" class="picker-list"></div>
+    </section>
 
-      <p id="feedback" role="status" aria-live="polite" hidden></p>
+    <div id="draft" hidden>
+      <section class="surface-card hero-card">
+        <header class="work">
+          <div class="work-head">
+            <div class="work-tags">
+              <span id="platform"></span>
+              <span id="status"></span>
+            </div>
+            <button id="open-page" class="btn-utility" type="button" hidden>切回发布页</button>
+          </div>
+          <h1 id="title"></h1>
+          <div class="work-meta">
+            <p id="account"></p>
+            <span id="timing" hidden></span>
+          </div>
+        </header>
 
-      <section id="receipt">
-        <div class="auto-head"><h2 id="receipt-heading">后台回执核对</h2><button type="button" id="read-result">重新读取平台结果</button></div>
+        <div id="auto-box" class="hero-action" hidden>
+          <div class="hero-toggles">
+            <label class="toggle confirm-toggle" id="manual-account-label" hidden>
+              <input id="manual-account" type="checkbox">
+              <span>已核对当前发布页、账号和作品</span>
+            </label>
+            <label class="toggle auto-start-toggle" id="auto-start-label">
+              <input id="auto-start" type="checkbox">
+              <span>打开即填</span>
+            </label>
+          </div>
+          <div class="actions primary-actions" id="page-actions">
+            <button id="auto-fill-all" class="primary" type="button">一键自动填好</button>
+            <button id="schedule-only" type="button" hidden>仅设置定时</button>
+            <button id="cancel-auto" type="button" hidden>停止</button>
+          </div>
+        </div>
+
+        <div class="actions fallback-actions" id="fallback-actions" hidden>
+          <button id="open-page-fallback" type="button">切回发布页</button>
+        </div>
+
+        <p id="feedback" role="status" aria-live="polite" hidden></p>
+
+        <div id="auto-details" class="hero-details" hidden>
+          <ol class="steps" id="steps">
+            <li data-step="video"><i class="dot"></i><div><b>上传成片</b><span>待开始</span></div></li>
+            <li data-step="copy"><i class="dot"></i><div><b>标题与正文</b><span>待开始</span></div></li>
+            <li data-step="cover"><i class="dot"></i><div><b>封面与声明</b><span>待核对</span></div></li>
+            <li data-step="extra" hidden><i class="dot"></i><div><b>发布设置</b><span></span></div></li>
+            <li data-step="schedule" hidden><i class="dot"></i><div><b>平台定时</b><span></span></div></li>
+            <li data-step="confirm"><i class="dot"></i><div><b>人工确认</b><span></span></div></li>
+          </ol>
+          <div class="hero-drawers">
+            <details id="preferences" class="manual-tools">
+              <summary>发布设置</summary>
+              <form id="extra-form">
+                <b id="scope"></b>
+                <label>合集<input name="collection" maxlength="120"></label>
+                <label>分类或分区<input name="category" maxlength="80"></label>
+                <label>可见范围<input name="visibility" maxlength="60"></label>
+                <label>本次短标题<input name="shortTitle" maxlength="120"></label>
+                <label>本次 AI 声明<input name="declaration" maxlength="100"></label>
+                <div class="actions"><button type="button" id="remember">保存常用设置</button><button type="button" id="extra-only">仅补填设置</button></div>
+                <p id="extra-feedback" role="status" hidden></p>
+              </form>
+            </details>
+            <details id="step-tools" class="manual-tools">
+              <summary>分步操作与选项</summary>
+              <div class="opts">
+                <label class="toggle"><input id="opt-topics" type="checkbox" checked><span>正文自动附带话题 / 标签</span></label>
+                <label class="toggle"><input id="opt-cover" type="checkbox" checked><span>检测到唯一封面控件时自动传封面</span></label>
+              </div>
+              <div class="actions">
+                <button id="upload" type="button" hidden>仅传成片</button>
+                <button id="autofill" type="button" hidden>仅填文案</button>
+                <button id="upload-cover" type="button" hidden>仅传封面</button>
+              </div>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <section id="receipt" class="surface-card receipt-card">
+        <div class="auto-head">
+          <h2 id="receipt-heading">后台回执核对</h2>
+          <button type="button" id="read-result">重新读取平台结果</button>
+        </div>
         <p id="read-feedback" role="status" hidden></p>
         <label id="match-title-label" hidden>平台实际标题<input id="match-title" maxlength="256" autocomplete="off"></label>
         <p id="watch-feedback" role="status" aria-live="polite" hidden></p>
@@ -125,24 +151,74 @@
             <label>平台作品 ID<input name="reportedWorkId" maxlength="128" autocomplete="off"></label>
             <input type="hidden" name="account">
             <div id="receipt-account-root"></div>
-            <button id="add-receipt-account" type="button" class="btn btn-pill btn-sm">新增账号</button>
-            <button type="submit" class="btn btn-primary">保存回执</button>
+            <div class="actions">
+              <button id="add-receipt-account" type="button" class="btn btn-pill btn-sm">新增账号</button>
+              <button type="submit" class="btn btn-primary">保存回执</button>
+            </div>
             <p id="receipt-feedback" role="status" aria-live="polite" hidden></p>
           </form>
         </details>
       </section>
 
-      <section>
-        <h2>发布文案</h2>
-        <div id="copy-fields"></div>
+      <section class="surface-card content-card">
+        <div class="inspector-tabbar">
+          <div class="inspector-tabs" role="tablist" aria-label="文案与素材">
+            <button id="inspector-tab-copy" class="inspector-tab" type="button" role="tab" aria-selected="true" aria-controls="inspector-panel-copy">标题与文案</button>
+            <button id="inspector-tab-assets" class="inspector-tab" type="button" role="tab" aria-selected="false" aria-controls="inspector-panel-assets" tabindex="-1"><span>上传素材</span><span id="assets-count" class="tab-badge"></span></button>
+          </div>
+        </div>
+
+        <div id="inspector-panel-copy" role="tabpanel" aria-labelledby="inspector-tab-copy">
+          <div id="title-editor" class="content-block" hidden>
+            <div class="field-head">
+              <label for="publish-title" class="field-label">发布标题</label>
+              <div class="field-meta">
+                <span id="title-count" aria-live="polite"></span>
+                <button id="copy-title" type="button" class="btn-inline-copy">复制标题</button>
+              </div>
+            </div>
+            <div class="title-row">
+              <input id="publish-title" aria-describedby="title-count" autocomplete="off">
+              <button id="save-title" class="btn-save" type="button">保存标题</button>
+            </div>
+            <div class="title-sub-actions">
+              <button id="reset-title" type="button" class="btn-ghost">恢复原题</button>
+              <button id="cancel-title" type="button" class="btn-ghost" hidden>取消</button>
+            </div>
+            <p id="title-feedback" role="status" hidden></p>
+          </div>
+
+          <div id="copy-source-bar" class="content-block" hidden>
+            <div class="field-head">
+              <span class="field-label">文案来源</span>
+              <span id="copy-source-badge"></span>
+            </div>
+            <div class="copy-source-controls">
+              <select id="copy-source" aria-label="文案来源"></select>
+              <button id="edit-copy" type="button">编辑正文</button>
+              <button id="reset-copy" type="button" class="btn-ghost" hidden>恢复原稿</button>
+            </div>
+            <div id="copy-editor" hidden>
+              <label>正文<textarea id="publish-body" rows="5"></textarea></label>
+              <label id="topics-field" hidden>话题 / 标签<input id="publish-topics" maxlength="1000" autocomplete="off"></label>
+              <div class="actions">
+                <button id="save-copy" class="primary" type="button">保存文案</button>
+                <button id="cancel-copy" type="button">取消</button>
+              </div>
+            </div>
+            <p id="copy-feedback" role="status" hidden></p>
+          </div>
+
+          <div id="copy-preview-block" class="content-block copy-preview-block">
+            <div class="field-head"><span class="field-label">发布文案</span></div>
+            <div id="copy-fields"></div>
+          </div>
+        </div>
+
+        <div id="inspector-panel-assets" class="content-block assets-panel" role="tabpanel" aria-labelledby="inspector-tab-assets" hidden>
+          <div id="assets"></div>
+        </div>
       </section>
-
-      <section>
-        <h2>上传素材</h2>
-        <div id="assets"></div>
-      </section>
-
-
     </div>
   </main>
 </body>

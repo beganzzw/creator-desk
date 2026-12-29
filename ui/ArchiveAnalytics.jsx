@@ -6,7 +6,7 @@ import { videoAssets } from '../publish-material.mjs'
 import { Action, FilterSelect } from './ViewParts'
 import { metricText } from './TrafficSync'
 
-const kinds = { video: '视频', image_set: '图文', article: '文章', stickers: '表情专辑' }
+const kinds = { video: '视频', image_set: '图文', article: '文章' }
 const toggle = (items, id) => items.includes(id) ? items.filter(item => item !== id) : [...items, id]
 const pair = snap => `${snap.platform}/${snap.workId}`
 
@@ -40,7 +40,7 @@ export function comparisonColumns(works, snapshots, live) {
     const work = selected.get(snap.workId)
     if (!work || !snap.platform || (snap.contentType && snap.contentType !== contentKind(snap.platform))) return false
     const channel = work.channels[snap.platform]
-    return !(snap.platform === 'stickers' && channel?.status === 'approved') &&
+    return snap.platform !== 'stickers' &&
       (!channel?.platformWorkId || !snap.platformWorkId || channel.platformWorkId === snap.platformWorkId) &&
       (!channel?.account || !snap.account || [snap.account, snap.sourceAccount].includes(channel.account))
   })
@@ -52,7 +52,7 @@ export function comparisonColumns(works, snapshots, live) {
       (!current.platformWorkId || !snap.platformWorkId || current.platformWorkId === snap.platformWorkId)
   }))
   const analysis = new Map(details.map(snap => [pair(snap), snap]))
-  const platforms = new Map(works.map(work => [work.id, new Set(Object.keys(work.channels).filter(id => live.has(work.channels[id].status)))]))
+  const platforms = new Map(works.map(work => [work.id, new Set(Object.keys(work.channels).filter(id => id !== 'stickers' && live.has(work.channels[id].status)))]))
   for (const snap of latest.values()) platforms.get(snap.workId).add(snap.platform)
   return works.flatMap(work => [...platforms.get(work.id)].map(id => {
     const key = `${id}/${work.id}`
@@ -71,7 +71,7 @@ export function comparisonColumns(works, snapshots, live) {
     }
     add(snap)
     for (const group of detail?.metricGroups ?? []) add(group, group.capturedAt ?? detail.capturedAt)
-    return { key, work, id, base: basePlatform(id), kind: id === 'stickers' ? 'stickers' : contentKind(id),
+    return { key, work, id, base: basePlatform(id), kind: contentKind(id),
       publishedAt: work.channels[id]?.publishedAt, snap, values }
   }))
 }

@@ -40,6 +40,30 @@ test('重启只采到期项，同平台账号独立，手动立即绕过，关�
   f.service.request({action:'start',mode:'works',scope:'all'});await setImmediate();assert.equal(f.jobs.length,5)
   assert.ok(f.jobs.slice(3).every(j=>j.interactive));assert.equal(f.comments.length,3)
 })
+test('智能启动与跨日自动采集都排除已上架表情和登记的表情账号',async t=>{
+  const publishedAt='2026-05-01 12:00', album=work('album','A',publishedAt,'stickers')
+  album.channels.stickers.status='listed'
+  const f=fixture(t,[work('post','A',publishedAt),album],[{platform:'stickers',account:'B',canonical:'B'}])
+  await setImmediate()
+  const initial=f.service.state()
+  assert.equal(initial.strategy,'smart')
+  assert.equal(initial.batch.startup,true)
+  assert.deepEqual(initial.cadence.map(c=>[c.platform,c.account]),[['douyin','A']])
+  assert.deepEqual(initial.schedule.map(s=>s.workId),['post'])
+  assert.deepEqual(initial.eligible.map(e=>e.workId),['post'])
+  f.now+=60000
+  await f.tick()
+  const next=f.service.state()
+  assert.equal(next.lastAutomaticBatch.id,initial.batch.id)
+  assert.notEqual(next.batch.id,initial.batch.id)
+  for(const batch of [next.lastAutomaticBatch,next.batch]) {
+    assert.equal(batch.automatic,true)
+    assert.deepEqual(batch.entries.map(e=>[e.platform,e.mode,e.workIds]),[['douyin','works',['post']]])
+  }
+  assert.deepEqual(f.jobs.map(j=>[j.platform,j.interactive,j.collectFollowers]),[['douyin',false,true],['douyin',false,true]])
+  assert.deepEqual(f.service.stickerState().eligible.map(e=>e.workId),['album'])
+  assert.equal(f.service.stickerState().task,null)
+})
 test('有未来登记但尚无已发作品时只采粉丝，实际到点后立即采作品并避免同日重复读粉丝',async t=>{
   const f=fixture(t,[work('1','A','2026-05-02 08:00')],[{platform:'douyin',account:'B',canonical:'B'}]);await setImmediate()
   assert.deepEqual(f.jobs.map(j=>j.mode),['followers','followers']);assert.equal(f.service.state().cadence[0].workDays,null)

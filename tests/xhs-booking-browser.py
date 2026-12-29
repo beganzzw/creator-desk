@@ -45,7 +45,7 @@ with sync_playwright() as pw:
         url = urlsplit(request.request.url)
         file = ext / Path(url.path).name
         if url.hostname == 'panel.invalid' and file.is_file():
-            return request.fulfill(path=file, content_type={'.html':'text/html;charset=utf-8','.js':'text/javascript','.css':'text/css'}[file.suffix])
+            return request.fulfill(path=file, content_type={'.html':'text/html;charset=utf-8','.js':'text/javascript','.mjs':'text/javascript','.css':'text/css'}[file.suffix])
         errors.append(request.request.url)
         request.abort()
     ctx.route('**/*', route)

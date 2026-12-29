@@ -1,4 +1,5 @@
 import { liveStates, platforms, states } from '../catalog.mjs'
+import { readerReason } from '../scripts/traffic-reader-errors.mjs'
 
 const names = new Map(platforms.map(p => [p.id, p.name]))
 const key = (...parts) => JSON.stringify(parts)
@@ -16,6 +17,14 @@ const conflicts = new Map([
   ['profile_mismatch', '登录环境与任务绑定不符。'],
   ['work_owner_mismatch', '作品归属与当前账号不符。'],
 ])
+
+// Older tasks can contain raw reader diagnostics. The detail also keys failures without a reason.
+function trafficDetail(message, title) {
+  if (typeof message !== 'string' || message.length > 240 || /令牌|密钥|密码|口令/.test(message)) return title
+  if (/\p{Script=Han}/u.test(message) && /^(?:[\p{Script=Han}\d ，。、：；！？（）“”《》]|\bID\b)+$/u.test(message)) return message
+  const code = /^读取失败（([a-z_]+)）。$/.exec(message)?.[1] ?? message
+  return readerReason(code) === code ? message : title
+}
 
 function trafficNotices(traffic, now) {
   const notices = new Map()
@@ -37,7 +46,8 @@ function trafficNotices(traffic, now) {
     const done = status === 'done'
     if (!done && status !== 'failed' && status !== 'awaiting_login') continue
     // Successful retries retain lastFailure. Only a current reader result can establish a conflict.
-    const reason = done ? report?.followerError : task.lastFailure?.reason
+    const rawReason = done ? report?.followerError : task.lastFailure?.reason
+    const reason = rawReason && readerReason(rawReason) === rawReason ? rawReason : undefined
     const time = task.updatedAt || (!done && task.lastFailure?.at) || task.startedAt
     if (status === 'awaiting_login' || reason === 'login_required') {
       login(platform, account, time)
@@ -53,7 +63,7 @@ function trafficNotices(traffic, now) {
     }
     const id = 'traffic:' + key(platform, account, mode)
     const title = done ? '数据采集完成' : '数据采集失败'
-    const detail = task.message || (!done && task.lastFailure?.message) || title
+    const detail = trafficDetail(task.message || (!done && task.lastFailure?.message), title)
     const warning = done && reason ? '粉丝数据未能核实。' : ''
     notices.set(id, { id, key: done ? key(status, task.id || time, reason) : key(status, reason || detail),
       title, category: '数据采集', platform, pending: !done, at, summary: `${subject} ${detail}${warning}`,
@@ -114,5 +124,6 @@ function stickerNotices({ status, report, login, message }, now) {
 }
 
 export function collectionNotices(db, now, traffic, stickers) {
-  return [...trafficNotices(traffic ?? {}, now), ...workNotices(db, now, traffic?.eligible), ...stickerNotices(stickers ?? {}, now)]
+  const albums = traffic?.stickerTraffic ? trafficNotices(traffic.stickerTraffic, now) : []
+  return [...trafficNotices(traffic ?? {}, now), ...albums, ...workNotices(db, now, traffic?.eligible), ...stickerNotices(stickers ?? {}, now)]
 }

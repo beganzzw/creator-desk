@@ -17,9 +17,10 @@ export function Modal({ id, titleId, className = '', setDialog, children, ...att
   </Dialog.Root>
 }
 
-export function DialogHeader({ id, titleId, title, subtitleId, children, closeLabel = '关闭窗口' }) {
+export function DialogHeader({ id, titleId, title, titleLabel, thumbnail, eyebrow, subtitleId, children, closeLabel = '关闭窗口' }) {
   return <header className="dialog-header">
-    <div><Dialog.Title id={titleId}>{title}</Dialog.Title>{children && <small id={subtitleId}>{children}</small>}</div>
+    {thumbnail && <img className="dialog-thumbnail detail-thumb" src={thumbnail} alt="" decoding="async" />}
+    <div>{eyebrow}<Dialog.Title id={titleId} aria-label={titleLabel}>{title}</Dialog.Title>{children && <small id={subtitleId}>{children}</small>}</div>
     <Dialog.Close className="close-button" data-close={id} aria-label={closeLabel}>×</Dialog.Close>
   </header>
 }

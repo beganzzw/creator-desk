@@ -31,8 +31,9 @@ class Result(unittest.TestCase):
         cls.page = context.new_page()
         cls.page.evaluate('''source => {
           Date.now = () => Date.parse('2026-06-02T08:06:30+08:00')
-          const fn = Function(source + ';return readPlatformResult')()
+          const { readPlatformResult: fn, managerRows: mr } = Function(source + ';return { readPlatformResult, managerRows }')()
           window.read = Function('location','args',`return (${fn.toString()})(args)`)
+          window.projectRows = Function('location',`return (${mr.toString()})()`)
         }''', SOURCE)
 
     def read(self, card=CARD, head=HEAD, path='/new/note-manager', site=XHS, **kwargs):
@@ -295,6 +296,99 @@ class Result(unittest.TestCase):
                     URL.replace('.com/', '.com.invalid/'), URL.replace('explore','edit'), URL.replace(NOTE,'bad'), 'javascript:void(0)']:
             with self.subTest(link=bad):
                 self.assertIsNone(self.read(CARD.replace(URL,bad)))
+
+    def test_xhs_image_set_vue_projection(self):
+        at = '2026-06-03T08:05'
+        sched_ms = 1780445100000  # 2026-06-03T08:05+08:00
+        img_note_id = '123456789abcdef012345678'
+        vid_note_id = NOTE
+        dom = f'''<div id="app">{HEAD}
+          <div class="note-card" data-impression='{{"noteTarget":{{"value":{{"noteId":"{img_note_id}"}}}}}}'>
+            <div class="note-card__cover"><img class="content"></div>
+            <span class="note-card__tag">审核中</span>
+            <span class="note-card__title">合成笔记，图文版</span>
+            <div class="note-card__row--time"><span class="note-card__schedule">定时发布</span><span class="note-card__time">2026-06-03 08:05 </span></div>
+          </div>
+          <div class="note-card" data-impression='{{"noteTarget":{{"value":{{"noteId":"{vid_note_id}"}}}}}}'>
+            <div class="note-card__cover"><div class="play">▶</div><div class="play_time_wrap"><div class="play_time">01:28</div></div></div>
+            <span class="note-card__title">合成笔记，视频版</span>
+            <div class="note-card__row--time"><span class="note-card__schedule">定时发布</span><span class="note-card__time">2026-06-03 08:05</span></div>
+          </div></div>'''
+        self.page.set_content(dom)
+        def run_with_vue(img_note, content_type='image_set', title='合成笔记，图文版'):
+            return self.page.evaluate('''([url, imgNote, vidId, args]) => {
+              const cards = [...document.querySelectorAll('.note-card')]
+              const app = document.getElementById('app')
+              app.__vue_app__ = {
+                _container: {
+                  _vnode: {
+                    children: [
+                      { el: cards[0], component: { props: { note: imgNote } } },
+                      { el: cards[1], component: { props: { note: {
+                        id: vidId, display_title: '合成笔记，视频版',
+                        type: 'video', video_info: { duration: 88 }, images_list: [{ url: 'https://img.invalid/1' }],
+                        permission_code: 0, permission_msg: '', post_timing: true, schedule_post_time: imgNote.schedule_post_time,
+                      } } } },
+                    ],
+                  },
+                },
+              }
+              const root = app.__vue_app__._container._vnode
+              root.component = {subTree: {dynamicChildren: [...root.children].reverse()}}
+              root.children = [root.component.subTree, root]
+              const loc = new URL(url)
+              const projections = projectRows(loc)
+              if (JSON.stringify(projections).includes('img.invalid')) throw Error('Image URL escaped projection')
+              return read(loc, { ...args, projections })
+            }''', [XHS + '/new/note-manager', img_note, vid_note_id,
+                   {**ARGS, 'contentType': content_type, 'title': title, 'explain': True, 'lookupToday': True}])
+        good = dict(id=img_note_id, display_title='合成笔记，图文版', type='normal',
+                    images_list=[{'url': 'https://img.invalid/1'}] * 7, permission_code=0, permission_msg='',
+                    post_timing=True, schedule_post_time=sched_ms)
+        # A thumbnail alone is not type evidence.
+        self.assertIsNone(self.read(dom, head='', title=good['display_title'], contentType='image_set'))
+        self.assertEqual(run_with_vue(good),
+                         dict(status='booked', reviewing=True, account='合成账号', submittedAt='',
+                              scheduledAt=at, url='', platformWorkId=img_note_id))
+        # Wrong contentType must strictly reject in both directions
+        self.assertIn('作品类型缺失或与备稿不符', run_with_vue(good, content_type='video')['reason'])
+        self.assertIn('作品类型缺失或与备稿不符', run_with_vue(good, content_type='image_set', title='合成笔记，视频版')['reason'])
+        # Tampered or private / non-scheduled / empty-image Vue models must strictly reject
+        for bad_patch in [
+            dict(id='a' * 24),
+            dict(display_title='来自另一张卡片'),
+            dict(display_title=''),
+            dict(type='article'),
+            dict(permission_code=1),
+            dict(permission_msg='仅自己可见'),
+            dict(post_timing=False),
+            dict(schedule_post_time=sched_ms + 60000),
+            dict(images_list=[]),
+            dict(video_info={'duration': 15}),
+            dict(video_info={}),
+        ]:
+            with self.subTest(bad_patch=bad_patch):
+                res = run_with_vue({**good, **bad_patch})
+                self.assertNotIn('status', res or {})
+        for changed in [
+            dom.replace(img_note_id, 'a' * 24),
+            dom.replace('data-impression=', 'data-no-id=', 1),
+            dom.replace(good['display_title'], '', 1),
+            dom.replace(good['display_title'], '合成笔记，视频版', 1),
+            dom.replace('合成笔记，视频版', good['display_title'], 1),
+            dom.replace('"noteId":', '"noteType":"video","noteId":', 1),
+        ]:
+            with self.subTest(changed=changed):
+                self.page.set_content(changed)
+                self.assertNotIn('status', run_with_vue(good) or {})
+        # Same image note after release needs a verified public link or the explicit published pane.
+        published = dict(good, post_timing=False, schedule_post_time=0)
+        self.page.set_content('<div id="app">' + HEAD + CARD.replace(NOTE, img_note_id).replace(' data-content-type="video"', '')
+                              .replace('合成标题', good['display_title']) + '</div>')
+        self.assertEqual(run_with_vue(published), dict(status='published', account='合成账号',
+                         submittedAt='2026-06-02T08:05', scheduledAt='', url=URL.replace(NOTE, img_note_id), platformWorkId=img_note_id))
+        self.assertNotIn('status', run_with_vue(good) or {})
+        self.assertEqual(self.requests, [])
 
 
 if __name__ == '__main__':

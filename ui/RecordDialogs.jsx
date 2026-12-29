@@ -9,20 +9,22 @@ import { receiptAccountChoices } from './account-options.mjs'
 
 export function WorkDialog(props) {
   const { seriesNames } = useDesk()
+  const album = props.dialog?.platformId === 'stickers'
   const { error, busy, save } = useDialogSave(props)
   function submit(event) {
     event.preventDefault()
     const data = Object.fromEntries(new FormData(event.currentTarget))
     void save(async () => {
+      if (album) data.platform = 'stickers'
       const { id, catalog } = await props.request('/api/works', data)
       return { catalog, next: { type: 'detail', workId: id } }
     })
   }
   return <Modal id="new-work" titleId="work-title" setDialog={props.setDialog}>
     <form id="work-form" onSubmit={submit}>
-      <DialogHeader id="new-work" titleId="work-title" title="新建作品" closeLabel="关闭新建窗口" />
+      <DialogHeader id="new-work" titleId="work-title" title={album ? '新建专辑' : '新建作品'} closeLabel="关闭新建窗口" />
       <div className="dialog-body fields">
-        <label className="wide">作品名称<input name="title" required maxLength={150} /></label>
+        <label className="wide">{album ? '专辑名称' : '作品名称'}<input name="title" required maxLength={150} /></label>
         <label className="wide">系列<input name="series" required maxLength={60} list="series-list" /></label>
         <datalist id="series-list">{seriesNames().map(name => <option key={name} value={name} />)}</datalist>
         <FormError id="work-error" message={error} />
@@ -73,7 +75,7 @@ function PlanFields({ channel, platformId, accounts, task, addAccount, adding, b
     <label>{status === 'booked' ? '平台预约时间' : '计划时间'}（北京时间）<input type="datetime-local" name="scheduledAt" required={['planned','booked'].includes(status)} value={planned} onChange={event => setPlanned(event.target.value)} /></label>
     {canSyncPublication(platformId) && !task && !channel.verified && !channel.publicationSync && !channel.imageTaskId &&
       !live.has(original) && status !== 'skipped' && <PlanPhases key={status} channel={channel} status={status} />}
-    <label id="published-field" hidden={!live.has(status)}>实际发布时间（北京时间）<input type="datetime-local" name="publishedAt" value={actual} onChange={event => setActual(event.target.value)} /></label>
+    <label id="published-field" hidden={!live.has(status)}>{platformId === 'stickers' ? '实际上架时间' : '实际发布时间'}（北京时间）<input type="datetime-local" name="publishedAt" value={actual} onChange={event => setActual(event.target.value)} /></label>
     {future && choices.some(([id]) => id === 'booked') && <div className="wide">实际发布时间不能在未来。<button type="button" className="text-button" onClick={() => { setPlanned(actual); setStatus('booked'); setActual('') }}>改为登记预约</button></div>}
     <div className="wide plan-account">
       <label>平台账号<AccountSelect name="account" choices={accountChoices} value={selectedAccount} onValueChange={selectAccount} disabled={adding} /></label>

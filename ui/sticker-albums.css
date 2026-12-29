@@ -1,0 +1,104 @@
+.top-actions .album-link {
+  display: inline-flex; gap: 6px; align-items: center; justify-content: center;
+  min-height: 38px; padding: 0 13px; white-space: nowrap; color: var(--t1);
+}
+.top-actions .album-link[aria-current] { background: #dcf4eb; color: #11664f; }
+.album-library { display: grid; gap: 16px; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.album-library .page-head { margin: 0; }
+.album-library .panel { padding: 18px 20px; margin: 0; border-radius: 18px; }
+.album-summary, .album-grid-head, .album-card footer, .album-identity {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+}
+.album-summary { flex-wrap: wrap; }
+.album-summary .sticker-sync-control { flex-direction: row-reverse; }
+.album-library .btn:disabled { cursor: default; }
+.album-values { display: grid; grid-template-columns: 1fr 1fr; margin: 0; gap: 8px; }
+.album-values dt, .album-series, .album-artist, .album-dates, .album-grid-head span, .album-values small {
+  font-size: 12px; font-weight: 450; line-height: 1.45; letter-spacing: normal; color: var(--t2);
+}
+.album-values dd { margin: 3px 0 0; font-size: 19px; line-height: 1.25; font-weight: 600; letter-spacing: -.025em; }
+.album-values dd small { margin-left: 10px; white-space: nowrap; }
+.album-summary .album-values { grid-template-columns: repeat(3, minmax(100px, auto)); gap: 0; }
+.album-summary .album-values > div:not(:first-child) { padding-left: clamp(24px,4vw,68px); border-left: 1px solid var(--line); }
+.album-summary .album-values > div:not(:last-child) { padding-right: clamp(24px,4vw,68px); }
+.album-summary dd { font-size: 26px; }
+.album-grid-head { padding: 4px 2px 12px; }
+.album-grid-head h2 { font-size: 17px; }
+.album-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 365px),1fr)); gap: 14px; }
+.album-card { display: flex; flex-direction: column; gap: 14px; min-width: 0; overflow-wrap: anywhere; }
+.album-identity { align-items: flex-start; gap: 8px; }
+.album-identity .st-chip { flex: 0 0 auto; font-size: 12px; }
+.album-open {
+  display: flex; flex: 1; align-items: center; text-align: left; gap: 14px; min-width: 0;
+  padding: 0; border: 0; color: inherit; background: none; border-radius: 12px;
+}
+.album-art {
+  display: grid; place-items: center; width: 76px; height: 76px; flex: none; padding: 3px;
+  border-radius: 16px; background: #f6f7f8; object-fit: contain; font-size: 12px; color: var(--t2);
+}
+.album-open span { display: block; }
+.album-open strong { display: block; font-size: 17px; font-weight: 620; line-height: 1.35; margin: 3px 0; }
+.album-open:hover strong { color: var(--accent); }
+.album-card .album-values { padding: 12px 16px; background: #f6f7f9; border-radius: 12px; margin-top: auto; }
+.album-card .album-values > div + div { padding-left: 16px; border-left: 1px solid var(--line); }
+.album-card footer { flex-wrap: wrap; justify-content: flex-end; gap: 4px 14px; margin-block: -6px -8px; }
+.album-dates { margin-right: auto; }
+.album-dates span { display: block; }
+.album-card footer .text-button { min-height: 34px; display: inline-flex; align-items: center; }
+.album-card footer button[data-edit] { color: var(--t2); }
+.album-changes, .album-overview > .traffic-error, .album-overview > .work-sub { margin-top: 12px; }
+.album-changes summary { font-size: 13px; cursor: pointer; }
+.album-overview .album-traffic {
+  display: block; overflow: visible; max-width: none; padding: 12px 0 0; margin-top: 14px; border-top: 1px solid var(--line);
+}
+.album-traffic .traffic-status { padding-top: 0; }
+.album-traffic .traffic-report > :last-child, .album-traffic .traffic-report > .traffic-attention { margin-bottom: 0; }
+.album-traffic .traffic-report > .traffic-options:empty { display: none; }
+.album-traffic > details[open] > summary { margin-bottom: 14px; }
+.album-traffic .traffic-report > .traffic-status { padding-bottom: 10px; }
+.album-traffic .traffic-entry-details .traffic-status { padding: 10px 0; }
+@media (min-width: 1180px) and (max-height: 810px) {
+  .album-grid, .album-library { gap: 12px; }
+  .album-library .panel { padding: 14px 16px; }
+  .album-card { gap: 9px; }
+  .album-art { width: 64px; height: 64px; }
+  .album-card .album-values { padding: 8px 14px; }
+  .album-grid-head { padding-block: 0 10px; }
+  .album-overview .album-traffic { margin-top: 9px; padding-top: 9px; }
+}
+@media (max-width: 990px) {
+  .top-actions .album-link { width: 38px; padding: 0; }
+  .album-link span { display: none; }
+}
+@media (max-width: 760px) {
+  .top-actions .album-link { width: 44px; min-height: 44px; }
+  .album-grid, .album-library { gap: 12px; }
+  .album-library .panel { padding: 14px; border-radius: 16px; }
+  .album-library .page-head { gap: 6px; }
+  .album-library .page-head h1 { font-size: 20px; }
+  .album-library .page-head-actions { gap: 6px; }
+  .album-library .btn { padding-inline: 10px; min-height: 44px; }
+  .album-summary { gap: 6px; }
+  .album-changes { margin-top: 6px; }
+  .album-summary .album-values { width: 100%; grid-template-columns: 1.1fr 1fr 1fr; }
+  .album-summary .album-values > div:not(:first-child) { padding-left: 12px; }
+  .album-summary .album-values > div:not(:last-child) { padding-right: 6px; }
+  .album-summary dd { font-size: 20px; }
+  .album-summary dd small { margin-left: 5px; font-size: 11px; }
+  .album-summary .sticker-sync-control { justify-content: space-between; width: 100%; gap: 6px; }
+  .album-summary .sticker-sync-control span { font-size: 12px; }
+  .album-summary .sticker-sync-control .btn { font-size: 12px; }
+  .album-open { gap: 10px; }
+  .album-art { width: 60px; height: 60px; }
+  .album-identity .st-chip { max-width: 100px; white-space: normal; text-align: center; }
+  .album-card { gap: 12px; }
+  .album-card footer .text-button { min-height: 44px; }
+  .album-card footer { margin-block: -8px -10px; }
+  .album-traffic .traffic-report > .traffic-status { gap: 6px; }
+}
+@media (max-width: 385px) {
+  .album-summary dd small { display: block; margin: 2px 0 0; }
+  .album-overview .album-values > div:not(:first-child) { padding-left: 8px; }
+  .album-library .btn { padding-inline: 8px; font-size: 12px; }
+  .album-identity .st-chip { max-width: 86px; }
+}

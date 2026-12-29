@@ -1,17 +1,17 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
+import * as Tabs from '@radix-ui/react-tabs'
 import { Action, SelectControl } from './FormControls'
 import { basePlatform } from '../content-key.mjs'
 import { Logo, useDesk } from './shared'
 
 const strategies = [['smart', '智能采集'], ['full', '全量采集'], ['off', '关闭自动采集']]
-const endpoint = '/api/traffic-sync'
 const sweepPlatforms = ['bilibili', 'douyin', 'xhs', 'douyin__image_set', 'xhs__image_set']
 const statusNames = { idle: '就绪', queued: '排队中', running: '采集中', awaiting_login: '待登录', done: '已完成', partial: '部分完成', failed: '失败', skipped: '已跳过', cancelled: '已取消' }
 const modeNames = { works: '已发作品', account: '账号清单', followers: '账号粉丝' }
 const isActive = status => status === 'running' || status === 'awaiting_login'
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 
-function metricUnit(row, name) {
+export function metricUnit(row, name) {
   return row.units?.[name] ?? (name.includes('率') ? '%' : name.includes('时长') ? '秒' : '')
 }
 
@@ -22,18 +22,25 @@ export function metricText(row, name) {
   return typeof value === 'number' ? `${prefix}${number.format(value)}${metricUnit(row, name)}` : String(value)
 }
 
-export function metricChange(row, previous, name) {
-  const value = row.metrics[name], before = previous?.metrics[name]
-  if (!Number.isFinite(value) || !Number.isFinite(before) || row.approximateMetrics?.includes(name) || previous?.approximateMetrics?.includes(name)) return ''
+export function metricDelta(row, previous, name) {
+  const value = row.metrics?.[name], before = previous?.metrics?.[name]
+  if (!Number.isFinite(value) || !Number.isFinite(before) || row.approximateMetrics?.includes(name) || previous.approximateMetrics?.includes(name)) return null
   const unit = metricUnit(row, name), oldUnit = metricUnit(previous, name)
   // Imported counts can lack unit metadata. Explicitly different units cannot be compared.
-  if (oldUnit && unit && oldUnit !== unit) return ''
-  if (value === before) return '与上次持平'
+  if (oldUnit && unit && oldUnit !== unit) return null
+  const delta = value - before
   const suffix = unit || oldUnit
-  return `较上次 ${value > before ? '+' : '−'}${number.format(Math.abs(value - before))}${suffix === '%' ? ' 个百分点' : suffix}`
+  const text = delta === 0 ? '持平' : `${delta > 0 ? '+' : '−'}${number.format(Math.abs(delta))}${suffix === '%' ? ' 个百分点' : suffix}`
+  return { delta, text }
 }
 
-export function useTrafficSync(request, refresh) {
+export function metricChange(row, previous, name) {
+  const change = metricDelta(row, previous, name)
+  if (!change) return ''
+  return change.delta === 0 ? '与上次持平' : `较上次 ${change.text}`
+}
+
+export function useTrafficSync(request, refresh, endpoint = '/api/traffic-sync') {
   const [state, setState] = useState(null)
   const [pending, setPending] = useState(false)
   const [readError, setReadError] = useState('')
@@ -61,7 +68,7 @@ export function useTrafficSync(request, refresh) {
       if (version.current && ((finishedRound && finishedRound !== version.current.finishedRound) ||
           (['done', 'partial', 'failed', 'cancelled', 'awaiting_login'].includes(status) && version.current.revision !== revision))) void refresh?.({ quiet: true })
       version.current = { revision, finishedRound }
-      delay = isActive(status) || isActive(next.status) ? 2000 : 15000
+      delay = isActive(status) || isActive(next.status) || next.busyElsewhere ? 2000 : 15000
       return next
     } catch (error) {
       if (controller.signal.aborted) return
@@ -74,7 +81,7 @@ export function useTrafficSync(request, refresh) {
         timer.current = setTimeout(() => sync(), delay)
       }
     }
-  }, [request, refresh])
+  }, [request, refresh, endpoint])
 
   useEffect(() => {
     if (!request) return
@@ -114,37 +121,51 @@ function reasonText(reason) {
 }
 
 function AccountResults({ record, historical = false }) {
-  const { when } = useDesk()
+  const { when, platform } = useDesk()
+  const [open, setOpen] = useState(false)
   const items = record.items ?? []
-  return <details className="traffic-account">
-    <summary>{historical ? '上次完整列表 · ' : ''}{record.account} · {items.length} 件作品（未登记 {items.filter(item => !item.workId).length} 件）</summary>
-    <p className="work-sub">{record.complete ? '完整列表' : '部分列表'} · 采集于 {when(record.capturedAt)}</p>
-    {record.metrics && <p><InlineMetrics row={record} /></p>}
-    {items.length > 0 && <div className="table-wrap"><table><thead><tr><th>账号作品</th><th>登记状态</th><th>平台指标</th></tr></thead>
-      <tbody>{items.map((item, index) => <tr key={`${item.id || item.url || item.title}/${index}`}>
-        <td>{item.url ? <a className="asset-link" href={item.url} target="_blank" rel="noopener noreferrer">{item.title}</a> : item.title}
-          {item.publishedAt && <div className="work-sub">{when(item.publishedAt)}</div>}</td>
-        <td>{item.workId ? <button className="text-button" type="button" data-work={item.workId}>已登记</button> : '未登记'}</td>
-        <td>{Object.keys(item.metrics ?? {}).length ? <InlineMetrics row={item} /> : '—'}</td>
-      </tr>)}</tbody></table></div>}
+  return <details className="traffic-account capture-fold" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>
+      <Logo id={record.platform} small />
+      <span className="capture-account-title">
+        <strong>{platform(record.platform)?.name ?? record.platform} · </strong>
+        <span>{historical ? '上次完整列表 · ' : ''}{record.account}<span className="capture-count-separator"> · </span>
+          <span className="capture-account-count">{items.length} 件作品（未登记 {items.filter(item => !item.workId).length} 件）</span>
+        </span>
+      </span>
+      {record.complete === false && <span className="capture-warning">部分列表</span>}
+    </summary>
+    {open && <div className="capture-inventory">
+      <p className="work-sub">{record.complete ? '完整列表' : '部分列表'} · 采集于 {when(record.capturedAt)}</p>
+      {record.metrics && <p><InlineMetrics row={record} /></p>}
+      {items.length > 0 && <div className="table-wrap"><table><thead><tr><th>账号作品</th><th>登记状态</th><th>平台指标</th></tr></thead>
+        <tbody>{items.map((item, index) => <tr key={`${item.id || item.url || item.title}/${index}`}>
+          <td>{item.url ? <a className="asset-link" href={item.url} target="_blank" rel="noopener noreferrer">{item.title}</a> : item.title}
+            {item.publishedAt && <div className="work-sub">{when(item.publishedAt)}</div>}</td>
+          <td>{item.workId ? <Action data-work={item.workId}>已登记</Action> : '未登记'}</td>
+          <td>{Object.keys(item.metrics ?? {}).length ? <InlineMetrics row={item} /> : '—'}</td>
+        </tr>)}</tbody></table></div>}
+    </div>}
+  </details>
+}
+
+function AccountDays({ history }) {
+  const [open, setOpen] = useState(false)
+  return <details className="traffic-account capture-fold capture-days" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary><span>每日记录（{history.length}）</span></summary>
+    {open && <ul>{history.map(day => <li key={day.date}><time>{day.date}</time> · {day.workCount} 件作品 <InlineMetrics row={day} /></li>)}</ul>}
   </details>
 }
 
 function AccountHistory({ records }) {
-  const { platform } = useDesk()
-  const [open, setOpen] = useState(false)
-  return <details className="traffic-history traffic-options" onToggle={event => {
-    if (event.target === event.currentTarget) setOpen(event.currentTarget.open)
-  }}><summary>账号盘点记录（{records.length} 个账号）</summary>
-    {open && records.map(record => <div className="traffic-account-record" key={`${record.platform}/${record.account}`}>
-      <div className="traffic-account-identity"><Logo id={record.platform} small /><strong>{platform(record.platform)?.name ?? record.platform} · {record.account}</strong></div>
+  return <section className="capture-accounts">
+    <h3>账号盘点记录（{records.length} 个账号）</h3>
+    {records.map(record => <div className="traffic-account-record" key={`${record.platform}/${record.account}`}>
       <AccountResults record={record.partial ?? record} />
       {record.partial && <AccountResults record={record} historical />}
-      {record.history?.length > 0 && <details className="traffic-account"><summary>每日记录（{record.history.length}）</summary>
-        <ul>{record.history.map(day => <li key={day.date}><time>{day.date}</time> · {day.workCount} 件作品 <InlineMetrics row={day} /></li>)}</ul>
-      </details>}
+      {record.history?.length > 0 && <AccountDays history={record.history} />}
     </div>)}
-  </details>
+  </section>
 }
 
 function TaskDetail({ entry, eligible, visibleReason = '' }) {
@@ -178,7 +199,7 @@ function TaskDetail({ entry, eligible, visibleReason = '' }) {
 function TaskIdentity({ entry }) {
   const { platform } = useDesk()
   return <span className="traffic-entry-identity"><strong>{[platform(entry.platform)?.name ?? entry.platform, entry.account || entry.login?.account].filter(Boolean).join(' · ')}</strong>
-    <span>{modeNames[entry.mode] ?? entry.mode}</span></span>
+    <span>{entry.platform === 'stickers' ? `${entry.workIds?.length ?? 0} 套专辑` : modeNames[entry.mode] ?? entry.mode}</span></span>
 }
 
 function TaskMetrics({ entry }) {
@@ -208,29 +229,32 @@ function TaskResult({ entry, eligible }) {
   </details>
 }
 
-function TaskSummary({ entries, batchId, version, update, disabled, eligible = [] }) {
+function TaskSummary({ entries, batchId, version, update, disabled, eligible = [], batchDetail }) {
   const { platform } = useDesk()
   const issues = entries.filter(e => e.status === 'failed' || e.status === 'awaiting_login')
   const failed = issues.filter(e => e.status === 'failed' && e.canRetry !== false)
   const retry = taskId => update({ action: 'retry', batchId, version, taskId })
   if (!issues.length) return null
   return <section className="traffic-attention" aria-label="待处理采集">
-    <div className="traffic-section-heading"><h3>待处理 <span>{issues.length}</span></h3>
+    {issues.length > 1 && <div className="traffic-section-heading"><h3>待处理 <span>{issues.length}</span></h3>
       {failed.length > 1 && batchId && update && <button type="button" className="text-button" disabled={disabled}
         onClick={() => void retry()}>重试全部失败项（{failed.length}）</button>}
-    </div>
+    </div>}
     {issues.map(entry => {
       const waiting = entry.status === 'awaiting_login'
       const label = [platform(entry.platform)?.name ?? entry.platform, entry.account || entry.login?.account, modeNames[entry.mode]].filter(Boolean).join(' · ')
-      const reason = (!waiting && reasonText(entry.lastFailure)) || reasonText(entry.message)
+      const message = reasonText(entry.message)
+      const reason = waiting && message === '请在保留的页面登录，再继续此任务。' ? '' : (!waiting && reasonText(entry.lastFailure)) || message
       return <article className="traffic-issue" data-status={entry.status} key={entry.id}>
         <Logo id={entry.platform} small />
         <div className="traffic-issue-body">
           <TaskIdentity entry={entry} />
-          <p className="traffic-issue-reason"><span className="traffic-outcome" data-status={entry.status}>{statusNames[entry.status]}</span>{reason && ` · ${reason}`}</p>
-          {waiting && entry.login?.taskSpaceId && <p className="traffic-login-location">登录窗口 {entry.login.taskSpaceId} {entry.login.pageLabel}</p>}
+          <p className="traffic-issue-reason"><span className="traffic-outcome" data-status={entry.status}>{statusNames[entry.status]}</span>{reason && ` · ${reason}`}
+            {waiting && entry.login?.taskSpaceId && <span className="traffic-login-location">登录窗口 {entry.login.taskSpaceId} {entry.login.pageLabel}</span>}
+          </p>
           {entry.report && <TaskMetrics entry={entry} />}
-          <details className="traffic-entry-details"><summary>采集明细</summary><TaskDetail entry={entry} eligible={eligible} visibleReason={reason} /></details>
+          {entry.report?.followerError && <p className="traffic-follower-error">粉丝读取失败 · {reasonText(entry.report.followerError)}</p>}
+          <details className="traffic-entry-details"><summary>采集明细</summary>{batchDetail}<TaskDetail entry={entry} eligible={eligible} visibleReason={reason} /></details>
         </div>
         {update && <div className="traffic-issue-actions">
           {(waiting || (batchId && entry.canRetry !== false)) && <button type="button" className="btn btn-pill" disabled={disabled}
@@ -255,18 +279,50 @@ function ReportTotals({ entries }) {
   })
   if (!totals.length) return null
   return <dl className="traffic-report-totals">{totals.map(({ key, label, count, total, value }) => <div key={key}>
-    <dt>{count < total ? `已知${label}` : label}</dt><dd>{number.format(value)}</dd>
+    <dt aria-label={count < total ? `已知${label}` : undefined}>{label}</dt><dd>{number.format(value)}</dd>
     {count < total && <small>{count} / {total} 项有数值</small>}
   </div>)}</dl>
 }
 
+const endedStates = new Set(['done', 'partial', 'failed', 'skipped', 'cancelled'])
+
+function BatchProgress({ entries, successful }) {
+  const ended = entries.filter(entry => endedStates.has(entry.status)).length
+  const label = `已结束 ${ended} / ${entries.length} 项`
+  return <div className="traffic-progress">
+    <span>{label}<span>成功 {successful} 项</span></span>
+    <progress value={ended} max={entries.length} aria-label={label} />
+    {entries.length <= 32 && <div className="capture-segments" aria-hidden="true">
+      {entries.map(entry => <i key={entry.id} data-status={entry.status} />)}
+    </div>}
+  </div>
+}
+
+function BatchResults({ entries, eligible }) {
+  const [expanded, setExpanded] = useState(null)
+  const open = expanded ?? (entries.length <= 3)
+  const incomplete = entries.filter(entry => entry.report?.complete === false && entry.mode !== 'followers').length
+  const problems = entries.filter(entry => entry.report?.followerError)
+  return <details className="traffic-results traffic-options capture-fold" open={open} onToggle={event => {
+    if (event.target === event.currentTarget && event.currentTarget.open !== open) setExpanded(event.currentTarget.open)
+  }}>
+    <summary>
+      <span>采集结果 <b>{entries.length}</b></span>
+      <span className="capture-fold-meta">
+        {incomplete > 0 && <span className="capture-warning">部分列表 {incomplete} 项</span>}
+        {problems.length > 0 && <span className="capture-warning">粉丝读取失败 {problems.length} 项</span>}
+      </span>
+    </summary>
+    {open && entries.map(entry => <TaskResult key={entry.id} entry={entry} eligible={eligible} />)}
+  </details>
+}
+
 function BatchStatus({ batch, eligible, disabled, update, version, title, history = false }) {
-  const { when } = useDesk()
+  const { when, platform } = useDesk()
   const entries = batch.entries ?? []
   const platforms = new Set(entries.map(entry => basePlatform(entry.platform)))
   const counts = new Map()
   for (const entry of entries) counts.set(entry.status, (counts.get(entry.status) ?? 0) + 1)
-  const ended = entries.filter(entry => ['done', 'partial', 'failed', 'skipped', 'cancelled'].includes(entry.status)).length
   const successful = counts.get('done') ?? 0
   let headline = statusNames[batch.status] ?? batch.status
   if (['partial', 'failed', 'cancelled'].includes(batch.status)) {
@@ -279,38 +335,41 @@ function BatchStatus({ batch, eligible, disabled, update, version, title, histor
     headline = `${counts.get('awaiting_login')} 项待登录`
   }
   const heading = `${title ?? (batch.startup ? '启动采集' : batch.automatic ? '自动采集' : '手动采集')} · ${headline}`
-  const stages = entries.filter(entry => entry.status === 'running' || entry.status === 'queued')
+  const stages = entries.filter(entry => entry.status === 'running')
+  const queued = entries.filter(entry => entry.status === 'queued')
   const results = entries.filter(entry => entry.status === 'done' || entry.status === 'partial')
   const folded = entries.filter(entry => entry.status === 'skipped' || entry.status === 'cancelled')
   const other = entries.filter(entry => !['failed', 'awaiting_login', 'running', 'queued', 'done', 'partial', 'skipped', 'cancelled'].includes(entry.status))
+  const stamp = batch.startedAt && when(batch.startedAt).replace(/\.\d{3}$/, '')
+  const foldStatus = !history && !title && entries.length === 1 && entries[0].platform === 'stickers' &&
+    ['awaiting_login', 'failed'].includes(entries[0].status)
+  const status = <div className="traffic-status" role="status">
+    <div className="traffic-report-title">{!history && <strong>{heading}</strong>}
+      <span>{platforms.size} 个平台 · {entries.length} 项{stamp && <> · <time>{stamp}</time></>}</span>
+    </div>
+    {entries.length > 0 && <BatchProgress entries={entries} successful={successful} />}
+  </div>
   const Container = history ? 'details' : 'div'
-  return <Container className={history ? 'traffic-history traffic-options traffic-batch-history' : 'traffic-batch'}>
-    {history && <summary>{heading}</summary>}
+  return <Container className={history ? 'traffic-history traffic-options traffic-batch-history capture-fold' : 'traffic-batch'}>
+    {history && <summary><span>{heading}</span>{stamp && <time className="capture-fold-meta">{stamp.slice(5, 16)}</time>}</summary>}
     <div className="traffic-report">
-      <div className="traffic-status" role="status">
-        <div className="traffic-report-title">{!history && <strong>{heading}</strong>}
-          <span>{platforms.size} 个平台 · {entries.length} 项{batch.startedAt && <> · <time>{when(batch.startedAt).replace(/\.\d{3}$/, '')}</time></>}</span>
-        </div>
-        {entries.length > 0 && <div className="traffic-progress"><span>已结束 {ended} / {entries.length} 项 <span>成功 {successful} 项</span></span>
-          <progress value={ended} max={entries.length} aria-label={`已结束 ${ended} / ${entries.length} 项`} />
-        </div>}
-      </div>
-      <div className="traffic-options"><ReportTotals entries={entries} /></div>
-      {!history && entries.filter(e => e.status === 'running' || e.report?.followerError).map(e => <div key={e.id} className="capture-notice">
-        <Logo id={e.platform} small />{e.account} · {e.status === 'running' ? '采集中' : reasonText(e.report.followerError)}
-      </div>)}
-      <TaskSummary entries={entries} eligible={eligible} batchId={batch.id} version={version} update={update} disabled={disabled || batch.status === 'running'} />
-      {stages.length > 0 && <section className="traffic-stage traffic-options" aria-label="进行中的采集">
-        <div className="traffic-section-heading"><h3>进行中 <span>{stages.length}</span></h3></div>
+      {!foldStatus && status}
+      <TaskSummary entries={entries} batchDetail={foldStatus && status} eligible={eligible} batchId={batch.id} version={version} update={update} disabled={disabled || batch.status === 'running'} />
+      {stages.length > 0 && <section className="traffic-stage" aria-label="进行中的采集">
         {stages.map(entry => <TaskResult key={entry.id} entry={entry} eligible={eligible} />)}
       </section>}
-      {results.length > 0 && <section className="traffic-results traffic-options" aria-label="采集结果">
-        <div className="traffic-section-heading"><h3>采集结果 <span>{results.length}</span></h3></div>
-        {results.map(entry => <TaskResult key={entry.id} entry={entry} eligible={eligible} />)}
-      </section>}
-      {folded.length > 0 && <details className="traffic-folded traffic-options"><summary>{[
-        counts.has('skipped') && `已跳过 ${counts.get('skipped')} 项`, counts.has('cancelled') && `已取消 ${counts.get('cancelled')} 项`,
-      ].filter(Boolean).join(' · ')}</summary>
+      <div className="traffic-options"><ReportTotals entries={entries} /></div>
+      {queued.length > 0 && <details className="traffic-queued traffic-options capture-fold">
+        <summary><span>排队中 <b>{queued.length}</b></span></summary>
+        {queued.map(entry => <TaskResult key={entry.id} entry={entry} eligible={eligible} />)}
+      </details>}
+      {results.length > 0 && <BatchResults entries={results} eligible={eligible} />}
+      {folded.length > 0 && <details className="traffic-folded traffic-options capture-fold">
+        <summary><span>{[
+          counts.has('skipped') && `已跳过 ${counts.get('skipped')} 项`, counts.has('cancelled') && `已取消 ${counts.get('cancelled')} 项`,
+        ].filter(Boolean).join(' · ')}</span>
+          {folded.length === 1 && <span className="capture-fold-meta"><Logo id={folded[0].platform} small />{platform(folded[0].platform)?.name ?? folded[0].platform}</span>}
+        </summary>
         {folded.map(entry => <TaskResult key={entry.id} entry={entry} eligible={eligible} />)}
       </details>}
       {other.map(entry => <TaskResult key={entry.id} entry={entry} eligible={eligible} />)}
@@ -318,16 +377,18 @@ function BatchStatus({ batch, eligible, disabled, update, version, title, histor
   </Container>
 }
 
-function CaptureButton({ sync, compact = false, onCollection }) {
+function CaptureButton({ sync, compact = false, onCollection, onStarted }) {
   const { state, update, pending, readError } = sync
   const status = state?.batch?.status ?? state?.status
   const entries = state?.batch?.entries ?? []
-  const finished = entries.filter(e => !['queued', 'running', 'awaiting_login'].includes(e.status)).length
+  const finished = entries.filter(entry => endedStates.has(entry.status)).length
   if (compact && status === 'awaiting_login') return <a className="link-more" href="#analytics?collection=1" onClick={onCollection}>处理登录</a>
   const progress = entries.length ? ` ${finished}/${entries.length}` : '…'
-  return <Action className={compact ? 'text-button' : 'btn btn-primary'} disabled={!state || !!readError || pending || isActive(status)}
-    onClick={() => void update({ action: 'start', scope: 'all', mode: 'works' })}>
-    {status === 'running' ? `采集中${progress}` : status === 'awaiting_login' ? '待登录' : '立即全量采集'}
+  return <Action className={compact ? 'text-button' : 'btn btn-primary'} disabled={!state || !!readError || pending || isActive(status) || state.busyElsewhere}
+    onClick={async () => {
+      if (await update({ action: 'start', scope: 'all', mode: 'works' })) onStarted?.()
+    }}>
+    {status === 'running' ? `采集中${progress}` : '立即全量采集'}
   </Action>
 }
 
@@ -338,23 +399,46 @@ export function OverviewCapture({ sync, onCollection }) {
 
 function Cadence({ rows }) {
   const { platform, when } = useDesk()
-  function timing(at, days) {
-    return <td>{at && <time>{when(at).slice(0, 16)}</time>}
-      {days > 0 && <div className="work-sub">{days === 1 ? '每天' : `每 ${days} 天`}</div>}
-      {!at && !(days > 0) && '—'}</td>
+  function timing(at, days, shared = false) {
+    return <td colSpan={shared ? 2 : 1}>
+      {at && <time>{when(at).slice(0, 16)}</time>}
+      {days > 0 && <span className="work-sub">{days === 1 ? '每天' : `每 ${days} 天`}</span>}
+      {!at && !(days > 0) && '—'}
+    </td>
   }
-  return <div className="traffic-options table-wrap traffic-cadence">
+  return <div className="traffic-cadence">
     <table aria-label="智能采集计划（北京时间）"><thead><tr><th>账号</th><th>下次采集作品</th><th>下次采集粉丝</th></tr></thead>
-      <tbody>{rows.map(row => <tr key={`${row.platform}/${row.account}`}>
-        <td>{platform(row.platform)?.name ?? row.platform} · {row.account}
-          {row.needsLogin ? <div className="traffic-outcome" data-status="awaiting_login">待登录</div> : row.boosted && <div className="work-sub">已提频</div>}</td>
-        {timing(row.nextWorkAt, row.workDays)}{timing(row.nextFollowerAt, row.followerDays)}
-      </tr>)}</tbody>
+      <tbody>{rows.map(row => {
+        const sameTime = row.nextWorkAt && row.nextWorkAt === row.nextFollowerAt && row.workDays === row.followerDays
+        return <tr key={`${row.platform}/${row.account}`}>
+          <td><div className="cadence-account"><Logo id={row.platform} small />
+            <div><span>{platform(row.platform)?.name ?? row.platform}</span><span className="cadence-divider"> · </span>{row.account}
+              {row.needsLogin ? <span className="traffic-outcome" data-status="awaiting_login">待登录</span>
+                : row.boosted && <span className="cadence-boosted">已提频</span>}</div>
+          </div></td>
+          {timing(row.nextWorkAt, row.workDays, sameTime)}
+          {!sameTime && timing(row.nextFollowerAt, row.followerDays)}
+        </tr>
+      })}</tbody>
     </table>
   </div>
 }
 
-function CaptureForm({ disabled, update }) {
+function NextCapture({ rows }) {
+  const { when, parseTime } = useDesk()
+  let next = null, earliest = Infinity
+  for (const row of rows) {
+    for (const at of [row.nextWorkAt, row.nextFollowerAt]) {
+      const time = parseTime(at)
+      if (time < earliest) { earliest = time; next = at }
+    }
+  }
+  return <span className="capture-next">
+    {next && <>下次采集 <time>{when(next).slice(5, 16)}</time></>} 北京时间
+  </span>
+}
+
+function CaptureForm({ disabled, update, onStarted }) {
   const { platform } = useDesk()
   const [rows, setRows] = useState([])
   const nextKey = useRef(0)
@@ -366,9 +450,12 @@ function CaptureForm({ disabled, update }) {
   async function start() {
     const targets = [...new Map(accounts.map(row => [JSON.stringify([row.platform, row.account]), row])).values()]
     const result = await update({ action: 'start', scope: 'all', mode: 'account', ...(targets.length ? { accounts: targets } : {}) })
-    if (result && targets.length) setRows([])
+    if (result) {
+      if (targets.length) setRows([])
+      onStarted()
+    }
   }
-  return <details className="traffic-options"><summary>账号清单</summary>
+  return <section className="capture-form" aria-label="账号盘点">
     <div className="traffic-controls">
       <Action className="btn btn-pill" disabled={disabled || incomplete} onClick={start}>全平台采集账号清单</Action>
     </div>
@@ -385,38 +472,15 @@ function CaptureForm({ disabled, update }) {
         setRows(current => [...current, row])
       }}>添加首次盘点的账号</button>
     </div>
-  </details>
+  </section>
 }
 
-export default function TrafficSync({ request, refresh, sync: shared, collectionRef, initiallyOpen = false, drawer = false }) {
-  const [open, setOpen] = useState(drawer || initiallyOpen)
-  const panel = useRef(null)
-  React.useImperativeHandle(collectionRef, () => ({ open() {
-    setOpen(true)
-    panel.current?.scrollIntoView({ block: 'start' })
-  } }), [])
-  const local = useTrafficSync(shared ? null : request, refresh)
-  const sync = shared ?? local
-  const { state, pending, error, readError, update } = sync
+export function TrafficReport({ sync }) {
+  const { state, pending, readError, update } = sync
   const { batch, task, eligible = [], accounts = [], waitingBatch, waitingTask, lastAutomaticBatch } = state ?? {}
-  const strategy = state?.strategy ?? 'smart'
-  const disabled = !state || pending || !!readError
-  const busy = isActive(batch?.status) || isActive(state?.status)
+  const disabled = !state || pending || !!readError || state.busyElsewhere
   const legacy = task && !batch && { ...task, status: state.status, login: state.login, message: state.message }
-  return <section ref={panel} className="panel review-tools traffic-sync" data-expanded={open} aria-labelledby="traffic-heading">
-    <div className="traffic-heading"><h2 id="traffic-heading">账号与作品数据</h2>
-      <div className="capture-actions">
-        {!drawer && <Action aria-expanded={open} aria-controls="review-collection" onClick={() => setOpen(!open)}>{open ? '收起采集工具' : '展开采集工具'}</Action>}
-        <CaptureButton sync={sync} />
-      </div>
-    </div>
-    <div id="review-collection" className="traffic-options capture-settings">
-      <SelectControl label="采集策略" menuClassName={drawer ? 'analytics-collection-menu' : ''} choices={strategies} value={strategy} disabled={disabled}
-        onValueChange={strategy => void update({ action: 'settings', strategy })} />
-      {strategy === 'smart' && state?.cadence?.length > 0 && <span className="work-sub">北京时间</span>}
-    </div>
-    {strategy === 'smart' && state?.cadence?.length > 0 && <Cadence rows={state.cadence} />}
-    <CaptureForm disabled={disabled || busy} update={update} />
+  return <>
     {batch && <BatchStatus key={batch.id} batch={batch} eligible={eligible} version={state.version} disabled={disabled || state.status === 'running'} update={update} />}
     {!batch && <div className="traffic-status" role="status"><strong>{state ? statusNames[state.status] ?? state.status : '读取状态中…'}</strong>
       {task ? <span>{modeNames[task.mode]} · {task.account}</span> : <span>{new Set(eligible.map(row => row.workId)).size} 件已发作品 · {accounts.length} 个已盘点账号</span>}
@@ -428,8 +492,75 @@ export default function TrafficSync({ request, refresh, sync: shared, collection
     </div>}
     {waitingBatch ? <BatchStatus batch={waitingBatch} eligible={eligible} title="暂存的手动采集" /> : waitingTask &&
       <div className="traffic-report"><strong>暂存的手动采集</strong><TaskSummary entries={[waitingTask]} eligible={eligible} /></div>}
-    {lastAutomaticBatch && lastAutomaticBatch.id !== batch?.id && <BatchStatus batch={lastAutomaticBatch} eligible={eligible} title="上次自动采集" history />}
-    {accounts.length > 0 && <AccountHistory records={accounts} />}
-    {error && <p role="alert" className="traffic-error">{error} {readError && <button type="button" className="text-button" onClick={() => void update()}>重读状态</button>}</p>}
-  </section>
+    {lastAutomaticBatch && lastAutomaticBatch.id !== batch?.id &&
+      <BatchStatus key={lastAutomaticBatch.id} batch={lastAutomaticBatch} eligible={eligible} title="上次自动采集" history />}
+  </>
+}
+
+export default function TrafficSync({ request, refresh, sync: shared, collectionRef, initiallyOpen = false, drawer = false, header }) {
+  const [open, setOpen] = useState(drawer || initiallyOpen)
+  const [section, setSection] = useState('progress')
+  const panel = useRef(null)
+  const body = useRef(null)
+  const progressTab = useRef(null)
+  React.useImperativeHandle(collectionRef, () => ({ open() {
+    setOpen(true)
+    panel.current?.scrollIntoView({ block: 'start' })
+  } }), [])
+  const local = useTrafficSync(shared ? null : request, refresh)
+  const sync = shared ?? local
+  const { state, pending, error, readError, update } = sync
+  const { batch, accounts = [] } = state ?? {}
+  const strategy = state?.strategy ?? 'smart'
+  const disabled = !state || pending || !!readError
+  const busy = state?.busyElsewhere || isActive(batch?.status) || isActive(state?.status)
+  const plan = strategy === 'smart' && state?.cadence?.length ? state.cadence : null
+  const view = !open || (section === 'plan' && !plan) ? 'progress' : section
+  useEffect(() => {
+    if (section !== view) setSection(view)
+    if (body.current) body.current.scrollTop = 0
+  }, [view, section])
+  function showProgress() {
+    setSection('progress')
+    progressTab.current?.focus({ preventScroll: true })
+    if (body.current) body.current.scrollTop = 0
+  }
+  return <Tabs.Root asChild value={view} onValueChange={setSection}>
+    <section ref={panel} className="panel review-tools traffic-sync" data-expanded={open} aria-labelledby="traffic-heading">
+      <div className="capture-toolbar">
+        <div className="traffic-heading">
+          {header ?? <h2>账号与作品数据</h2>}
+          <div className="capture-actions">
+            {!drawer && <Action aria-expanded={open} aria-controls="review-collection" onClick={() => setOpen(!open)}>{open ? '收起采集工具' : '展开采集工具'}</Action>}
+            <SelectControl label="采集策略" className="traffic-options" menuClassName={drawer ? 'analytics-collection-menu' : ''} choices={strategies} value={strategy} disabled={disabled}
+              onValueChange={strategy => void update({ action: 'settings', strategy })} />
+            <CaptureButton sync={sync} onStarted={showProgress} />
+          </div>
+        </div>
+        <div className="capture-navigation traffic-options">
+          <Tabs.List className="capture-tabs" id="traffic-heading" aria-label="采集视图">
+            <Tabs.Trigger ref={progressTab} value="progress">采集进度</Tabs.Trigger>
+            {plan && <Tabs.Trigger value="plan">采集计划</Tabs.Trigger>}
+            <Tabs.Trigger value="accounts">账号清单</Tabs.Trigger>
+          </Tabs.List>
+          {plan && <NextCapture rows={plan} />}
+        </div>
+        {error && <p role="alert" className="traffic-error">{error} {readError && <Action onClick={() => void update()}>重读状态</Action>}</p>}
+      </div>
+      <div className="capture-body" id="review-collection">
+        <Tabs.Content value="progress" forceMount hidden={view !== 'progress'}>
+          {state?.busyElsewhere && <p className="work-sub" role="status">微信表情正在采集</p>}
+          <TrafficReport sync={sync} />
+        </Tabs.Content>
+        {plan && <Tabs.Content value="plan">
+          <div className="cadence-heading"><strong>{plan.length} 个账号</strong><span>北京时间</span></div>
+          <Cadence rows={plan} />
+        </Tabs.Content>}
+        <Tabs.Content value="accounts" forceMount hidden={view !== 'accounts'}>
+          <CaptureForm disabled={disabled || busy} update={update} onStarted={showProgress} />
+          {accounts.length > 0 && <AccountHistory records={accounts} />}
+        </Tabs.Content>
+      </div>
+    </section>
+  </Tabs.Root>
 }

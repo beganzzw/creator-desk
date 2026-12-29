@@ -51,6 +51,46 @@ export function managerRows() {
       }
     }))
   }
+  if (location.origin === 'https://creator.xiaohongshu.com' && /^\/new\/note-manager\/?$/.test(location.pathname)) {
+    const app = document.querySelector('#app')?.__vue_app__
+    const rootVnode = app?._container?._vnode || app?._instance?.subTree
+    if (!rootVnode) return null
+    const cards = [...document.querySelectorAll('.note-card')]
+    if (!cards.length) return null
+    // data-impression can contain only noteId. Bind each Vue note to its own card element.
+    const notes = new Map(cards.map(card => [card, null]))
+    const seen = new WeakSet()
+    const walk = (vnode, depth = 0) => {
+      if (!vnode || typeof vnode !== 'object' || depth > 80 || seen.has(vnode)) return
+      seen.add(vnode)
+      const note = notes.has(vnode.el) && vnode.component?.props?.note
+      if (note && typeof note === 'object') {
+        const previous = notes.get(vnode.el)
+        notes.set(vnode.el, previous === null || previous === note ? note : false)
+      }
+      if (vnode.component?.subTree) walk(vnode.component.subTree, depth + 1)
+      if (Array.isArray(vnode.children)) for (const child of vnode.children) walk(child, depth + 1)
+      if (Array.isArray(vnode.dynamicChildren)) for (const child of vnode.dynamicChildren) walk(child, depth + 1)
+    }
+    walk(rootVnode)
+    return cards.map(card => {
+      const n = notes.get(card)
+      if (n === null) return null
+      if (!n || typeof n.id !== 'string' || !/^[a-f\d]{24}$/i.test(n.id)) return {blocked:true}
+      const imageSet = n.type === 'normal' && n.video_info == null && Array.isArray(n.images_list) && n.images_list.length > 0
+      const permMsg = typeof n.permission_msg === 'string' ? n.permission_msg.trim() : ''
+      const blocked = (n.permission_code != null && n.permission_code !== 0) || /仅自己|私密|不可见|删除|撤回|下架|违规/.test(permMsg)
+      const scheduledMs = Number.isSafeInteger(n.schedule_post_time) && n.schedule_post_time > 0 ? n.schedule_post_time : null
+      return {
+        id: n.id,
+        type: imageSet ? 'image_set' : n.type === 'video' ? 'video' : '',
+        title: typeof n.display_title === 'string' ? n.display_title.trim() : '',
+        blocked,
+        noSchedule: n.post_timing === false,
+        scheduledMs,
+      }
+    })
+  }
   if (location.origin !== 'https://cp.kuaishou.com' || !/^\/article\/manage\/video\/?$/.test(location.pathname)) return null
   return [...document.querySelectorAll('.video-item')].map(card => {
     const v = card.__vue__?.videoInfo ?? card.__vue__?.$props?.videoInfo
@@ -196,7 +236,7 @@ export function readPlatformResult({ origin, platform, contentType, title, body 
   const wxClass = contentType === 'article' ? '.weui-desktop-mass-appmsg:not(.weui-desktop-mass-img,.weui-desktop-mass-video)' :
     contentType === 'image_set' ? '.weui-desktop-mass-img:not(.weui-desktop-mass-video)' : '.weui-desktop-mass-video:not(.weui-desktop-mass-img)'
   const models = new Map()
-  if (['kuaishou','douyin','channels'].includes(platform) && Array.isArray(projections)) {
+  if (['kuaishou','douyin','channels','xhs'].includes(platform) && Array.isArray(projections)) {
     const items = roots.flatMap(root => [...root.querySelectorAll(cards)])
     if (items.length !== projections.length && projections.some(Boolean)) return reject(`${labelName}作品列表已变化。`)
     items.forEach((item,i) => models.set(item,projections[i]))
@@ -214,7 +254,7 @@ export function readPlatformResult({ origin, platform, contentType, title, body 
     const model = models.get(row)
     // 抖音管理卡片展示完整描述；短标题取自同卡原生字段，不做前缀匹配。
     if (dyManager && model?.description && model.title && values.length === 1 && normSpace(values[0]) === normSpace(model.description)) return [model.title]
-    if (model?.title) values.push(model.title)
+    if (model?.title && platform !== 'xhs') values.push(model.title)
     for (const cell of columns(row,titleColumn)) {
       values.push(text(shown(cell,titles)[0] || shown(cell,'a[href]')[0] || cell))
     }
@@ -416,8 +456,10 @@ export function readPlatformResult({ origin, platform, contentType, title, body 
       if (type != null) types.push(type === 'normal' ? 'image_set' : type)
     } catch { return null }
   }
+  // The list can re-render between MAIN and the isolated reader, even without a length change.
+  if (platform === 'xhs' && model && (model.title !== title.trim() || !ids.includes(model.id))) return reject('小红书笔记与卡片不一致，请刷新笔记管理。')
   if (model?.id != null) ids.push(typeof model.id === 'string' || Number.isSafeInteger(model.id) ? String(model.id) : '')
-  if (model?.type) types.push(model.type)
+  if (model?.type || (platform === 'xhs' && model)) types.push(model.type)
   if (shown(row, 'video,.weui-desktop-mass-video').length) types.push('video')
   const kinds = new Map([['视频','video'],['视频笔记','video'],['图文','image_set'],['图片','image_set'],['图文笔记','image_set'],['文章','article'],['长文','article'],['专栏','article']])
   if (unique(types.map(v => kinds.get(v) ?? v)) !== contentType) return reject(`${labelName}作品类型缺失或与备稿不符。`)
@@ -572,6 +614,7 @@ export function readPlatformResult({ origin, platform, contentType, title, body 
   if (!independent && status === 'queued' && states.some(v => /^(审核中|正在审核|待审核)$/.test(v))) phases.reviewStatus = 'reviewing'
   if (!status || status === 'published' && phases.reviewStatus === 'reviewing' || status === 'queued' && phases.reviewStatus === 'approved') return reject(phaseError)
   if (model?.noSchedule && status === 'booked' || model?.noReview && phases.reviewStatus === 'reviewing') return reject(phaseError)
+  if (nativeCard && model?.scheduledMs > now && status !== 'booked') return reject(phaseError)
   if (scheduledAt && status !== 'booked') return reject(`${labelName}未确认计划中的预约。`)
   if (status === 'booked' && !scheduledAt && !nativeTimes.size && !independent) return reject(`${labelName}未确认预约时间。`)
   if (/未发布|未发表|待发布(?!（定时）)|预约中|发布中|提交中|定时待确认/.test(otherText)) return reject(phaseError)
@@ -588,6 +631,7 @@ export function readPlatformResult({ origin, platform, contentType, title, body 
   if (booked) {
     if (submitted.length && (!independent || submitted.some(v => !(stamp(v)?.ms <= now)))) return reject(`${labelName}提交时间无法核实。`)
     if ((scheduledAt && scheduledAt !== submittedAt) || parsed.some(t => t.ms <= now || t.ms % 60000)) return reject(`${labelName}预约时间已过、不精确到分钟或与计划不符。`)
+    if (platform === 'xhs' && Number.isSafeInteger(model?.scheduledMs) && parsed.some(t => t.ms !== model.scheduledMs)) return reject('小红书预约时间与卡片数据不一致。')
     scheduledAt = submittedAt
   } else {
     const rangeError = `${labelName}提交或发布时间不在本次操作范围内。`

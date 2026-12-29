@@ -1,6 +1,7 @@
 """Run against an isolated Next frontend with DESK_TEST_URL and Python Playwright."""
 import os
 import unittest
+from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -11,6 +12,8 @@ LONG_SERIES = ':' + '长系列' * 50
 class FilterBrowser(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if urlsplit(os.environ['DESK_TEST_URL']).port == 8789:
+            raise ValueError('DESK_TEST_URL must use an isolated frontend, not port 8789')
         cls.driver = sync_playwright().start()
         cls.browser = cls.driver.chromium.launch(channel=os.environ.get('CHROME_CHANNEL', 'chrome'))
 
@@ -25,13 +28,15 @@ class FilterBrowser(unittest.TestCase):
         self.page = context.new_page()
         self.works = [
             dict(id='one', title='作品甲', series=LONG_SERIES, channels={'xhs': {'status': 'prepared'}}),
-            dict(id='two', title='作品乙', series='乙系列', channels={'xhs': {'status': 'published'}, 'stickers': {'status': 'prepared'}}),
+            dict(id='two', title='作品乙', series='乙系列', channels={'xhs': {'status': 'published'}, 'douyin': {'status': 'prepared'}}),
         ]
+        self.platforms = [dict(id='xhs', name='小红书'), dict(id='douyin', name='抖音'), dict(id='stickers', name='微信表情')]
+
         def api(route):
             if '/api/creative-sessions?' in route.request.url:
                 return route.fulfill(json={'preferences':{}, 'revision':0, 'items':[]})
             catalog = {'works': self.works, 'snapshots': [], 'states': {'prepared': '已备稿', 'published': '已发布'},
-                       'platforms': [{'id': 'xhs', 'name': '小红书'}, {'id': 'stickers', 'name': '微信表情'}]}
+                       'platforms': self.platforms}
             route.fulfill(json={'catalog': catalog, 'agent/handoff-bots': {'bots': []}, 'agent/handoffs': {'handoffs': []}, 'sticker-sync': {'status': 'idle'}}.get(route.request.url.split('/api/')[-1], {}))
         context.route('**/api/**', api)
 
@@ -113,7 +118,7 @@ class FilterBrowser(unittest.TestCase):
 
     def test_distribution_archives_only_when_all_platforms_are_live(self):
         self.works.append(dict(id='three', title='全部已发布', series='乙系列', channels={
-            'xhs': {'status': 'published'}, 'stickers': {'status': 'listed'},
+            'xhs': {'status': 'published'}, 'douyin': {'status': 'published'},
         }))
         self.works.append(dict(id='four', title='尚未登记', series='乙系列', channels={}))
         self.visit('distribution')
@@ -131,7 +136,7 @@ class FilterBrowser(unittest.TestCase):
         self.page.get_by_role('button', name='清空筛选').click()
         expect(rows).to_have_count(1)
         self.page.get_by_role('button', name='进行中 (3)', exact=True).click()
-        self.works[1]['channels']['stickers']['status'] = 'listed'
+        self.works[1]['channels']['douyin']['status'] = 'published'
         self.page.get_by_role('button', name='同步作品').click()
         expect(rows).to_have_count(2)
         self.page.get_by_role('button', name='已归档 (2)', exact=True).click()
@@ -160,7 +165,7 @@ class FilterBrowser(unittest.TestCase):
                                            viewport=dict(width=390, height=844))
         self.addCleanup(context.close)
         catalog = dict(works=self.works, snapshots=[], states={'prepared': '已备稿', 'published': '已发布'},
-                       platforms=[dict(id='xhs', name='小红书'), dict(id='stickers', name='微信表情')])
+                       platforms=self.platforms)
         context.route('**/api/**', lambda route: route.fulfill(json={'catalog': catalog}.get(
             route.request.url.split('/api/')[-1], {})))
         page = context.new_page()
@@ -226,7 +231,7 @@ class FilterBrowser(unittest.TestCase):
         self.page.get_by_role('button', name='同步作品').focus()
         self.assertEqual(self.page.evaluate(refresh_on_focus), reads + 1)
 
-    def test_review_ranges_remember_their_own_empty_value(self):
+    def test_review_range_survives_view_and_platform_changes(self):
         self.visit('analytics')
         performance = self.page.get_by_role('button', name='作品表现', exact=True)
         performance.click()
@@ -239,15 +244,12 @@ class FilterBrowser(unittest.TestCase):
         performance.click()
         expect(self.page).to_have_url(os.environ['DESK_TEST_URL'] + '/#analytics?view=performance')
         expect(recent).to_contain_text('全部时间')
-        self.page.locator('[data-review-plat="stickers"]').click()
-        sticker = self.trigger('按发布时间筛选', 'stickerRange')
-        expect(sticker).to_contain_text('全部时间')
-        self.choose(sticker, '上架未满 7 天')
-        self.page.locator('[data-review-plat=""]').click()
+        expect(self.page.locator('[data-review-plat="stickers"], [data-filter="stickerRange"]')).to_have_count(0)
+        self.page.locator('[data-review-plat="xhs"]').click()
         expect(recent).to_contain_text('全部时间')
         self.choose(recent, '发布未满 7 天')
-        self.page.locator('[data-review-plat="stickers"]').click()
-        expect(sticker).to_contain_text('上架未满 7 天')
+        self.page.locator('[data-review-plat=""]').click()
+        expect(recent).to_contain_text('发布未满 7 天')
 
 
 if __name__ == '__main__':

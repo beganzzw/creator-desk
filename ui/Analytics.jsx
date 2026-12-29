@@ -49,8 +49,9 @@ export function Analytics({ filter = {}, setFilter, request, refresh }) {
     {view === 'compare' && <ArchiveWorks compare filter={filter} setFilter={setFilter} />}
     {open && <Modal id="analytics-collection" titleId="analytics-collection-title" aria-describedby={undefined} setDialog={close}
       onCloseAutoFocus={event => { event.preventDefault(); trigger.current?.focus() }}>
-      <DialogHeader id="analytics-collection" titleId="analytics-collection-title" title="采集工具" closeLabel="关闭采集工具" />
-      <TrafficSync sync={sync} drawer />
+      <TrafficSync sync={sync} drawer header={
+        <DialogHeader id="analytics-collection" titleId="analytics-collection-title" title="采集工具" closeLabel="关闭采集工具" />
+      } />
     </Modal>}
   </>
 }

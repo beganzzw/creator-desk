@@ -22,7 +22,12 @@ async function editorCommand(id, action, data) {
     const store = globalThis.deskTransfer ??= new Map()
     if (action === 'inspect') {
       const info = await editor.inspect(data)
-      if (!info?.ok || (data.scheduleOnly && data.contentType !== 'video' ? globalThis.deskPreparedKey !== data.materialKey : info.empty === false)) throw Error('当前编辑器已有内容，未重复上传。')
+      if (data.scheduleOnly && data.contentType !== 'video') {
+        if (!info?.ok || globalThis.deskPreparedKey !== data.materialKey ||
+            (data.channelId === 'wechat__image_set' && info.imageCount !== data.images.length)) {
+          throw Error('当前页面未确认本次填写，未设置定时，未重复上传。')
+        }
+      } else if (!info?.ok || info.empty === false) throw Error('当前编辑器已有内容，未重复上传。')
       store.set(id, { controller: new AbortController(), files: [], parts: [], draft: data })
       return { ok: true }
     }
@@ -45,7 +50,9 @@ async function editorCommand(id, action, data) {
       if (!result?.ok || result.scheduledAt !== draft.scheduledAt) throw Error('平台定时时间未确认。')
     }
     return { ok: true }
-  } catch (error) { return { error: error.message } }
+  } catch (error) {
+    return { error: error.message, beforePhotoUpload: action === 'prepare' && globalThis.deskWrittenEditor?.photoStarted === false }
+  }
 }
 
 function encode(bytes) {
@@ -55,13 +62,70 @@ function encode(bytes) {
   return btoa(raw)
 }
 
+const attemptKey = task => `publish-attempt:${JSON.stringify([task.workId,task.platform])}`
+
 // All side panels in this Chrome session share the same attempt, even after changing the time.
 export async function reserveEditor(task, tabId) {
-  const key = `publish-attempt:${JSON.stringify([task.workId,task.platform])}`
+  const key = attemptKey(task)
   await navigator.locks.request(key, async () => {
     const previous = (await chrome.storage.session.get(key))[key]
     if (previous != null) throw Error('本次浏览器会话已开始填写，请核对原页和草稿，未重复上传。')
     await chrome.storage.session.set({ [key]: tabId })
+  })
+}
+
+// Only inspect the recorded tab. A full navigation back to the WeChat home page
+// ends its editor. A URL change within the same document does not.
+export async function photoEditorGone(task, site, tabId = task.tabId, previous) {
+  let tab
+  try {
+    tab = await chrome.tabs.get(tabId)
+  } catch (error) {
+    if (/^No tab with id:/i.test(error.message)) return true
+    throw error
+  }
+  if (!tab.url || tab.pendingUrl || tab.discarded || tab.status !== 'complete' || tab.windowId !== task.windowId) return false
+  const url = new URL(tab.url)
+  if (url.origin !== site.origin || url.pathname !== '/cgi-bin/home') return false
+  const key = attemptKey(task)
+  const owner = previous ?? (await chrome.storage.session.get(key))[key]
+  if (owner?.tabId !== tabId || !owner.documentId) return false
+  const [page] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: origin => location.origin === origin && location.pathname === '/cgi-bin/home' &&
+      !document.querySelector('.image-selector,.share-text__input'),
+    args: [site.origin],
+  })
+  return Boolean(page?.result && page.documentId && page.documentId !== owner.documentId)
+}
+
+// A new WeChat photo document may replace a closed editor or a blank reload.
+// Keep the owner across panel closures, time changes and ambiguous failures.
+async function prepareWechatPhoto(task, site, tabId, documentId, signal, prepare) {
+  const key = attemptKey(task)
+  await navigator.locks.request(key, { ifAvailable: true }, async lock => {
+    if (!lock) throw Error('这件公众号图文正在填写，未重复上传。')
+    const previous = (await chrome.storage.session.get(key))[key]
+    if (previous != null) {
+      const previousTab = previous.tabId ?? previous // Older extensions stored only the tab ID.
+      if (previousTab !== tabId && !await photoEditorGone(task, site, previousTab, previous)) {
+        throw Error('这件图文的原编辑页仍打开，未重复上传。请先核对并关闭原页。')
+      }
+      if (previous.documentId === documentId) throw Error('本页已尝试上传原图，未重复上传。请核对草稿后新建空白贴图。')
+    }
+    signal.throwIfAborted()
+    await chrome.storage.session.set({ [key]: { tabId, documentId } })
+    let requested = false
+    try {
+      if (await activeEditor(task, site) !== tabId) throw Error('编辑页已切换。')
+      signal.throwIfAborted()
+      requested = true
+      await prepare()
+    } catch (error) {
+      // After dispatch only this exact document can confirm that no file was handed off.
+      if (!requested || error.beforePhotoUpload) await chrome.storage.session.remove(key)
+      throw error
+    }
   })
 }
 
@@ -73,7 +137,9 @@ export async function runEditor(task, details, tabId, signal, progress, schedule
   const invoke = async (action, data = null) => {
     if (action !== 'close') signal.throwIfAborted()
     const [response] = await chrome.scripting.executeScript({ target, func:editorCommand, args:[id, action, data] })
-    if (!response?.result?.ok) throw Error(response?.result?.error || '编辑器未返回有效结果。')
+    if (!response?.result?.ok) throw Object.assign(Error(response?.result?.error || '编辑器未返回有效结果。'), {
+      beforePhotoUpload: response?.result?.beforePhotoUpload === true,
+    })
   }
   const close = () => invoke('close').catch(() => {})
   const { contentType, channelId, scheduledAt, materials, images } = details
@@ -97,14 +163,20 @@ export async function runEditor(task, details, tabId, signal, progress, schedule
       progress('填写并核对编辑内容')
       if (await activeEditor(task, editorSite(details)) !== tabId) throw Error('编辑页已切换。')
       signal.throwIfAborted()
-      await reserveEditor(task, tabId)
       const report = (message, sender) => {
         if (message?.type === 'editorProgress' && message.id === id && sender.tab?.id === tabId &&
             sender.documentId === frame.documentId && !signal.aborted && Number.isInteger(message.count) &&
             message.count > 0 && message.count <= images.length) onImage?.(message.count)
       }
       chrome.runtime.onMessage.addListener(report)
-      try { await invoke('prepare') } finally { chrome.runtime.onMessage.removeListener(report) }
+      try {
+        if (task.platform === 'wechat__image_set' && channelId === task.platform && contentType === 'image_set' && details.platform.id === 'wechat') {
+          await prepareWechatPhoto(task, editorSite(details), tabId, frame.documentId, signal, () => invoke('prepare'))
+        } else {
+          await reserveEditor(task, tabId)
+          await invoke('prepare')
+        }
+      } finally { chrome.runtime.onMessage.removeListener(report) }
     }
     if (scheduledAt) {
       progress('核对平台定时')

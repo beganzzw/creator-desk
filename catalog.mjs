@@ -185,7 +185,10 @@ export function loadCatalog(overrides, manualWorks = [], applyStickerSources) {
 
   scanDeliveryFolders({ root, directories, read, link, save, platforms }, dedicated)
   scanContentFolders({ root, directories, link, save, works }, dedicated)
-  for (const work of manualWorks) save(work)
+  for (const work of manualWorks) {
+    // A manually added album stays in the album library even if its plan is cleared.
+    save(work.id.startsWith('local-stickers-') ? { ...work, channels: { stickers: { status: 'pending' } } } : work)
+  }
   applyStickerSources?.(works, overrides)
   for (const plan of overrides) {
     const platform = byId.get(plan.platform)

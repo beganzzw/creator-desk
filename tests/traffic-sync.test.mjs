@@ -13,6 +13,22 @@ const startTime = Date.parse('2026-06-01T08:00:00+08:00')
 function work(id, platform, extra = {}) {
   return { id, title: id, channels: { [platform]: { status: 'published', account: 'fixture', publishedAt: '2026-06-01 08:00', ...extra } } }
 }
+function album(id, extra = {}) {
+  return work(id, 'stickers', { status: 'listed', ...extra })
+}
+function albumRow(title, downloads = 56) {
+  return { title, metrics: { 累计下载: downloads, 累计发送: 0 } }
+}
+const allWorks = { action: 'start', scope: 'all', mode: 'works' }
+function assertMediaOnly(state) {
+  for (const field of ['eligible', 'cadence', 'schedule', 'accounts']) {
+    assert.ok(!state[field].some(item => item.platform === 'stickers'), field)
+  }
+  for (const field of ['task', 'waitingTask', 'login']) assert.notEqual(state[field]?.platform, 'stickers', field)
+  for (const field of ['batch', 'waitingBatch', 'lastAutomaticBatch']) {
+    for (const entry of state[field]?.entries ?? []) assert.notEqual(entry.platform, 'stickers', field)
+  }
+}
 function row(id, title, extra = {}) {
   return { id, title, metrics: { 观看数: 12, 收藏数: null }, units: { 观看数: '次', 收藏数: '次' }, ...extra }
 }
@@ -24,8 +40,9 @@ function fixture(t, works, savedState, options = {}) {
   let time = startTime
   function connect(allowStartup = options.allowStartup) {
     const db = new DatabaseSync(join(dir, 'test.sqlite'))
-    const service = createTrafficSync({ db, allowStartup, now: () => time, catalog: () => ({ data }), accountBinding: options.accountBinding, probe(job) {
-      if (job.mode === 'followers') {
+    const service = createTrafficSync({ db, allowStartup, now: () => time, catalog: () => ({ data }), accountBinding: options.accountBinding,
+      registry: options.registry, refreshComments: options.refreshComments, probe(job) {
+      if (job.mode === 'followers' && !options.holdFollowers) {
         supplementalJobs.push(job)
         return Promise.resolve({ status: 'ok', platform: job.platform, account: job.account, rows: [], complete: true,
           follower: { account: job.account, total: 0, capturedAt: new Date(time).toISOString(), source: 'fixture account dashboard' } })
@@ -262,6 +279,7 @@ test('persisted legacy tasks never acquire a newly available binding on resume, 
   f.advance(1)
   const restarted = f.connect()
   restarted.start()
+  assert.deepEqual([f.jobs.at(-1).taskSpaceId, f.jobs.at(-1).pageLabel], [42,'p1'])
   assert.equal(Object.hasOwn(f.jobs.at(-1),'accountBinding'),false)
   await f.reply({ status: 'error', reason: 'browser_error' })
   restarted.request({ action: 'retry', batchId: batch.id, taskId: task.id })
@@ -558,18 +576,147 @@ test('each platform switches cadence at 72h and stops at its own 168h deadline',
   assert.equal(history[0].capturedAt, '2026-06-07 08:00:00.000')
 })
 
-test('listed sticker albums continue after day seven and stop at 30 days', async t => {
-  const f = fixture(t, [work('album', 'stickers', { status: 'listed', platformWorkId: 'album-id' })])
+test('legacy tracking skips listed albums throughout the former 30-day window', async t => {
+  const f = fixture(t, [album('album')])
   f.service.request({ action: 'settings', autoTrack: true })
-  f.advance(29 * 24)
-  f.tick()
-  await f.ok([row('album-id', 'album', { metrics: { 累计下载: 56 } })])
-  assert.equal(f.service.state().batch.entries.find(e => e.platform === 'stickers').report.snapshots, 1)
-  assert.equal(f.service.state().schedule[0].nextAt, null)
-  f.advance(24)
-  assert.deepEqual(f.service.state().schedule, [])
-  f.tick()
-  assert.equal(f.jobs.length, 1)
+  for (const hours of [0, 29 * 24, 24]) {
+    f.advance(hours)
+    f.tick()
+    assert.deepEqual(f.service.state().schedule, [])
+    assert.equal(f.service.state().batch, null)
+  }
+  f.service.request({ action: 'start', platform: 'stickers', mode: 'works', workIds: ['album'] }, true)
+  assert.deepEqual(f.jobs, [])
+  assert.deepEqual(f.supplementalJobs, [])
+  assert.equal(f.service.stickerState().task, null)
+  const started = f.start('stickers')
+  assert.deepEqual(started, f.service.stickerState())
+  assert.deepEqual(started.task.workIds, ['album'])
+  await f.ok([albumRow('album')])
+  assert.equal(f.service.stickerState().task.report.snapshots, 1)
+  assertMediaOnly(f.service.state())
+})
+
+test('targeted album reads and legacy single-platform requests return sticker state and preserve both snapshot histories', async t => {
+  const paired = work('paired', 'xhs', { platformWorkId: 'native' })
+  paired.channels.stickers = album('paired').channels.stickers
+  const f = fixture(t, [paired, album('second'), album('pending', { status: 'approved' }),
+    album('future', { publishedAt: '2026-06-02 08:00' })])
+  const { service } = f
+  f.data.snapshots = ['xhs', 'stickers'].map(platform => ({ workId: 'paired', platform, account: 'fixture',
+    capturedAt: '2026-06-01 08:00', metrics: platform === 'stickers' ? { 累计下载: 7 } : { 观看数: 3 } }))
+  f.advance(1)
+  assert.deepEqual(service.state().eligible.map(e => [e.platform, e.workId]), [['xhs', 'paired']])
+  assert.deepEqual(service.stickerState().eligible.map(e => [e.platform, e.workId]).sort(), [['stickers', 'paired'], ['stickers', 'second']])
+  f.start('xhs')
+  await f.ok([row('native', 'paired')])
+  const media = service.state().task
+  const request = { action: 'start', mode: 'works', platform: 'stickers', workIds: ['paired'] }
+  const selected = service.stickerRequest({ action: 'start', mode: 'works', workIds: ['paired'] })
+  assert.deepEqual(selected, service.stickerState())
+  assert.deepEqual(selected.task.workIds, ['paired'])
+  assert.deepEqual(f.jobs.at(-1).works.map(w => w.workId), ['paired'])
+  await f.ok([albumRow('paired'), albumRow('second')])
+  assert.equal(service.stickerState().task.report.snapshots, 1)
+  const compatible = service.request({ ...request, account: 'fixture', workIds: ['second'] })
+  assert.deepEqual(compatible, service.stickerState())
+  assert.deepEqual(compatible.task.workIds, ['second'])
+  assert.deepEqual(f.jobs.at(-1).works.map(w => w.workId), ['second'])
+  await f.ok([albumRow('paired', 99), albumRow('second', 0)])
+  assert.deepEqual(service.state().task, media)
+  assertMediaOnly(service.state())
+  const snapshots = f.connect().mergeSnapshots(f.data)
+  const history = (platform, id, metric) => snapshots.filter(s => s.platform === platform && s.workId === id).map(s => s.metrics[metric])
+  assert.equal(snapshots.length, 5)
+  assert.deepEqual(history('stickers', 'paired', '累计下载'), [56, 7])
+  assert.deepEqual(history('stickers', 'second', '累计下载'), [0])
+  assert.deepEqual(history('xhs', 'paired', '观看数'), [12, 3])
+})
+
+test('full album collection groups only listed works by account without followers or inventories', async t => {
+  const f = fixture(t, [work('post', 'xhs'), work('draft', 'douyin', { status: 'prepared' }),
+    album('one', { account: 'A' }), album('two', { account: 'B' }), album('three', { account: 'B' }),
+    album('pending', { account: 'A', status: 'review' })])
+  const { service } = f
+  service.request({ action: 'settings', strategy: 'off' })
+  const { batch } = service.stickerRequest(allWorks)
+  assert.equal(batch.automatic, false)
+  assert.deepEqual(batch.entries.map(e => [e.platform, e.mode, e.account, e.workIds.toSorted()]).sort(), [
+    ['stickers', 'works', 'A', ['one']], ['stickers', 'works', 'B', ['three', 'two']],
+  ])
+  for (const index of [0, 1]) {
+    assert.equal(f.jobs.length, index + 1)
+    const job = f.jobs[index]
+    assert.deepEqual([job.platform, job.mode, job.interactive], ['stickers', 'works', true])
+    assert.ok(!job.collectFollowers)
+    assert.deepEqual(job.works.map(w => w.workId).sort(), job.account === 'A' ? ['one'] : ['three', 'two'])
+    await f.ok(job.works.map(w => albumRow(w.title)))
+  }
+  const finished = service.stickerState()
+  assert.equal(finished.batch.status, 'done')
+  for (const entry of finished.batch.entries) assert.equal(entry.report.snapshots, entry.workIds.length)
+  assert.deepEqual(service.mergeSnapshots(f.data).map(s => s.workId).sort(), ['one', 'three', 'two'])
+  assert.deepEqual(f.supplementalJobs, [])
+  assert.deepEqual(service.followerSnapshots(), [])
+  assert.deepEqual(finished.accounts, [])
+  assert.deepEqual(finished.cadence, [])
+  assert.deepEqual(finished.schedule, [])
+  assert.deepEqual(service.state().accounts, [])
+  assert.equal(service.state().strategy, 'off')
+  assert.equal(service.state().task, null)
+  assert.equal(service.state().batch, null)
+})
+
+test('album failure and retry ignore unsolicited follower data and preserve the independent media failure', async t => {
+  const f = fixture(t, [work('post', 'xhs'), album('album')])
+  const { service } = f
+  const point = { platform: 'stickers', account: 'fixture', source: 'fixture', capturedAt: new Date(startTime).toISOString() }
+  const extra = { follower: { ...point, total: 12 }, followerChanges: [{ ...point, date: '2026-06-01', gained: 2 }] }
+  service.stickerRequest(allWorks)
+  await f.reply({ status: 'error', reason: 'list_unverified', platform: 'stickers', account: 'fixture', ...extra })
+  const failed = service.stickerState()
+  assert.equal(failed.task.lastFailure.reason, 'list_unverified')
+  assert.equal(failed.task.canRetry, true)
+  const retry = { action: 'retry', batchId: failed.batch.id, version: failed.version }
+  assert.equal(service.request(retry).errorStatus, 409)
+  const media = f.startAll('works')
+  assert.equal(f.connect().stickerRequest(allWorks).errorStatus, 409)
+  await f.reply({ status: 'error', reason: 'permission_denied' })
+  assert.equal(service.stickerRequest({ action: 'retry', batchId: media.batch.id }).errorStatus, 409)
+  assert.deepEqual(service.stickerState(), failed)
+  const mediaFailure = service.state().batch
+  assert.equal(service.stickerRequest(retry).task.id, failed.task.id)
+  await f.ok([albumRow('album')], extra)
+  assert.equal(service.stickerState().task.report.snapshots, 1)
+  assert.deepEqual(service.state().batch, mediaFailure)
+  assert.equal(service.state().task.lastFailure.reason, 'permission_denied')
+  assert.deepEqual(f.jobs.map(j => j.platform), ['stickers', 'xhs', 'stickers'])
+  assert.deepEqual(service.followerSnapshots(), [])
+  assert.deepEqual(service.followerChanges(), [])
+})
+
+test('invalid album selections, account scans, follower reads and settings leave both modules unchanged', t => {
+  const f = fixture(t, [work('post', 'xhs'), album('album')])
+  const { service } = f
+  const media = service.state(), stickers = service.stickerState()
+  const single = { action: 'start', mode: 'works', platform: 'stickers', workIds: ['album'] }
+  for (const body of [
+    { action: 'settings', strategy: 'off' }, { action: 'settings', autoTrack: true }, { action: 'settings', startupSync: false },
+    { ...allWorks, mode: 'account' }, { ...allWorks, mode: 'followers' }, { ...allWorks, workIds: ['album'] },
+    { ...single, platform: 'xhs', workIds: ['post'] }, { ...single, workIds: ['album', 'post'] }, { ...single, workIds: [] },
+    { ...single, scope: 'unknown' }, { action: 'retry' },
+  ]) assert.equal(service.stickerRequest(body).errorStatus, 400, JSON.stringify(body))
+  for (const mode of ['account', 'followers']) {
+    const body = { action: 'start', platform: 'stickers', account: 'fixture', mode }
+    assert.equal(service.request(body).errorStatus, 400)
+    assert.equal(service.stickerRequest(body).errorStatus, 400)
+  }
+  assert.equal(service.request({ ...allWorks, mode: 'account', accounts: [{ platform: 'stickers', account: 'fixture' }] }).errorStatus, 400)
+  assert.equal(service.request({ ...single, scope: 'all' }).errorStatus, 400)
+  assert.deepEqual(service.state(), media)
+  assert.deepEqual(service.stickerState(), stickers)
+  assert.deepEqual(f.jobs, [])
+  assert.deepEqual(f.supplementalJobs, [])
 })
 
 test('automatic account completion at expiry keeps old rows and totals while manual sweeps and backfills can add snapshots', async t => {
@@ -647,10 +794,12 @@ test('all works group by platform and account and keep the same native ID isolat
   shared.channels.xhs = { ...shared.channels.douyin }
   const f = fixture(t, [shared, work('other', 'xhs', { account: 'B', platformWorkId: 'native' }),
     work('extra', 'xhs', { account: 'A', platformWorkId: 'extra-id' }), work('unknown', 'xhs', { account: '' }),
-    work('draft', 'douyin', { status: 'prepared' })])
+    work('draft', 'douyin', { status: 'prepared' }), album('album')])
   const expected = { 'douyin/A': ['shared'], 'xhs/A': ['extra', 'shared'], 'xhs/B': ['other'] }
   const key = ({ platform, account }) => `${platform}/${account}`
-  const { batch } = f.startAll('works')
+  const started = f.startAll('works')
+  assertMediaOnly(started)
+  const { batch } = started
   assert.ok(batch?.id)
   assert.equal(batch.automatic, false)
   assert.equal(batch.status, 'running')
@@ -683,7 +832,7 @@ test('all works group by platform and account and keep the same native ID isolat
 
 test('all accounts include prior inventories without registered works and refresh each enrolled account daily', async t => {
   const f = fixture(t, [work('one', 'xhs', { account: 'A' }), work('two', 'xhs', { account: 'B' }),
-    work('article', 'wechat', { account: 'C' })])
+    work('article', 'wechat', { account: 'C' }), album('album')])
   f.start('douyin', { mode: 'account', account: 'A' })
   await f.ok([row('old', 'prior inventory')])
   const { batch } = f.service.request({ action: 'start', scope: 'all', mode: 'account',
@@ -692,6 +841,7 @@ test('all accounts include prior inventories without registered works and refres
   const keys = entries => entries.map(e => `${e.platform}/${e.account}`).sort()
   assert.deepEqual(keys(batch.entries.filter(e => e.status !== 'skipped' && e.mode === 'account')), expected)
   assert.deepEqual(keys(batch.entries.filter(e => e.mode === 'followers')), ['wechat/C'])
+  assertMediaOnly(f.service.state())
   async function completeInventories(offset, interactive) {
     for (let i = 0; i < expected.length; i++) {
       assert.equal(f.jobs.length, offset + i + 1)
@@ -715,6 +865,7 @@ test('all accounts include prior inventories without registered works and refres
   f.tick()
   assert.equal(f.service.state().batch.automatic, true)
   await completeInventories(before, false)
+  assertMediaOnly(f.service.state())
   for (const account of f.service.state().accounts) {
     assert.deepEqual(account.history.map(day => day.date), ['2026-06-09', '2026-06-01'])
     assert.equal(account.schedule.nextAt, '2026-06-10 08:00:00.000')
@@ -729,12 +880,12 @@ test('one unattended tick isolates a login failure and reads only works inside t
   const fresh = (id, account) => work(id, 'xhs', { account, platformWorkId: id, publishedAt: '2026-06-09 08:00' })
   const f = fixture(t, [fresh('first', 'A'), fresh('second', 'B'), work('expired', 'douyin'),
     work('future', 'xhs', { account: 'B', publishedAt: '2026-06-09 09:00' }),
-    work('album', 'stickers', { status: 'listed', platformWorkId: 'album' })])
+    album('album', { platformWorkId: 'album' })])
   f.advance(8 * 24)
   f.service.request({ action: 'settings', autoTrack: true })
   f.tick()
   const seen = []
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 2; i++) {
     assert.equal(f.jobs.length, i + 1)
     const job = f.jobs[i]
     assert.equal(job.interactive, false)
@@ -744,20 +895,21 @@ test('one unattended tick isolates a login failure and reads only works inside t
     if (id === 'first') await f.reply({ status: 'login_required' })
     else await f.ok([row(id, id)])
   }
-  assert.deepEqual(seen.sort(), ['album', 'first', 'second'])
+  assert.deepEqual(seen.sort(), ['first', 'second'])
   const state = f.service.state()
+  assertMediaOnly(state)
   assert.equal(state.batch.status, 'partial')
   assert.equal(state.batch.entries.find(e => e.account === 'A').status, 'failed')
-  assert.deepEqual(f.service.mergeSnapshots(f.data).map(s => s.workId).sort(), ['album', 'second'])
+  assert.deepEqual(f.service.mergeSnapshots(f.data).map(s => s.workId), ['second'])
   assert.equal(state.schedule.find(e => e.workId === 'first').needsLogin, true)
   assert.equal(state.schedule.find(e => e.workId === 'second').needsLogin, false)
   f.advance(6)
   f.tick()
-  const next = f.jobs[3]
+  const next = f.jobs[2]
   assert.equal(next.account, 'B')
   assert.deepEqual(next.works.map(w => w.workId).sort(), ['future', 'second'])
   await f.ok(next.works.map(w => row(w.id, w.title)))
-  assert.equal(f.jobs.length, 4)
+  assert.equal(f.jobs.length, 3)
 })
 
 test('paused and failed entries allow later reads, and reopening resumes only the selected login page', async t => {
@@ -813,13 +965,14 @@ test('paused and failed entries allow later reads, and reopening resumes only th
 
 test('full startup refreshes old and undated works and same-day followers once per service, independently of scheduled tracking', async t => {
   const f = fixture(t, [work('old', 'xhs', { publishedAt: '2025-01-01' }), work('undated', 'xhs', { publishedAt: null }),
-    work('draft', 'douyin', { status: 'draft', account: 'other' })], undefined, { allowStartup: true })
+    work('draft', 'douyin', { status: 'draft', account: 'other' }), album('album')], undefined, { allowStartup: true })
   const { service } = f
   assert.equal(service.state().startupSync, true)
   service.request({action:'settings',strategy:'full'})
   service.start()
   service.start()
   const { batch, autoTrack } = service.state()
+  assertMediaOnly(service.state())
   assert.equal(autoTrack, false)
   assert.equal(batch.startup, true)
   assert.equal(batch.automatic, true)
@@ -973,7 +1126,8 @@ test('restart reclaims the interrupted entry after its lease and rejects a late 
 })
 
 test('a waiting manual batch survives an automatic round for another account', async t => {
-  const f = fixture(t, ['A', 'B'].map(account => work(account, 'xhs', { account, platformWorkId: account })))
+  const f = fixture(t, [work('A', 'xhs', { account: 'A', platformWorkId: 'A' }),
+    work('B', 'xhs', { account: 'B', platformWorkId: 'B' }), album('album')])
   const { batch } = f.startAll('works')
   const paused = batch.entries.find(e => e.status === 'running')
   await f.reply({ status: 'awaiting_login', taskSpaceId: 32, pageLabel: 'p1' })
@@ -986,6 +1140,7 @@ test('a waiting manual batch survives an automatic round for another account', a
   assert.equal(f.jobs[2].account, other)
   assert.equal(f.jobs[2].interactive, false)
   assert.equal(f.service.state().waitingBatch.id, batch.id)
+  assertMediaOnly(f.service.state())
   const beforeRetry = f.service.state().version
   assert.equal(f.service.request({ action: 'retry', batchId: batch.id }).errorStatus, 409)
   assert.equal(f.service.state().version, beforeRetry)
@@ -994,11 +1149,345 @@ test('a waiting manual batch survives an automatic round for another account', a
   assert.equal(restored.batch.id, batch.id)
   assert.equal(restored.batch.status, 'awaiting_login')
   assert.equal(restored.lastAutomaticBatch.status, 'done')
+  assertMediaOnly(restored)
   f.service.request({ action: 'resume', taskId: paused.id })
   assert.equal(f.jobs[3].account, paused.account)
   assert.equal(f.jobs[3].taskSpaceId, 32)
   await f.ok([row(paused.account, paused.account)])
   assert.equal(f.service.state().batch.status, 'done')
+})
+
+test('an album login survives media startup and manual batches while platform reads remain mutually exclusive', async t => {
+  const f = fixture(t, [work('post', 'xhs'), album('album')])
+  const { service } = f, other = f.connect(true)
+  const { task, batch } = service.stickerRequest(allWorks)
+  assert.equal(other.active(), true)
+  assert.equal(other.request(allWorks).errorStatus, 409)
+  assert.equal(f.jobs.length, 1)
+  await f.reply({ status: 'awaiting_login', taskSpaceId: 73, pageLabel: 'p1' })
+  const waiting = other.stickerState().task
+  assert.equal(other.active(), false)
+  assert.equal(waiting.id, task.id)
+  assert.equal(waiting.status, 'awaiting_login')
+  assert.equal(other.state().task, null)
+  other.start()
+  assert.equal(other.state().batch.startup, true)
+  assertMediaOnly(other.state())
+  assert.equal(service.stickerRequest({ action: 'resume', taskId: task.id }).errorStatus, 409)
+  assert.deepEqual(f.jobs.map(j => j.platform), ['stickers', 'xhs'])
+  await f.ok([row('native', 'post')])
+  const manual = service.request({ ...allWorks, platform: 'stickers' })
+  assertMediaOnly(manual)
+  assert.equal(manual.batch.automatic, false)
+  assert.deepEqual(other.stickerState().task, waiting)
+  await f.ok([row('native', 'post')])
+  const media = other.state().batch
+  const resumed = other.stickerRequest({ action: 'resume', taskId: task.id })
+  assert.equal(resumed.batch.id, batch.id)
+  assert.equal(resumed.task.id, task.id)
+  assert.deepEqual(f.jobs.at(-1), { ...f.jobs[0], taskSpaceId: 73, pageLabel: 'p1', keepOnRetry: true })
+  await f.ok([albumRow('album')])
+  assert.equal(service.stickerState().status, 'done')
+  assert.deepEqual(service.state().batch, media)
+  assert.deepEqual(f.jobs.map(j => j.platform), ['stickers', 'xhs', 'xhs', 'stickers'])
+})
+
+test('restart reclaims the same album task only after lease expiry and discards the stale reader', async t => {
+  const f = fixture(t, [album('album'), work('post', 'xhs')])
+  const { batch, task } = f.service.stickerRequest(allWorks)
+  const interrupted = f.jobs[0]
+  f.service.stop()
+  const live = f.connect()
+  live.start()
+  assert.equal(live.request(allWorks).errorStatus, 409)
+  assert.equal(f.jobs.length, 1)
+  live.stop()
+  f.advance(1)
+  const recovered = f.connect()
+  recovered.start()
+  assert.deepEqual(f.jobs, [interrupted, interrupted])
+  assert.equal(recovered.stickerState().batch.id, batch.id)
+  assert.equal(recovered.stickerState().task.id, task.id)
+  await f.reply({ status: 'ok', platform: 'stickers', account: 'fixture', complete: true, rows: [albumRow('album', 99)] }, interrupted)
+  assert.equal(recovered.stickerState().status, 'running')
+  assert.deepEqual(recovered.mergeSnapshots(f.data), [])
+  await f.ok([albumRow('album')])
+  assert.equal(recovered.stickerState().status, 'done')
+  assert.equal(recovered.state().task, null)
+  assert.deepEqual(recovered.mergeSnapshots(f.data).map(s => s.metrics.累计下载), [56])
+})
+
+// Generate frozen targets with the existing fixture. Kuaishou has no follower reads
+// and the same material and publication time give the same legacy target revision.
+// Copy only the batch into the old envelope so the fixture exercises migration.
+async function legacyMixedBatch(t, postReply, albumReply) {
+  const post = work('post', 'xhs')
+  const seed = fixture(t, [post, work('album', 'kuaishou')], undefined, {
+    accountBinding: platform => platform === 'xhs' ? boundAccount() : null,
+  })
+  seed.startAll('works')
+  for (let i = 0; i < 2; i++) await seed.reply(seed.jobs.at(-1).platform === 'xhs' ? postReply : albumReply)
+  seed.service.stop()
+  const { batch } = JSON.parse(seed.db.prepare('SELECT payload FROM traffic_state WHERE id=1').get().payload)
+  const media = batch.entries.find(e => e.platform === 'xhs')
+  const sticker = batch.entries.find(e => e.platform === 'kuaishou')
+  sticker.platform = 'stickers'
+  if (sticker.login) sticker.login.platform = 'stickers'
+  batch.entries = [media, sticker]
+  const legacy = { version: 'legacy', autoTrack: false, status: batch.status, batch, task: null, login: null, message: '' }
+  return { works: [post, album('album')], legacy, media, sticker }
+}
+
+const loginReply = taskSpaceId => ({ status: 'awaiting_login', taskSpaceId, pageLabel: 'p1' })
+
+test('the album login page survives a transient retry, and cancelling releases its reminder', async t => {
+  const f = fixture(t, [album('album')])
+  const { task } = f.service.stickerRequest(allWorks)
+  await f.reply(loginReply(17))
+  assert.equal(f.service.noticeState().stickerTraffic.schedule.length, 1)
+  f.service.stickerRequest({ action: 'resume', taskId: task.id })
+  assert.equal(f.jobs[1].keepOnRetry, true)
+  await f.reply({ status: 'error', reason: 'browser_timeout' })
+  assert.deepEqual([f.jobs[2].taskSpaceId, f.jobs[2].pageLabel, f.jobs[2].keepOnRetry], [17, 'p1', undefined])
+  await f.reply(loginReply(17))
+  assert.equal(f.service.stickerState().task.id, task.id)
+  f.service.stickerRequest({ action: 'cancel', taskId: task.id })
+  assert.deepEqual(f.connect().noticeState().stickerTraffic.schedule, [])
+})
+
+test('the reader returns a resumed page to the user before the one permitted transient retry', async t => {
+  const f = readerFixture(t)
+  const login = await f.run({ interactive: true }, { identityError: 'login_required' })
+  const job = { interactive: true, taskSpaceId: login.taskSpaceId, pageLabel: 'p1' }
+  const offset = f.calls.length
+  const result = await f.run({ ...job, keepOnRetry: true }, { listError: 'browser_timeout' })
+  assert.deepEqual(result, { status: 'error', reason: 'browser_timeout' })
+  assert.equal(f.spaces.get(login.taskSpaceId).ownership, 'agentDelegatedToUser')
+  assert.equal(f.calls.slice(offset).some(c => ['finish','taskSpace'].includes(c[0])), false)
+  assert.equal((await f.run(job)).status, 'ok')
+  assert.equal(f.calls.slice(offset).filter(c => c[0] === 'finish').length, 1)
+  assert.equal(f.spaces.size, 1)
+})
+
+test('a follower-only pin prevents a same-name foreign work or inventory read', async t => {
+  const f = fixture(t, [work('post', 'xhs')])
+  const follower = { account: 'fixture', accountId: 'original', total: 3, capturedAt: new Date(startTime).toISOString(), source: 'creator' }
+  f.start('xhs')
+  await f.reply({ status: 'error', platform: 'xhs', account: 'fixture', reason: 'list_unverified', follower })
+  for (const mode of ['works','account']) {
+    f.start('xhs', { mode })
+    await f.ok([row('abc','post')], { accountId: 'other' })
+    assert.equal(f.service.state().task.lastFailure.reason, 'account_mismatch')
+  }
+  assert.deepEqual(f.service.mergeSnapshots(f.data), [])
+  assert.deepEqual(f.service.state().accounts, [])
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM traffic_account_ids').get().n, 0)
+  f.start('xhs')
+  await f.ok([row('abc','post')], { accountId: 'original' })
+  assert.equal(f.service.mergeSnapshots(f.data).length, 1)
+})
+
+test('the original full startup runs once after the interrupted album lease settles', async t => {
+  const f = fixture(t, [album('a'), work('post','xhs')])
+  f.service.request({ action: 'settings', strategy: 'full' })
+  f.service.stickerRequest(allWorks)
+  f.service.stop()
+  f.advance(1)
+  const recovered = f.connect(true)
+  recovered.start()
+  assert.deepEqual(f.jobs.map(j => j.platform), ['stickers','stickers'])
+  await f.ok([albumRow('a')])
+  assert.equal(recovered.state().batch.startup, true)
+  assert.equal(f.jobs.at(-1).interactive, false)
+  await f.ok([row('n','post')])
+  await f.reply({ status: 'error', reason: 'browser_error' }, f.jobs[0])
+  assert.deepEqual(f.jobs.map(j => j.platform), ['stickers','stickers','xhs'])
+  assert.equal(recovered.stickerState().status, 'done')
+  assert.equal(recovered.state().status, 'done')
+})
+
+test('manual retry of a legacy automatic album keeps snapshots beyond its former tracking window', async t => {
+  const error = { status: 'error', reason: 'permission_denied' }
+  const { works, legacy, sticker } = await legacyMixedBatch(t, error, error)
+  legacy.batch.automatic = true
+  sticker.automatic = true
+  const f = fixture(t, works, legacy)
+  f.advance(31 * 24)
+  const state = f.service.stickerRequest({ action: 'retry', batchId: legacy.batch.id, taskId: sticker.id })
+  assert.equal(state.status, 'running')
+  assert.equal(f.jobs[0].interactive, true)
+  await f.ok([albumRow('album')])
+  assert.equal(f.service.stickerState().task.report.snapshots, 1)
+  assert.equal(f.service.mergeSnapshots(f.data)[0].workId, 'album')
+})
+
+test('another connection cannot collect albums while an automatic comment read is active', async t => {
+  const gate = Promise.withResolvers()
+  let commentReads = 0
+  const f = fixture(t, [work('post', 'douyin'),album('a')], undefined, {
+    refreshComments() { commentReads++; return gate.promise },
+  })
+  f.service.request({ action: 'settings', strategy: 'smart' })
+  f.tick()
+  await f.ok([row('native', 'post', { metrics: { 评论数: 4 }, units: { 评论数: '条' } })])
+  const peer = f.connect()
+  assert.equal(commentReads, 1)
+  assert.equal(peer.stickerState().busyElsewhere, true)
+  assert.equal(peer.stickerRequest(allWorks).errorStatus, 409)
+  gate.resolve()
+  await setImmediate()
+  assert.equal(peer.state().status, 'done')
+  assert.equal(peer.stickerRequest(allWorks).status, 'running')
+  await f.ok([albumRow('a')])
+  assert.equal(peer.stickerState().status, 'done')
+})
+
+test('a crashed comment refresh never replays the committed work reader or overwrites a newer batch', async t => {
+  const gate = Promise.withResolvers()
+  const f = fixture(t, [work('post','douyin'), album('a')], undefined, { refreshComments: () => gate.promise })
+  f.service.request({ action: 'settings', strategy: 'smart' })
+  f.tick()
+  await f.ok([row('native', 'post', { metrics: { 评论数: 2 }, units: { 评论数: '条' } })])
+  assert.equal(f.service.state().status, 'running')
+  f.service.stop()
+  f.advance(1)
+  const peer = f.connect()
+  peer.start()
+  assert.equal(peer.state().status, 'done')
+  assert.equal(peer.state().task.report.snapshots, 1)
+  assert.equal(f.jobs.length, 1)
+  const current = peer.stickerRequest(allWorks)
+  gate.resolve()
+  await setImmediate()
+  assert.deepEqual(peer.stickerState().task, current.task)
+  await f.ok([albumRow('a')])
+  assert.deepEqual(peer.mergeSnapshots(f.data).map(s => s.workId), ['a','post'])
+})
+
+test('a manual follower login pauses unattended work reads for the same account', async t => {
+  const f = fixture(t, [work('post','xhs')], undefined, {
+    registry: () => [{ platform: 'xhs', account: 'fixture', canonical: 'fixture' }], holdFollowers: true,
+  })
+  f.service.request({ action: 'settings', strategy: 'smart' })
+  f.start('xhs',{ mode:'followers' })
+  await f.reply(loginReply(21))
+  assert.equal(f.service.state().cadence[0].needsLogin,true)
+  f.advance(48)
+  f.tick()
+  assert.deepEqual(f.jobs.map(j => j.mode), ['followers'])
+  assert.equal(f.service.state().login.taskSpaceId, 21)
+})
+
+test('manual success clears a verified merged login alias and keeps unrelated blocks', async t => {
+  const f = fixture(t, [work('post','xhs', { account:'B' })], undefined, {
+    registry: () => ['A','B'].map(account => ({ platform:'xhs',account,canonical:'B' })),
+    accountBinding: (platform, name) => platform === 'xhs' && ['A','B'].includes(name) ? boundAccount({account:'B'}) : null,
+  })
+  f.db.exec("INSERT INTO traffic_login_blocks VALUES ('xhs','A'), ('douyin','A'), ('xhs','C')")
+  assert.equal(f.service.state().cadence[0].needsLogin,true)
+  f.start('xhs', { account:'B' })
+  await f.ok([row('n','post')], {accountId: boundAccount().nativeId})
+  assert.equal(f.service.state().cadence[0].needsLogin,false)
+  assert.deepEqual(f.service.noticeState().schedule.map(s => s.platform + '/' + s.account).sort(), ['douyin/A','xhs/C'])
+})
+
+test('legacy parked logins and automatic history are separated before the next write', async t => {
+  const { works, legacy, media, sticker } = await legacyMixedBatch(t, loginReply(21), loginReply(22))
+  const lastAutomaticBatch = { id: 'previous', mode: 'all', automatic: true, status: 'partial',
+    entries: [media, sticker].map(({ platform, account, targets }) => ({ id: `previous-${platform}`, batchId: 'previous',
+      platform, account, targets, mode: 'works', automatic: true, status: platform === 'xhs' ? 'done' : 'failed' })) }
+  const batch = { id: 'current', mode: 'all', automatic: true, status: 'running', entries: [
+    { id: 'due', batchId: 'current', mode: 'followers', platform: 'douyin', account: 'other', automatic: true, status: 'queued', targets: [] },
+  ] }
+  const f = fixture(t, works, { status: 'running', autoTrack: true, version: 'previous', batch, waiting: legacy, lastAutomaticBatch })
+  const service = f.connect(), state = service.state(), albums = service.stickerState()
+  assertMediaOnly(state)
+  assert.deepEqual(state.waitingBatch.entries.map(e => e.id), [media.id])
+  assert.equal(state.waitingTask.id, media.id)
+  assert.equal(albums.task.id, sticker.id)
+  assert.deepEqual(albums.login, sticker.login)
+  assert.deepEqual(state.lastAutomaticBatch.entries.map(e => e.platform), ['xhs'])
+  assert.equal(state.lastAutomaticBatch.status, 'done')
+  assert.deepEqual(albums.lastAutomaticBatch.entries.map(e => e.platform), ['stickers'])
+  assert.equal(albums.lastAutomaticBatch.status, 'failed')
+  service.start()
+  await setImmediate()
+  assert.deepEqual(f.supplementalJobs.map(j => j.platform), ['douyin'])
+  assert.deepEqual(f.jobs, [])
+  assert.equal(service.state().lastAutomaticBatch.id, batch.id)
+  assert.equal(service.state().task.id, media.id)
+  assert.equal(service.stickerState().task.id, sticker.id)
+})
+
+test('legacy mixed login tasks keep their original IDs, pages and frozen bindings across restart and cancellation', async t => {
+  const { works, legacy, media, sticker } = await legacyMixedBatch(t, loginReply(31), loginReply(32))
+  sticker.accountBinding = boundAccount({ platform: 'stickers', id: 'album-binding', profileId: 'album-profile',
+    nativeType: 'fixture.album', nativeId: 'album-owner' })
+  const f = fixture(t, works, legacy, { accountBinding: () => boundAccount({ profileId: 'replacement' }) })
+  const service = f.connect()
+  service.start()
+  assert.deepEqual(f.jobs, [])
+  assertMediaOnly(service.state())
+  for (const [state, original] of [[service.state(), media], [service.stickerState(), sticker]]) {
+    assert.equal(state.status, 'awaiting_login')
+    assert.equal(state.batch.id, legacy.batch.id)
+    assert.deepEqual(state.batch.entries.map(e => e.id), [original.id])
+    assert.equal(state.task.id, original.id)
+    assert.deepEqual(state.login, original.login)
+    assert.deepEqual(state.task.accountBinding, original.accountBinding)
+  }
+  for (const action of ['resume', 'cancel']) {
+    assert.equal(service.request({ action, taskId: sticker.id }).errorStatus, 409)
+    assert.equal(service.stickerRequest({ action, taskId: media.id }).errorStatus, 409)
+  }
+  assert.equal(service.request({ action: 'resume', taskId: media.id }).task.id, media.id)
+  assert.deepEqual(f.jobs[0].accountBinding, media.accountBinding)
+  assert.equal(f.jobs[0].taskSpaceId, 31)
+  await f.ok([row('native', 'post')], { accountId: media.accountBinding.nativeId })
+  assert.equal(service.state().batch.status, 'done')
+  service.stop()
+  const reopened = f.connect()
+  assert.equal(reopened.stickerRequest({ action: 'resume', taskId: sticker.id }).task.id, sticker.id)
+  const job = f.jobs[1]
+  assert.deepEqual([job.platform, job.taskSpaceId, job.pageLabel, job.works.map(w => w.workId)], ['stickers', 32, 'p1', ['album']])
+  assert.deepEqual(job.accountBinding, sticker.accountBinding)
+  await f.reply(loginReply(32))
+  const cancelled = reopened.stickerRequest({ action: 'cancel', taskId: sticker.id })
+  assert.equal(cancelled.task.status, 'cancelled')
+  assert.equal(cancelled.login, null)
+  assert.equal(reopened.state().task.id, media.id)
+  assert.equal(reopened.state().status, 'done')
+  assert.deepEqual(reopened.mergeSnapshots(f.data).map(s => s.workId), ['post'])
+  assert.equal(f.jobs.length, 2)
+})
+
+test('legacy failures sharing a batch ID retry only within their own module', async t => {
+  const { works, legacy, media, sticker } = await legacyMixedBatch(t,
+    { status: 'error', reason: 'permission_denied' }, { status: 'error', reason: 'list_unverified' })
+  const f = fixture(t, works, legacy)
+  const service = f.connect(), retry = { action: 'retry', batchId: legacy.batch.id }
+  assert.equal(service.state().task.canRetry, true)
+  assert.equal(service.stickerState().task.canRetry, true)
+  assert.equal(service.request({ ...retry, taskId: sticker.id }).errorStatus, 409)
+  assert.equal(service.stickerRequest({ ...retry, taskId: media.id }).errorStatus, 409)
+  assert.equal(service.request(retry).task.id, media.id)
+  assert.equal(f.connect().stickerRequest(retry).errorStatus, 409)
+  await f.ok([row('native', 'post')], { accountId: media.accountBinding.nativeId })
+  assert.deepEqual(f.jobs.map(j => j.platform), ['xhs'])
+  assert.equal(service.state().status, 'done')
+  const previous = service.stickerState()
+  assert.equal(previous.task.lastFailure.reason, 'list_unverified')
+  assert.equal(previous.task.attempts, 1)
+  const started = service.stickerRequest({ ...retry, taskId: sticker.id, version: previous.version })
+  assert.equal(started.task.id, sticker.id)
+  assert.equal(started.task.attempts, 2)
+  assert.deepEqual(f.jobs.at(-1).works.map(w => w.workId), ['album'])
+  await f.ok([albumRow('album')])
+  assert.equal(service.stickerState().status, 'done')
+  assert.equal(service.stickerRequest(retry).errorStatus, 409)
+  assert.equal(service.state().task.id, media.id)
+  assert.deepEqual(f.jobs.map(j => j.platform), ['xhs', 'stickers'])
+  assert.deepEqual(service.mergeSnapshots(f.data).map(s => s.workId).sort(), ['album', 'post'])
 })
 
 test('a pre-batch single-account login checkpoint resumes with its original page and task ID', async t => {
@@ -1014,7 +1503,7 @@ test('a pre-batch single-account login checkpoint resumes with its original page
   assert.deepEqual(reopened.state().login, login)
   const state = reopened.request({ action: 'resume', taskId: 'old-task' })
   assert.equal(state.task.id, 'old-task')
-  assert.deepEqual(f.jobs, [{ ...login, mode: 'account', works: [], interactive: true, collectFollowers: true }])
+  assert.deepEqual(f.jobs, [{ ...login, mode: 'account', works: [], interactive: true, collectFollowers: true, keepOnRetry: true }])
   await f.ok([row('outside', '旧账号作品')])
   assert.equal(reopened.state().status, 'done')
   assert.equal(reopened.state().accounts[0].account, 'legacy')

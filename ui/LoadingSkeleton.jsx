@@ -51,25 +51,21 @@ function OverviewSkeleton() {
   return <>
     <div className="focus-main">
       <section className="panel hero sk-hero" aria-hidden="true">
-        <div className="sk-hero-stage">
-          <Bar className="sk-hero-cover" w={148} h={196} r={14} />
-          <div className="sk-col" style={{ gap: 11 }}>
-            <Pill w={96} h={22} soft />
-            <Bar w="82%" h={24} r={8} />
-            <Bar w="56%" h={14} soft />
-            <div className="sk-row-wrap" style={{ marginTop: 4 }}>
-              <Pill w={118} h={34} />
-              <Pill w={76} h={34} soft />
-            </div>
-            <div className="sk-row" style={{ marginTop: 4, gap: 7 }}>
-              {[0, 1, 2, 3, 4].map(i => <Circle key={i} size={26} soft />)}
-            </div>
+        <div className="hero-body">
+          <div className="stage"><Bar className="sk-hero-cover" h="auto" r={12} /></div>
+          <div className="hero-nav sk-between"><Bar w="36%" h={13} soft /><Bar w={70} h={13} soft /></div>
+          <Bar className="sk-hero-title" w="94%" h={24} r={6} />
+          <div className="plats">
+            {[2, 2, 1].map((n, i) => <div className="sk-col" key={i}>
+              <Bar w={56} h={12} soft />
+              <div className="sk-row">{Array.from({length:n}, (_, j) => <Bar key={j} w={24} h={24} r={7} />)}</div>
+            </div>)}
           </div>
-        </div>
-        <div className="sk-hero-foot">
-          <Pill w={88} h={26} soft />
-          <Pill w={94} h={26} soft />
-          <Pill w={82} h={26} soft />
+          <div className="hero-foot">
+            <Bar w={102} h={36} r={10} />
+            <Bar w={58} h={12} soft />
+            <Bar w={58} h={12} soft />
+          </div>
         </div>
       </section>
       <div className="focus-agenda" aria-hidden="true">
@@ -718,6 +714,7 @@ export function WorkbenchSkeleton({ view = 'overview', filter = {}, routeReady =
   return <div className="sk-shell" data-skeleton-view={view} aria-busy="true">
     <span className="sr-only" role="status">正在读取工作区记录…</span>
     {view === 'overview' && <OverviewSkeleton />}
+    {view === 'stickers' && <ArchiveSkeleton layout="grid" />}
     {view === 'archive' && <ArchiveSkeleton layout={filter.layout === 'list' ? 'list' : 'grid'} />}
     {view === 'distribution' && <DistributionSkeleton calendar={filter.view === 'calendar'} />}
     {view === 'analytics' && <AnalyticsSkeleton subview={filter.view} />}

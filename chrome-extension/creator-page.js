@@ -81,6 +81,11 @@ export const adaptable = {
   },
 }
 
+// Only the isolated editor needs the stable work ID. A title or scheduling edit must not unlock a second upload.
+export function videoSiteForDraft(draft, site = adaptable[draft?.platform?.id]) {
+  return site?.id === 'channels' ? { ...site, workId: draft.work?.id } : site
+}
+
 // Serialized by chrome.scripting. Resolve the same form again at file handoff.
 export function inspectCreatorPage(site, command = null) {
   const paths = Array.isArray(site.paths) ? site.paths : [site.path]
@@ -245,15 +250,25 @@ export function inspectCreatorPage(site, command = null) {
     /正在上传|上传中|转码中|重新上传|更换视频|取消上传/.test(text) ||
     all(document, `${site.title},${site.body}`).some(n => visible(n) && (n.value ?? n.innerText)?.trim()))
   const channelOccupied = channels && (title?.value.trim() || (body?.value ?? body?.innerText)?.trim() ||
-    channelControls('video[src],video source[src],progress,[role="progressbar"],.upload-progress,[data-video-id]:not([data-video-id=""])').length ||
-    roots.some(root => /正在上传|上传中|转码中|重新上传视频|更换视频|取消上传/.test((root.body || root.querySelector('body') || root.firstElementChild)?.innerText || '')))
+    roots.some(root => {
+      const status = root.body || root.querySelector('body')
+      return all(root, 'video[src],video source[src],progress,[role="progressbar"],.upload-progress,[data-video-id]:not([data-video-id=""])').some(n => visible(n.closest('video') || n)) ||
+        all(root, 'input[type="file"]').some(n => n.files.length && /video\/|\.mp4\b/i.test(n.accept)) ||
+        (status ? [status] : [...root.children].filter(visible)).some(n => /正在上传|上传中|转码中|重新上传视频|更换视频|取消上传/.test(n.innerText || ''))
+    }))
+  // Channels reuses both the document and the Wujie root across posts. An empty
+  // file picker alone is not a new editor: the uploader can reset it on change.
+  const channelHandedOff = channels && store.channelWorks?.has(site.workId)
+  const nextChannelEditor = channels && site.workId && previous?.workId && !channelHandedOff &&
+    !previous.videoRef.deref()?.isConnected && !previous.title.isConnected && !previous.body.isConnected &&
+    ![video, title, body].some(node => store.used.has(node))
   const biliOccupied = bili && (videos.some(n => n.files.length) || title || body ||
     /正在上传|上传中|转码中|重新上传|更换视频|取消上传|继续投稿|恢复草稿/.test(text) ||
     all(document, 'video[src],progress,[role="progressbar"],.upload-progress,.file-item').some(visible))
   const zhOccupied = zhihu && (title || body || videos.some(n => n.files.length) ||
     /正在上传|上传中|转码中|取消上传|继续上传|重新上传|已上传\s*\d+/.test(text) ||
     all(document,'video[src],progress,[role="progressbar"]').some(visible))
-  const selected = Boolean(zhOccupied || biliOccupied || channelOccupied || xhsOccupied || douyinOccupied || video?.files.length || store.sent.has('video') || busy || occupied)
+  const selected = Boolean(zhOccupied || biliOccupied || channelOccupied || xhsOccupied || douyinOccupied || video?.files.length || (store.sent.has('video') && !nextChannelEditor) || busy || occupied)
   const crop = roots.flatMap(root => all(root, '[role="dialog"],dialog,.cropper-container,[class*="crop-dialog"],[class*="crop_modal"]')).some(node => visible(node) && node !== form && !node.contains(form))
   const uploadProblem = zhihu ? (crop || all(document,'.Modal-wrapper,dialog[open],[role="dialog"]').some(visible) ? '请先处理知乎页面上的弹窗。' :
     zhButtons.length > 1 || zhFiles.length > 1 || videos.length > 1 ? '知乎存在多个视频上传入口，未选择成片。' : '') : youtube ? (dialogs.length>1 || pickers.length>1 || studioInputs.length>1 ? 'YouTube 有多个上传窗口或文件框，未选择文件。' :
@@ -294,6 +309,7 @@ export function inspectCreatorPage(site, command = null) {
     if (zhihu && slot === 'video' && (!command.userInitiated || !command.accountVerified)) return { error: '请在知乎上传页手动点击填写。' }
     if (youtube && (!command.userInitiated || !command.accountVerified)) return { error: '请核对 YouTube 频道后点击填写。' }
     if (bili && (!command.userInitiated || !command.accountVerified)) return { error: '请核实 B站账号后点击填写。' }
+    if (channels && slot !== 'video' && previous?.workId && (previous.workId !== site.workId || previous.title !== title || previous.body !== body)) return { error: '视频号作品或编辑页已变化，未上传封面。' }
     if (wechat && !(command.userInitiated === true && command.accountVerified === true)) return { error: '请点击并核实公众号账号。' }
     if (!input || (cover && command.ratio !== cover.ratio)) return { error: '无法确认唯一上传控件，请手动选择文件并核对裁切。' }
     if (slot === 'video' ? selected : cover.selected) return { alreadySelected: true, fileName: input.files?.[0]?.name || '' }
@@ -333,10 +349,17 @@ export function inspectCreatorPage(site, command = null) {
       return { ok:true }
     }
     input.files = data.files
+    if (channels && slot === 'video') {
+      // Commit the new form only at handoff. Probing, cancellation and failed reads leave the old locks intact.
+      if (nextChannelEditor) store.sent = new Set()
+      store.channelWorks ??= new Set()
+      store.channelWorks.add(site.workId)
+      store.used.add(title).add(body)
+      store.editor = { root: channelRoot, videoRef: new WeakRef(video), title, body, href: location.href, workId: site.workId }
+    }
     store.sent.add(slot)
     store.used.add(input)
     if ((youtube || bili) && slot === 'video') store.editor = { form, href: location.href, filename: file.name.replace(/\.mp4$/i, '') }
-    if (channels && slot === 'video') store.editor = { root: channelRoot, title, body, href: location.href }
     if (wechat && slot === 'video') store.editor = { form, href: location.href, video }
     input.dispatchEvent(new Event('input', { bubbles: true, composed: true }))
     input.dispatchEvent(new Event('change', { bubbles: true }))
@@ -345,6 +368,7 @@ export function inspectCreatorPage(site, command = null) {
   return {
     url: wechat ? location.origin + location.pathname : location.href, onOrigin, onUploadPath, loginRequired,
     ...(zhihu && { zhAccepted: Boolean(!/上传失败|文件格式不支持|视频不符合/.test(text) && (title || /正在上传|上传中|转码中|取消上传|上传成功/.test(text) || all(document,'progress,[role="progressbar"]').some(visible))) }),
+    ...(channelHandedOff && { channelHandedOff: true }),
     uploadProblem, hasVideoInput: Boolean(!uploadProblem && usableVideo), hasVideoSelected: selected,
     hasTitle: Boolean(title), hasBody: Boolean(body), hasCoverInput: !!unique.length,
     coverNeedsReview: coverNeedsReview || covers.length !== unique.length,
@@ -369,6 +393,9 @@ export function fillCreatorPage(site, copy, options = {}) {
     return { error: '请核实公众号账号，并在本次视频编辑页点击填写。' }
   }
   const channels = site.id === 'channels'
+  if (channels && editor?.workId && editor.workId !== site.workId) {
+    return { error: '本页的成片属于其他作品，未填写文案。' }
+  }
   if (channels && !editor && options.copyOnly && /^\/platform\/post\/create\/?$/.test(location.pathname) && !location.search && !location.hash) {
     const roots = [document, ...Array.from(document.querySelectorAll('wujie-app'), n => n.shadowRoot).filter(Boolean)]
     const controls = selector => roots.flatMap(root => [...root.querySelectorAll(selector)]).filter(n => n.getClientRects().length && n.checkVisibility())
@@ -736,6 +763,7 @@ export async function checkBlankVideoPage(tabId, site, signal) {
     if (state.loginRequired) throw Error(`请先登录${site.name}，再打开视频上传页。`)
     if (!state.onUploadPath) throw Error(`请进入${site.name}的新建视频上传页。`)
     if (state.uploadProblem) throw Error(state.uploadProblem)
+    if (state.channelHandedOff) throw Error('这件作品的成片已传给当前页面，未重复上传。')
     if (state.hasVideoSelected) throw Error('页面已有素材、文案或正在上传，请核对原页，未重复上传。')
     if (state.hasVideoInput) return documentId
     if (site.id === 'channels' && attempt >= 16 && (!state.hasTitle || !state.hasBody)) throw Error('未识别到视频号短标题或视频描述，请确认已进入「发表动态」。')
@@ -747,7 +775,8 @@ export async function checkBlankVideoPage(tabId, site, signal) {
 }
 
 export async function autoPreparePublish(options) {
-  const { tabId, site, draft, origin, includeTopics = true, tryCover = true, signal, onStep, userInitiated = false, accountVerified = false } = options
+  const { tabId, draft, origin, includeTopics = true, tryCover = true, signal, onStep, userInitiated = false, accountVerified = false } = options
+  const site = videoSiteForDraft(draft, options.site)
   requireVerifiedClick(site, options)
   const report = (step, state, text) => onStep?.({ step, state, text })
   const warnings = []

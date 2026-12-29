@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { Action, SelectControl } from './FormControls'
 import { channelProgress, ChannelStates, ChannelTimes, Logo, stickerCheckedTime, useDesk } from './shared'
+import { WorkMonitor } from './WorkMonitor'
 import { basePlatform } from '../content-key.mjs'
-import { StickerSyncControl, stickerSyncSummary } from './ViewParts'
 
 const endpoint = '/api/publication-sync'
 
@@ -132,7 +132,7 @@ function SyncIcon({ name }) {
     strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round"><path d={paths[name]} /></svg>
 }
 
-export function PublicationSync({ sync, stickerSync, preserveEditingFocus }) {
+export function PublicationSync({ sync, preserveEditingFocus }) {
   const { state, pending, error, run } = sync
   const { platforms = [], last, running, current } = state ?? {}
   const detailed = platforms.some(item => Object.hasOwn(item, 'last') || item.pending != null)
@@ -146,9 +146,6 @@ export function PublicationSync({ sync, stickerSync, preserveEditingFocus }) {
   const needsAttention = result => result?.loginRequired || result?.loginAccounts?.length || result?.issues?.length ||
     result?.suggestions?.length || result?.materialChanges?.length
   const visible = platforms.filter(item => expanded || needsAttention(item.last))
-  const sticker = stickerSync?.job
-  const showSticker = stickerSync && (expanded || stickerSync.readError || stickerSync.actionError ||
-    ['running', 'failed'].includes(sticker?.status) || stickerSyncSummary(stickerSync).login)
   const latest = detailed ? platforms.map(item => item.last?.at).filter(Boolean).sort().at(-1) : last?.at
   const checked = stickerCheckedTime(latest)
   const today = stickerCheckedTime(new Date().toISOString()).slice(0, 10)
@@ -169,6 +166,7 @@ export function PublicationSync({ sync, stickerSync, preserveEditingFocus }) {
       <div className="publication-sync-buttons">
         {running && !error ? <span className="publication-sync-running">正在同步{active?.name || '发布状态'}…</span> :
           checked && <span className="publication-last">最近同步 {checked.startsWith(today) ? checked.slice(11) : checked}</span>}
+        <WorkMonitor />
         <Action className="btn btn-pill publication-now" data-running={!!running} disabled={busy || (!error && !platforms.length)} onMouseDown={preserveEditingFocus}
           onClick={() => run(error ? undefined : { platform })}>
           <SyncIcon name="refresh" />{error ? '重新读取同步状态' : platform === 'all' ? '立即同步' : `同步${platforms.find(item => item.id === platform).name}`}
@@ -204,6 +202,5 @@ export function PublicationSync({ sync, stickerSync, preserveEditingFocus }) {
         {!last && !running && !error && (platforms.length ? '暂无同步记录' : '暂无可核对平台')}
       </div>}
     </div>}
-    {showSticker && <StickerSyncControl stickerSync={stickerSync} preserveEditingFocus={preserveEditingFocus} />}
   </section>
 }

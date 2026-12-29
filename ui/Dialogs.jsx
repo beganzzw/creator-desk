@@ -2,11 +2,12 @@ import { AccountsDialog } from './AccountsDialog'
 import { MessageCenter } from './MessageCenter'
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { basePlatform } from '../content-key.mjs'
-import { AdvancedBots, channelProgress, ChannelStates, ChannelTimes, CatalogContext, workPlatforms, Logo, StatusChip, StickerListingLink, WorkProgressTag, useDesk } from './shared'
+import { AdvancedBots, channelProgress, ChannelStates, ChannelTimes, CatalogContext, Cover, workPlatforms, Logo, StatusChip, StickerListingLink, WorkProgressTag, useDesk } from './shared'
 import { videoAssets } from '../publish-material.mjs'
 import { nonVideo, materialError, PlatformMaterial, publishAction } from './PlatformMaterial'
 import * as Tabs from '@radix-ui/react-tabs'
-import { WorkData, WorkComments, WorkAnalysis } from './WorkReviewBot'
+import * as Menu from '@radix-ui/react-dropdown-menu'
+import { DetailIcon, useWorkSnapshots, WorkData, WorkComments, WorkAnalysis } from './WorkReviewBot'
 import CreativeDrafts from './CreativeDrafts'
 import { archiveMatches } from './work-archive.mjs'
 import { WorkSessions } from './WorkSessions'
@@ -214,7 +215,8 @@ function MaterialPanel({ work, entries, current, onChange, configure, request })
         </label>
       })}
     </fieldset>}
-    {!written && <MaterialFiles work={work} id={id} request={request} />}
+    {id === 'stickers' && <div className="assets"><AssetLinks assets={[work.cover, ...(channel.assets ?? [])]} /></div>}
+    {!written && id !== 'stickers' && <MaterialFiles work={work} id={id} request={request} />}
     {id !== 'stickers' && <PlatformMaterial key={id} work={work} id={id} platformName={platformName} />}
     {written && channel.copyFile && <AssetLinks assets={[channel.copyFile]} />}
   </section>
@@ -222,31 +224,118 @@ function MaterialPanel({ work, entries, current, onChange, configure, request })
 
 const detailTabs = [['info', '作品'], ['records', '发布'], ['data', '数据']]
 
-function WorkSwitcher({ filter, work, setDialog, tab }) {
-  const desk = useDesk()
-  const list = React.useMemo(() => archiveMatches(desk, filter), [desk, filter])
+function workName(title) {
+  return title.replace(/^\d{4}-\d\d-\d\d_(?=.)/, '')
+}
+
+function WorkSwitcher({ list, index, onSelect, step }) {
+  const { episodeLabel } = useDesk()
   const selected = useRef(null)
   useLayoutEffect(() => {
-    selected.current?.scrollIntoView({ block: 'nearest' })
-  }, [work.id])
+    const item = selected.current
+    if (!item) return
+    const listPane = item.parentElement
+    if (listPane.contains(document.activeElement)) item.focus({ preventScroll: true })
+    const reveal = () => {
+      const box = item.getBoundingClientRect(), pane = listPane.getBoundingClientRect()
+      if (box.top < pane.top || box.bottom > pane.bottom) item.scrollIntoView({ block: 'center' })
+    }
+    reveal()
+    const resize = new ResizeObserver(reveal)
+    resize.observe(listPane)
+    return () => resize.disconnect()
+  }, [index, list[index]?.id])
+
+  function option(item) {
+    return <>
+      <Cover work={item} className="switch-thumbnail" />
+      <span><b>{workName(item.title)}</b>
+        <small>{[item.series, item.episode && episodeLabel(item.episode)].filter(Boolean).join(' · ')}</small>
+      </span>
+    </>
+  }
   return <nav className="work-switcher" aria-label="切换作品">
-    {list.map(item => <Action key={item.id} className="work-switch-item" ref={item.id === work.id ? selected : null}
-      aria-current={item.id === work.id ? 'true' : undefined}
-      onClick={() => { if (item.id !== work.id) setDialog({ type: 'detail', workId: item.id, tab }) }}>
-      <small>{[item.series, item.episode && desk.episodeLabel(item.episode)].filter(Boolean).join(' · ')}</small>
-      {item.title}
-    </Action>)}
+    <div className="work-switch-head">
+      <strong>切换作品</strong>
+      <Menu.Root>
+        <Menu.Trigger className="switch-trigger"><DetailIcon name="list" />切换作品</Menu.Trigger>
+        <Menu.Portal>
+          <Menu.Content className="switch-menu" align="start" sideOffset={4} collisionPadding={12} aria-label="切换作品"
+            onOpenAutoFocus={event => {
+              const active = event.currentTarget.querySelector('[aria-current]')
+              if (!active) return
+              event.preventDefault()
+              active.focus({ preventScroll: true })
+              requestAnimationFrame(() => active.scrollIntoView({ block: 'center' }))
+            }}>
+            {list.map((item, i) => <Menu.Item key={item.id} className="work-switch-item" textValue={item.title}
+              aria-current={i === index ? 'true' : undefined} onSelect={() => onSelect(item)}>{option(item)}</Menu.Item>)}
+          </Menu.Content>
+        </Menu.Portal>
+      </Menu.Root>
+      <div className="hero-pager" role="group" aria-label="作品翻页">
+        <Action aria-label="上一篇作品" onClick={() => step(-1)}><DetailIcon name="left" /></Action>
+        <span>{index + 1} / {list.length}</span>
+        <Action aria-label="下一篇作品" onClick={() => step(1)}><DetailIcon name="right" /></Action>
+      </div>
+    </div>
+    <div className="work-switch-list">
+      {list.map((item, i) => <Action key={item.id} className="work-switch-item" ref={i === index ? selected : null}
+        aria-current={i === index ? 'true' : undefined} onClick={() => onSelect(item)}>{option(item)}</Action>)}
+    </div>
   </nav>
 }
 
 function DetailDialog(props) {
   const { dialog, work, setDialog, archiveFilter } = props
+  const desk = useDesk()
   const section = dialog.tab || (dialog.reportId ? 'review' : 'info')
   const tab = ['comments', 'review', 'data'].includes(section) ? 'data' : section === 'records' ? 'records' : 'info'
-  return <Modal id="detail" titleId="detail-title" data-work-id={work.id} setDialog={setDialog} className={archiveFilter ? 'work-split' : ''}>
+  const list = React.useMemo(() => !archiveFilter ? [] : work.channels.stickers
+    ? desk.catalog.works : archiveMatches(desk, archiveFilter), [desk, archiveFilter, work])
+  const index = list.findIndex(item => item.id === work.id)
+  function choose(item) {
+    if (item.id !== work.id) setDialog({ type: 'detail', workId: item.id, tab })
+  }
+  function step(offset) {
+    choose(list[(index + offset + list.length) % list.length])
+  }
+  function onKeyDown(event) {
+    if (list.length < 2 || index < 0 || event.defaultPrevented || event.isComposing ||
+        event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+        !['ArrowLeft', 'ArrowRight'].includes(event.key)) return
+    // Radix menus bubble through their portal. Tabs, editors, media and image strips own their arrow keys.
+    const target = event.target
+    if (!event.currentTarget.contains(target) || target.isContentEditable ||
+        target.closest('input, textarea, select, video, audio, [role="tablist"], [role="combobox"], [role="slider"], .image-strip, .snapshot-history')) return
+    event.preventDefault()
+    if (target.closest('#detail-content')) event.currentTarget.focus({ preventScroll: true })
+    step(event.key === 'ArrowLeft' ? -1 : 1)
+  }
+  const switchable = index >= 0 && list.length > 1
+  return <Modal id="detail" titleId="detail-title" data-work-id={work.id} setDialog={setDialog}
+    className={switchable ? 'work-split' : ''} onKeyDown={onKeyDown}>
     <DetailContent key={work.id} {...props} tab={tab} section={section} />
-    {archiveFilter && <WorkSwitcher filter={archiveFilter} work={work} setDialog={setDialog} tab={tab} />}
+    {switchable && <WorkSwitcher list={list} index={index} onSelect={choose} step={step} />}
   </Modal>
+}
+
+function WorkHeading({ work, platformId }) {
+  const { episodeLabel } = useDesk()
+  const channel = work.channels[platformId]
+  const cover = !platformId || platformId === 'stickers' ? work.cover : nonVideo(work, platformId)
+    ? channel?.cover ?? channel?.covers?.[0] ?? channel?.images?.[0] ?? work.cover
+    : videoAssets(work, platformId).covers[0]
+  const name = workName(work.title)
+  const publishedTitle = channel?.platformTitle || channel?.title
+  const subtitle = publishedTitle && publishedTitle !== name && publishedTitle !== work.title ? publishedTitle : ''
+  const heading = subtitle && name.endsWith('｜' + subtitle) ? name.slice(0, -subtitle.length - 1) : name
+  const eyebrow = <div className="detail-eyebrow">
+    <span>{work.series}{work.episode ? ` · ${episodeLabel(work.episode)}` : ''}</span>
+    {name !== work.title && <time>{work.title.slice(0, 10)}</time>}
+  </div>
+  return <DialogHeader id="detail" titleId="detail-title" title={heading} titleLabel={work.title} thumbnail={cover?.href}
+    eyebrow={eyebrow} closeLabel="关闭作品详情">{subtitle}</DialogHeader>
 }
 
 function DetailContent({ work, dialog, setDialog, actionError, request, refresh, reviewEnabled, instructions, setInstructions, tab, section }) {
@@ -255,7 +344,8 @@ function DetailContent({ work, dialog, setDialog, actionError, request, refresh,
   const toggle = (id, label, controls) => <Action className="btn btn-soft btn-sm" aria-expanded={section === id} aria-controls={controls}
     onClick={() => select(section === id ? tab : id)}>{label}</Action>
   const desk = useDesk()
-  const { distributionEntries, episodeLabel, catalog } = desk
+  const { distributionEntries, catalog } = desk
+  const data = useWorkSnapshots(work, dialog.platformId, tab === 'data')
   const feedback = usePublishFeedback()
   const all = distributionEntries(work)
   const compatible = workPlatforms(work, catalog.platforms)
@@ -266,30 +356,31 @@ function DetailContent({ work, dialog, setDialog, actionError, request, refresh,
     }
   }
   const allAvailable = publishPlatforms(work, desk)
-  const showPrimaryPublish = work.deliveryStage !== 'review' && allAvailable.length > 0
   const sessionsOpen = section === 'creation'
   const current = entries.find(item => item.id === dialog.platformId)
     ?? entries.find(({ id }) => nonVideo(work, id)) ?? entries[0]
   const platformId = current?.id ?? compatible[0]?.id
+  const album = platformId === 'stickers'
+  const showPrimaryPublish = !album && work.deliveryStage !== 'review' && allAvailable.length > 0
   const publishId = allAvailable.find(item => item.id === platformId)?.id
     ?? allAvailable.find(item => work.channels[item.id]?.status === 'prepared')?.id
     ?? allAvailable[0]?.id
-  const written = current && nonVideo(work, current.id)
-  const thumb = videoAssets(work, platformId).covers[0]
   const recordPlatformId = platformId ?? allAvailable[0]?.id
   return <div id="detail-content">
-      <DialogHeader id="detail" titleId="detail-title" title={work.title} closeLabel="关闭作品详情">
-        {work.series}{work.episode ? ` · ${episodeLabel(work.episode)}` : ''}
-      </DialogHeader>
+      <WorkHeading work={work} platformId={tab === 'data' ? data.selected : tab === 'info' ? platformId : dialog.platformId} />
       <Tabs.Root className="dialog-body work-tabs" activationMode="manual" value={tab} onValueChange={select}>
-        <Tabs.List className="work-tab-list" aria-label="作品详情">
-          {detailTabs.map(([id, label]) => <Tabs.Trigger key={id} value={id} className="filter-pill">{label}</Tabs.Trigger>)}
-        </Tabs.List>
+        <div className="detail-toolbar">
+          <Tabs.List className="work-tab-list" aria-label="作品详情">
+            {detailTabs.map(([id, label]) => <Tabs.Trigger key={id} value={id}>{album && id === 'records' ? '上架' : label}</Tabs.Trigger>)}
+          </Tabs.List>
+          {tab === 'data' && <div className="detail-tools">
+            {!album && toggle('comments', <><DetailIcon name="comment" />评论</>, 'work-comments')}
+            {toggle('review', <><DetailIcon name="spark" />AI 复盘</>, 'work-analysis')}
+          </div>}
+        </div>
       <Tabs.Content value="info">
-      <div className="detail-hero">
-        {!written && (thumb ? <img className="detail-thumb" src={thumb.href} alt="" decoding="async" /> : <div className="detail-thumb placeholder" aria-hidden="true">{work.episode ? episodeLabel(work.episode) : work.series}</div>)}
         <div className="detail-meta-col">
-          <div>发布进度 <WorkProgressTag work={work} /></div>
+          <div>{album ? <>专辑状态 <StatusChip status={current.channel.status} /></> : <>发布进度 <WorkProgressTag work={work} /></>}</div>
           {work.source && <div className="assets">作品来源 <AssetLinks assets={[work.source]} /></div>}
           <div className="row-actions">
             {toggle('creation', 'AI 创作', 'work-sessions')}
@@ -297,11 +388,10 @@ function DetailContent({ work, dialog, setDialog, actionError, request, refresh,
             {showPrimaryPublish && <button type="button" className="btn btn-soft btn-sm" {...publishAction(work, publishId)}>选择平台发布</button>}
             {advanced && <Action className="btn btn-soft btn-sm" data-handoff-work={work.id} aria-haspopup="dialog">交接给 Bot</Action>}
             <Action className="btn btn-soft btn-sm" data-storage-work={work.id}>存储管理</Action>
-            {platformId && <button type="button" className="btn btn-pill btn-sm" data-edit={work.id} data-default-platform={platformId}>添加平台记录</button>}
+            {platformId && <button type="button" className="btn btn-pill btn-sm" data-edit={work.id} data-default-platform={platformId}>{album ? '登记专辑状态' : '添加平台记录'}</button>}
           </div>
           {(actionError || feedback) && <p className="publish-feedback" role="status" aria-live="polite">{actionError || feedback}</p>}
         </div>
-      </div>
       <div id="work-sessions" hidden={!sessionsOpen}>
         {sessionsOpen && <WorkSessions key={work.id} workId={work.id} />}
       </div>
@@ -313,10 +403,10 @@ function DetailContent({ work, dialog, setDialog, actionError, request, refresh,
         configure={() => setDialog({ type: 'material-paths', workId: work.id, platformId })} />
       </Tabs.Content>
       <Tabs.Content value="records">
-      <div className="row-actions detail-records-bar">
+      {!album && <div className="row-actions detail-records-bar">
         {showPrimaryPublish && <button type="button" className="btn btn-primary btn-sm" {...publishAction(work)}>选择平台发布</button>}
         {recordPlatformId && <Action className="btn btn-pill btn-sm" data-edit={work.id} data-default-platform={recordPlatformId}>添加平台记录</Action>}
-      </div>
+      </div>}
       {(actionError || feedback) && <p className="publish-feedback" role="status">{actionError || feedback}</p>}
       {all.length ? <div className="detail-table-wrap"><table className="detail-table">
         <thead><tr><th>平台</th><th>状态</th><th>账号与时间</th><th>操作与回执</th></tr></thead>
@@ -324,10 +414,6 @@ function DetailContent({ work, dialog, setDialog, actionError, request, refresh,
       </table></div> : <p className="section-empty">尚未发布到任何平台</p>}
       </Tabs.Content>
       <Tabs.Content value="data">
-        <div className="row-actions">
-          {toggle('review', 'AI 复盘', 'work-analysis')}
-          {toggle('comments', '评论', 'work-comments')}
-        </div>
         <div id="work-analysis" hidden={section !== 'review'}>
           {section === 'review' && <WorkAnalysis work={work} reportId={dialog.reportId} request={request} refresh={refresh} enabled={reviewEnabled}
             instructions={instructions} setInstructions={setInstructions} />}
@@ -335,7 +421,7 @@ function DetailContent({ work, dialog, setDialog, actionError, request, refresh,
         <div id="work-comments" hidden={section !== 'comments'}>
           {section === 'comments' && <WorkComments work={work} request={request} />}
         </div>
-        <WorkData work={work} request={request} refresh={refresh} />
+        <WorkData work={work} data={data} request={request} refresh={refresh} />
       </Tabs.Content>
       </Tabs.Root>
     </div>

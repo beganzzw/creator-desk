@@ -13,8 +13,19 @@ const settings = byId('extra-form')
 const persistent = ['collection', 'category', 'visibility']
 const account = () => receipt.elements.account.value
 
-export function publishingTools({ context, feedback, setStep, updateReceipt }) {
-  let version = 0, preferenceKey = '', preferenceLoad, dirty = false, reading = false, detected = null
+export function publishingTools({ context, feedback, setStep, updateReceipt, adoptTab }) {
+  let version = 0, preferenceKey = '', preferenceLoad, dirty = false, reading = false, readingExplicit = false, pendingExplicit = null, detected = null
+  const cancelQueuedRead = () => {
+    if (!pendingExplicit) return
+    pendingExplicit = null
+    if (!readingExplicit) byId('read-result').disabled = false
+  }
+  const readSite = draft => {
+    const site = editorSite(draft)
+    const kind = draft.contentType || 'video'
+    if (site.id === 'zhihu' && kind === 'article') site.origin = 'https://www.zhihu.com'
+    return { site, kind }
+  }
   const matchTitle = byId('match-title')
   const matchLabel = byId('match-title-label')
   const matchValue = () => matchLabel.hidden ? '' : matchTitle.value.trim()
@@ -90,7 +101,8 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
     await chrome.storage.session.set({[listKey]:opened.id})
     for (let i=0; i<40 && valid(); i++) {
       await new Promise(resolve => setTimeout(resolve,300))
-      const current = await chrome.tabs.get(opened.id)
+      const current = await chrome.tabs.get(opened.id).catch(() => null)
+      if (!current) throw Error('作品管理页已关闭，停止读取。')
       if (!current.active || current.windowId !== task.windowId) throw Error('已切换页面，停止读取。')
       if (!current.url || current.status !== 'complete') continue
       const page = new URL(current.url)
@@ -132,10 +144,12 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
     feedback('read-feedback','')
     dirty = true
     version++
+    cancelQueuedRead()
   }
   // Editing a lookup must invalidate in-flight reads and any previously populated receipt.
   matchTitle.addEventListener('input', () => {
     version++
+    cancelQueuedRead()
     dirty = true
     if (detected) {
       for (const k of ['status','submittedAt','url','reportedWorkId','scheduledAt']) {
@@ -151,6 +165,7 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
   receipt.addEventListener('change', edited)
   function reset() {
     version++
+    cancelQueuedRead()
     dirty = false
     touched.clear()
     evidence = detected = null
@@ -168,30 +183,63 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
     byId('read-result').textContent = '重新读取平台结果'
     byId('read-result').hidden = !context().task?.startedAt || !['wechat','xhs','channels','douyin','bilibili','youtube','zhihu','kuaishou'].includes(context().draft?.platform.id)
   }
-  async function read(explicit) {
+  async function read(explicit, grantedPromise = null) {
     const {task, draft, ready, choices, busy} = context()
-    if (!task || !draft || reading || byId('receipt').hidden || byId('read-result').hidden) return
-    if (!explicit && (dirty || detected || document.hidden || Date.now() - task.startedAt > 3600000)) return
+    const button = byId('read-result')
+    if (!task || !draft || byId('receipt').hidden || button.hidden) return
+    if (!explicit && (reading || task.tabId == null || dirty || detected || document.hidden || Date.now() - task.startedAt > 3600000)) return
+    if (reading) {
+      if (!explicit || readingExplicit || pendingExplicit) return
+      if (busy || !ready || !choices.length) {
+        feedback('read-feedback',busy ? '请等待当前操作完成。' : '请先加载该平台账号。','error')
+        return
+      }
+      let granted = null
+      try {
+        const { site, kind } = readSite(draft)
+        if (!(site.id === 'zhihu' && !['article','video'].includes(kind) || site.id === 'kuaishou' && kind !== 'video')) {
+          // Capture optional host permission inside the trusted click gesture while a background poll finishes.
+          granted = allowCreatorPage(site).catch(error => error)
+        }
+      } catch {}
+      pendingExplicit = { version, task, granted }
+      button.disabled = true
+      return
+    }
     if (busy || !ready || !choices.length) {
       if (explicit) feedback('read-feedback',busy ? '请等待当前操作完成。' : '请先加载该平台账号。','error')
       return
     }
     const revision = version
-    const valid = () => revision === version && task === context().task && !context().busy && context().ready
-    const button = byId('read-result')
-    reading = button.disabled = true
+    const valid = () => revision === version && task === context().task && !context().busy && context().ready && (explicit || !pendingExplicit)
+    reading = true
+    readingExplicit = explicit
+    if (explicit) button.disabled = true
     try {
       const actual = explicit ? matchValue() : ''
       const limit = titleLimit(task.platform)
       if (explicit) { evidence = null; updateReceipt() }
       if (actual && ((limit && titleLength(actual)>limit) || titleLength(actual)>256)) throw Error(`平台实际标题超过 ${limit || 256} 字`)
       const lookupTitle = actual || draft.channel?.platformTitle || draft.materials.title
-      const site = editorSite(draft)
-      const kind = draft.contentType || 'video'
-      if (site.id === 'zhihu' && kind === 'article') site.origin = 'https://www.zhihu.com'
+      const { site, kind } = readSite(draft)
       if (site.id === 'zhihu' && !['article','video'].includes(kind) || site.id === 'kuaishou' && kind !== 'video') throw Error(`${site.name}暂不支持读取此作品类型。`)
-      if (explicit) await allowCreatorPage(site)
-      else if (!await hasCreatorPermission(site)) return
+      if (explicit) {
+        if (grantedPromise) {
+          const denied = await grantedPromise
+          if (denied) throw denied
+        } else {
+          await allowCreatorPage(site)
+        }
+      } else if (!await hasCreatorPermission(site)) return
+      if (!valid()) return
+      if (explicit && task.tabId == null && adoptTab) {
+        const [active] = await chrome.tabs.query({ windowId: task.windowId, active: true }).catch(() => [])
+        if (valid() && active?.url) {
+          try {
+            if (new URL(active.url).origin === site.origin) await adoptTab(task, active.id)
+          } catch {}
+        }
+      }
       const wxHome = explicit && supportsWechatHome(site.id, kind)
       const bili = explicit && site.id === 'bilibili' && (draft.contentType || 'video') === 'video'
       const yt = site.id === 'youtube' && (draft.contentType || 'video') === 'video'
@@ -212,7 +260,7 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
         let projections = null
         let frame
         try {
-          if (domestic && site.id !== 'zhihu') {
+          if ((domestic && site.id !== 'zhihu') || (site.id === 'xhs' && kind === 'image_set')) {
             const [projection] = await chrome.scripting.executeScript({target,world:'MAIN',func:managerRows})
             if (!valid() || !projection?.documentId) return
             target.documentIds = [projection.documentId]
@@ -225,7 +273,8 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
           // Only retry an uncommitted initial manager frame, never a pinned document.
           if (!manager || target.documentIds || i >= 3 || !/Frame with ID 0 is showing error page/.test(error.message)) throw error
           await new Promise(resolve => setTimeout(resolve,400))
-          const tab = await chrome.tabs.get(tabId)
+          const tab = await chrome.tabs.get(tabId).catch(() => null)
+          if (!tab) throw Error('平台页面已关闭，停止读取。')
           if (!valid() || !tab.active || tab.windowId !== task.windowId || new URL(tab.url).origin !== site.origin) throw error
           continue
         }
@@ -305,14 +354,25 @@ export function publishingTools({ context, feedback, setStep, updateReceipt }) {
     } catch (error) {
       if (explicit && valid()) {
         matchLabel.hidden = false
-        feedback('read-feedback', error.message, 'error')
+        const msg = /^No tab with id:/i.test(error.message) ? '平台页面已关闭，请重新打开后再读取。' : error.message
+        feedback('read-feedback', msg, 'error')
       }
-    } finally { reading = button.disabled = false }
+    } finally {
+      reading = false
+      readingExplicit = false
+      button.disabled = false
+      const queued = pendingExplicit
+      pendingExplicit = null
+      if (queued && queued.version === version && queued.task === context().task && !byId('receipt').hidden && !button.hidden) {
+        void read(true, queued.granted)
+      }
+    }
   }
   byId('read-result').onclick = () => read(true)
   setInterval(() => read(false), 5000)
   function accountChanged() {
     version++
+    cancelQueuedRead()
     if (detected && account() !== detected.account) {
       for (const key of ['status','submittedAt','url','reportedWorkId']) if (!touched.has(key)) receipt.elements[key].value = ''
       evidence = detected = null

@@ -41,7 +41,7 @@
 }
 .mc-settings legend { color: var(--t2); font-size: 13px; font-weight: 600; }
 .mc-history { display:flex; align-items:center; flex-wrap:wrap; padding:4px 0; }
-#reminders .mc-history .text-button { color:var(--t2); font-size:13px; padding-inline:2px; }
+#reminders .mc-history .text-button { color:var(--t2); font-size:13px; padding-inline:10px; }
 .mc-history [aria-expanded]::after { content:'▾'; margin-left:6px; }
 .mc-history [aria-expanded=true]::after { content:'▴'; }
 .mc-history [data-message-clear-read] { margin-left:auto; }
@@ -84,7 +84,7 @@
 .mc-action { flex-wrap:wrap; justify-content:flex-end; }
 .mc-actions:not([data-merged=true]) .mc-action { flex-direction:column; gap:0; }
 .mc-actions a { text-decoration:none; }
-#reminders .mc-group .text-button { padding:3px 2px; min-height:28px; font-size:13px; }
+#reminders .mc-group .text-button { padding:4px 10px; min-height:30px; font-size:13px; }
 .mc-actions > .text-button { color:var(--t2); }
 .mc-actions[data-merged=true] { grid-column:1/-1; flex-flow:row wrap; gap:4px 14px; padding-bottom:6px; }
 .mc-settings { margin-top: 12px; padding-bottom: 0; }

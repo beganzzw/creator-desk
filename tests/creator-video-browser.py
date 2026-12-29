@@ -138,10 +138,38 @@ with sync_playwright() as pw:
         return root
       }
       const inspectChannel=()=>wx.inspectCreatorPage(channels)
-      const prepareChannel=()=>wx.autoPreparePublish({...options,site:channels,draft:{assets,materials:{title:'七个参数',body:'视频简介',topics:'#知识'}}})
+      const prepareChannel=(id='first')=>wx.autoPreparePublish({...options,site:channels,draft:{work:{id},assets,materials:{title:'七个参数',body:'视频简介',topics:'#知识'}}})
       setup('',post);const app=mountChannel();check(inspectChannel().hasVideoInput,'shadow file')
       check((await prepareChannel()).ok && writes.join()==='movie.mp4' && app.querySelector('input[placeholder]').value==='七个参数' && app.querySelector('.input-editor').innerText.includes('#知识'),'channel upload title and body')
       await refuses(prepareChannel());check(writes.length===1 && !submissions,'channels duplicate')
+      const siteFor=id=>wx.videoSiteForDraft({work:{id},platform:{id:'channels'}})
+      const second=siteFor('second')
+      const oldFields=[...app.children]
+      const blankFields=()=>{app.querySelector('input[type=file]').value='';app.querySelector('input[placeholder]').value='';app.querySelector('.input-editor').innerText=''}
+      blankFields()
+      await refuses(prepareChannel('second'));check(reads.length===1,'same controls cleared')
+      check(wx.fillCreatorPage(second,{title:'第二条'},{copyOnly:true}).error && !app.querySelector('input[placeholder]').value,'no cross-work copy')
+      app.querySelector('input[type=file]').replaceWith(app.querySelector('input[type=file]').cloneNode())
+      await refuses(prepareChannel('second'));check(reads.length===1,'picker alone replaced')
+      const reopen=()=>{history.pushState(null,'','/platform/post/list');app.replaceChildren();history.pushState(null,'',post);app.innerHTML=markup}
+      reopen();await refuses(prepareChannel());check(reads.length===1,'same work reopened')
+      for (const dirty of ['<span>转码中</span>','<progress></progress>','<video><source src="data:video/mp4,1"></video>','<div role="dialog">确认</div>','<div data-video-id="other">其他稿件</div>']) {
+        app.innerHTML=markup+dirty
+        await refuses(prepareChannel('second'));check(reads.length===1,'busy new editor: '+dirty)
+      }
+      reopen();app.querySelector('.input-editor').innerText='另一篇草稿'
+      await refuses(prepareChannel('second'));check(reads.length===1,'new body occupied')
+      reopen();app.querySelector('input[type=file]').files=dt.files
+      await refuses(prepareChannel('second'));check(reads.length===1,'new video occupied')
+      reopen();modify=()=>app.querySelector('input[placeholder]').value='用户刚才的输入'
+      await refuses(prepareChannel('second'));check(writes.length===1 && reads.length===2 && !globalThis.__deskVideoState.pending.size,'new draft during transfer')
+      reopen();modify=reopen;await refuses(prepareChannel('second'))
+      check(writes.length===1 && reads.length===3 && !globalThis.__deskVideoState.pending.size,'form replaced during transfer')
+      modify=null;await refuses(prepareChannel());check(reads.length===3,'failed second keeps first lock')
+      const simultaneous=await Promise.allSettled([prepareChannel('second'),prepareChannel('second')])
+      check(simultaneous.filter(r=>r.status==='fulfilled').length===1 && reads.length===4 && writes.length===2,'second work exactly once')
+      app.replaceChildren(...oldFields);await refuses(prepareChannel('third'));check(reads.length===4,'old editor reattached')
+      reopen();await refuses(prepareChannel('first'));await refuses(prepareChannel('second'));check(reads.length===4,'work history survives switch')
       setup('',post);mountChannel();mountChannel();await refuses(prepareChannel());check(!reads.length,'two editors')
       setup('',post);mountChannel().querySelector('input[placeholder]').value='原稿';await refuses(prepareChannel());check(!reads.length,'existing channel draft')
       setup('',post);const race=mountChannel();modify=()=>race.querySelector('.input-editor').remove();await refuses(prepareChannel());check(!writes.length,'channels body changed')

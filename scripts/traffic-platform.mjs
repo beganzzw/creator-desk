@@ -5,6 +5,7 @@
  * Their result keeps canonical account for storage, sourceAccount for the original catalog label,
  * observedAccount for the live name, and the original accountBinding.
  * interactive:false is unattended. Resume interactively with the same job and both space fields.
+ * keepOnRetry:true delegates a resumed page again if the first attempt fails transiently.
  * Read TRAFFIC_PLATFORM_JSON=<one JSON object> on stdout or stderr.
  * ok {status:'ok',platform,platformName,account,complete,rows:[{id:string|null,title,url?,metrics:{中文指标:number|null},units:{中文指标:string},source:string}],skipped:[{workId,reason}]}.
  * id is native only (null when unavailable). Server owns final catalog matching. complete indicates verified source coverage.
@@ -19,8 +20,9 @@
  * Protocol fixtures exercise delegated-space resume/replay, ambiguous titles, explicit reader skips,
  * null vs measured zero, official-article query allowlisting, and dedicated reader source labels.
  */
-import { readerReason as safeReason } from './traffic-reader-errors.mjs'
+import { readerReason as safeReason, temporaryReaderReasons } from './traffic-reader-errors.mjs'
 import { accountEntries, inspectAccount } from './browser-account-session.mjs'
+import { readStickerTraffic, verifiedManageUrl } from './sticker-albums.mjs'
 import { open, lstat } from 'node:fs/promises'
 import { metricUnits as units } from '../traffic-metrics.mjs'
 import { isAbsolute } from 'node:path'
@@ -98,6 +100,7 @@ function publicLink(platform, raw) {
   }
   const rules = { bilibili:['bilibili.com',/^\/video\/(?:BV[\w]{10}|av\d+)$/], douyin:['douyin.com',/^\/(?:video|note)\/\d+$/],
     xhs:['xiaohongshu.com',/^\/(?:explore|discovery\/item)\/[0-9a-f]{24}$/i], kuaishou:['kuaishou.com',/^\/short-video\/[\w-]+$/],
+    stickers:['sticker.weixin.qq.com',/^\/album\/[\w-]+$/],
     zhihu:['zhihu.com',/^\/(?:pin|zvideo|video)\/\d+$/], channels:['channels.weixin.qq.com',/^\/platform\/post\/detail\/[\w-]+$/] }
   const rule = rules[platform], path = u.pathname.replace(/\/$/,'')
   if (rule && u.hostname.replace(/^www\./,'')===rule[0] && rule[1].test(path)) return u.origin+path
@@ -138,7 +141,12 @@ function sanitizeRow(r,platform) {
 
 function candidates(work, rows, platform, complete, contentType) {
   const url = publicLink(platform,work.url)
-  if (work.url && !url) return []
+  if (work.url && !url) {
+    if (platform !== 'stickers') return []
+    // The sticker centre and settings page can be saved for listing. Neither identifies a traffic row.
+    const center = new URL(accountEntries.stickers)
+    if (work.url !== center.href && work.url !== center.origin && !verifiedManageUrl(work.url)) return []
+  }
   if (work.id && url && platform !== 'wechat') {
     const link = new URL(url)
     const linkedId = platform === 'youtube' ? link.searchParams.get('v') : link.pathname.split('/').at(-1)
@@ -259,7 +267,7 @@ async function run() {
     if (mode === 'followers') reply = { account: readerAccount, accountId: follower.accountId, rows: [], complete: true }
     else if (job.contentType && job.contentType !== 'video' && !['douyin','xhs','wechat'].includes(platform)) fail('unsupported_platform')
     else if (domestic.has(platform)) reply = await (await import('./traffic-domestic.mjs')).readDomestic(page,{platform,mode,works,account:readerAccount,contentType:job.contentType})
-    else if (platform==='stickers') reply = await (await import('./sticker-albums.mjs')).readStickerTraffic(page,{account:readerAccount})
+    else if (platform==='stickers') reply = await readStickerTraffic(page,{account:readerAccount})
     else reply = await (await import('./traffic-other.mjs')).readOther(page,{platform,account:readerAccount,works})
     if (reply.account !== readerAccount || (accountBinding && reply.accountId != null && reply.accountId !== accountBinding.nativeId)) fail('account_mismatch')
     if (!Array.isArray(reply.rows) || typeof reply.complete !== 'boolean') fail('unverified_result')
@@ -295,6 +303,12 @@ async function run() {
     readFailed = true
     const reason = safeReason(e)
     if (reason !== 'login_required') {
+      if (taskSpaceId && cleanupAllowed && job.keepOnRetry === true && temporaryReaderReasons.has(reason)) {
+        // A resumed page must remain delegated for the same task's one automatic retry.
+        try { await space.handOff() } catch { fail('login_handoff_failed') }
+        handedOff = true
+        throw e
+      }
       // A work-list or detail failure can follow a separately verified account read.
       if (follower && !rechecking && !/account|owner|identity|profile|space/.test(reason)) {
         await verifyAfter()

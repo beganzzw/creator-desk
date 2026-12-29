@@ -19,6 +19,9 @@
   const check = (ok, message) => { if (!ok) throw new Error(message) }
   // Only one mutating operation can own this isolated world at a time.
   let activeSignal
+  // This isolated world lives for one document. sessionStorage also survives reloads
+  // and is copied to new child tabs, so it cannot identify a WeChat photo editor.
+  let photoStarted = false
   function checkAbort() {
     if (activeSignal?.aborted) throw new DOMException('已取消填写', 'AbortError')
   }
@@ -45,6 +48,20 @@
   function writable(el) {
     check(el?.isConnected && !el.matches(':disabled,[readonly]') && !el.closest('[aria-disabled=true],[inert],button,a,[role=button]'), '控件不可编辑')
     return el
+  }
+  const editable = '[contenteditable=true],textarea,input:not([type]),input[type=text]'
+  const label = el => ['name', 'placeholder', 'aria-label', 'data-placeholder', 'id'].map(k => el.getAttribute(k) || '').join(' ')
+  function xhsList(root) {
+    const lists = all(root, '.img-list').filter(el => visible(el) &&
+      all(el, '.img-preview-area').some(visible) &&
+      /^\d+\/\d+$/.test((el.querySelector('.top .status')?.innerText || '').trim()))
+    return lists.length === 1 ? lists[0] : null
+  }
+  function xhsStage1({ id, type, root }) {
+    return id === 'xhs' && type === 'image_set' && !xhsList(root) &&
+      !all(root, '.image-list,.upload-list,.photo-list,[data-image-list],.ant-upload-list').some(visible) &&
+      !all(root, editable).some(visible) &&
+      all(root, '.upload-content,.upload-container,.drag-over').some(el => visible(el) && /上传图片/.test(el.innerText))
   }
   function identify({ platform, channelId, contentType: type }) {
     const id = platform?.id
@@ -82,14 +99,15 @@
         !conflict, '无法确认公众号新建编辑器类型')
       found.add(type)
     }
+    if (id === 'xhs' && type === 'image_set' && !found.size && xhsList(document)) {
+      found.add('image_set')
+    }
     check(found.size === 1 && found.has(type), '无法唯一确认当前编辑器类型')
     const root = one(all(document, '[data-editor-type],[role=tabpanel]').filter(visible), '编辑区域', true) || document
     check(!all(root, 'input[type=file]').some(el => /video\//i.test(el.accept) && !el.closest('[hidden],[inert],[aria-hidden=true]') && type === 'image_set'), '图文编辑器中存在视频上传入口')
     return { id, type, nativeType, root }
   }
 
-  const editable = '[contenteditable=true],textarea,input:not([type]),input[type=text]'
-  const label = el => ['name', 'placeholder', 'aria-label', 'data-placeholder', 'id'].map(k => el.getAttribute(k) || '').join(' ')
   function fields({ id, type, root }) {
     const sticker = id === 'wechat' && type === 'image_set'
     const candidates = all(root, editable).filter(visible)
@@ -115,6 +133,19 @@
   }
   function uploader({ id, type, root }) {
     const sticker = id === 'wechat' && type === 'image_set'
+    const xhsStage2 = id === 'xhs' && type === 'image_set' ? xhsList(root) : null
+    if (xhsStage2) {
+      const input = one(all(xhsStage2, 'input[type=file]').filter(el => el.multiple && !el.disabled &&
+        /image\/|\.(png|jpe?g|webp)/i.test(el.accept) && !/video|audio/i.test(el.accept)), '原图追加入口')
+      return writable(input)
+    }
+    const xhsFirst = xhsStage1({ id, type, root })
+    if (xhsFirst) {
+      const input = one(all(root, 'input[type=file]').filter(el => !el.parentElement.closest('[hidden],[inert],[aria-hidden=true],.cover-upload,.avatar-upload') &&
+        !/封面|头像|cover|avatar/i.test(label(el)) && /image\/|\.(png|jpe?g|webp)/i.test(el.accept) && !/video|audio/i.test(el.accept) &&
+        el.closest('.upload-content,.upload-container,.drag-over')), '原图上传入口')
+      return writable(input)
+    }
     let selector = 'input[type=file]'
     if (sticker) {
       const gallery = one(all(root, '.image-selector'), '公众号贴图区域')
@@ -143,6 +174,14 @@
   function previews(ctx, body) {
     if (ctx.type === 'article') return all(body, 'img')
     if (ctx.id === 'wechat') return all(ctx.root, '.image-selector .image-selector__bottom-list-item')
+    if (ctx.id === 'xhs' && ctx.type === 'image_set') {
+      const list = xhsList(ctx.root)
+      if (list) {
+        return all(list, '.img-preview-area .img-container')
+          .map(box => box.querySelector('img.preview') || box.querySelector('.format-img img') || box.querySelector('img'))
+          .filter(Boolean)
+      }
+    }
     return all(ctx.root, '.image-list img,.image-preview img,img.image-preview,.upload-list img,.photo-list img,.image-item img,[data-image-list] img,[data-image-preview],.ant-upload-list-item-thumbnail img')
   }
   function sources(ctx, body) {
@@ -158,6 +197,14 @@
       }
       if (el.tagName === 'IMG' && (!el.complete || !el.naturalWidth)) return ''
       const src = el.tagName === 'IMG' ? el.src : getComputedStyle(el).backgroundImage.match(/^url\("(.+)"\)$/)?.[1]
+      if (ctx.id === 'xhs' && ctx.type === 'image_set' && el.closest('.img-list .img-preview-area .img-container')) {
+        const box = el.closest('.img-container')
+        if (box.getAttribute('aria-busy') === 'true' || box.querySelector('.uploading,.loading,[role=progressbar]')) return ''
+        // XHS keeps blob:<origin>/... previews and mounts .edit-btn once uploaded.
+        if (src.startsWith(`blob:${location.origin}/`)) {
+          return box.querySelector('.edit-btn,.image-editor-control') ? src : ''
+        }
+      }
       return /^https:\/\//.test(src) ? src : ''
     })
   }
@@ -207,6 +254,13 @@
     if (el.isContentEditable) {
       caret(el)
       checkAbort()
+      if (el.matches('.tiptap.ProseMirror')) {
+        const before = read(el)
+        const dt = new DataTransfer()
+        dt.setData('text/plain', value)
+        el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }))
+        if (read(el) === before + value) return
+      }
       check(el.ownerDocument.execCommand('insertText', false, value), '编辑器不支持插入文字')
     } else {
       const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype
@@ -244,10 +298,22 @@
     const result = { ok: true, channelId: draft.channelId, contentType: ctx.type, nativeType: ctx.nativeType }
     if (ctx.type === 'video') return result
     check(Array.isArray(draft.images) && (ctx.type === 'article' || draft.images.length), '原图清单无效')
+    if (xhsStage1(ctx)) {
+      check(draft.images.length <= 18, '小红书图文最多支持 18 张原图')
+      const { title, body, topics = '' } = draft.materials ?? {}
+      check(typeof title === 'string' && title.trim() && !title.includes('\n') && typeof body === 'string' && body.trim() && !body.includes(slot), '标题或正文无效')
+      check(typeof (Array.isArray(topics) ? topics.join(' ') : topics) === 'string', '话题无效')
+      const input = uploader(ctx)
+      const empty = !input.files?.length && !all(ctx.root, '.uploading,.upload-error,[data-status=uploading],[data-status=error]').some(visible)
+      return { ...result, empty, staged: true, imageCount: 0, title: '', body: '', topics: '' }
+    }
     const f = fields(ctx)
     copy(draft, f)
     if (ctx.id === 'wechat' && ctx.type === 'image_set') {
       check(draft.images.length <= 20 && draft.materials.title.length <= 20 && draft.materials.body.length <= 1000, '公众号贴图数量或文字超限')
+    }
+    if (ctx.id === 'xhs' && ctx.type === 'image_set') {
+      check(draft.images.length <= 18, '小红书图文最多支持 18 张原图')
     }
     const imageCount = previews(ctx, f.body).length
     const input = draft.images.length && uploader(ctx)
@@ -255,8 +321,12 @@
       const container = f.body.ownerDocument.defaultView.frameElement || f.body
       check(input.form === container.closest('form'), '原图入口与正文分属不同表单')
     }
-    const empty = !imageCount && !input?.files?.length && !Object.values(f).some(el => read(el)) &&
+    const photo = ctx.id === 'wechat' && ctx.type === 'image_set'
+    const photoBusy = photo && (all(ctx.root, '.image-selector input[type=file]').some(el => el.files?.length) ||
+      all(ctx.root, '.image-selector [aria-busy=true],.image-selector[aria-busy=true],.image-selector .weui-desktop-loading,.image-selector [role=progressbar],.image-selector progress').some(visible))
+    const empty = !photoBusy && !imageCount && !input?.files?.length && !Object.values(f).some(el => read(el)) &&
       !all(ctx.root, '.uploading,.upload-error,[data-status=uploading],[data-status=error]').some(visible)
+    if (photo && empty && !draft.scheduleOnly) check(!photoStarted, '本页已尝试上传原图，未重复上传。请核对草稿后新建空白贴图。')
     return { ...result, empty, imageCount, title: read(f.title), body: read(f.body), topics: read(f.topics) }
   }
   function accepts(input, file) {
@@ -291,17 +361,108 @@
       busy = false
     }
   }
+  // XHS mounts the title/body form and append uploader only after the first image is selected.
+  async function prepareXhsStaged(draft, files, progress, info) {
+    const ctx1 = identify(draft), url = location.href, firstInput = uploader(ctx1)
+    const hashes = await originals(draft, files, firstInput)
+    checkAbort()
+    const keys = hashes.map(hash => `deskWrittenEditor:${draft.channelId}:${hash}`)
+    check(keys.every(key => sessionStorage.getItem(key) === null), '本标签已尝试上传原图，禁止重试')
+    check(!firstInput.files.length, '上传入口已有其他文件')
+    const transfer0 = new DataTransfer()
+    transfer0.items.add(files[0])
+    sessionStorage.setItem(keys[0], '1')
+    firstInput.files = transfer0.files
+    firstInput.dispatchEvent(new Event('change', { bubbles: true }))
+    let ctx, f, appendInput
+    const seen = []
+    const deadline0 = Date.now() + 30000
+    for (;;) {
+      await sleep(150)
+      checkAbort()
+      check(location.href === url, '编辑页面已改变')
+      check(!all(document, '.upload-error,[data-status=error]').some(visible), '原图上传失败')
+      if (xhsList(document)) {
+        ctx = identify(draft)
+        const rows = sources(ctx, null)
+        const readyFields = all(ctx.root, editable).filter(visible)
+        const hasTitle = readyFields.some(el => /标题|\btitle\b/i.test(label(el)))
+        const hasBody = readyFields.some(el => el.matches('.ProseMirror,.tiptap,#post-textarea') || /正文|描述|简介/.test(label(el)))
+        if (rows.length === 1 && rows[0] && hasTitle && hasBody) {
+          f = fields(ctx)
+          check(!read(f.title) && !read(f.body), '当前编辑器已有文字内容，未继续填写')
+          appendInput = files.length > 1 ? uploader(ctx) : null
+          seen.push(rows[0])
+          await sleep(150)
+          progress?.(1)
+          break
+        }
+      }
+      check(Date.now() < deadline0, '首图上传或编辑页加载超时，禁止重复上传')
+    }
+    const { title, tags, parts } = copy(draft, f)
+    let expected = '', heading = '', topics = ''
+    function verify(pending = false) {
+      checkAbort()
+      check(location.href === url && identify(draft).root === ctx.root, '编辑页面已改变')
+      const current = fields(ctx)
+      check(Object.keys(f).every(k => f[k] === current[k]) && read(f.title) === heading && read(f.topics) === topics, '标题、话题或控件回读不符')
+      const rows = sources(ctx, f.body)
+      check(rows.length >= seen.length && rows.length <= seen.length + Number(pending) && seen.every((src, i) => src === rows[i]), '图片数量或顺序已变化')
+      check(read(f.body) === expected, '正文或文章插图位置回读不符')
+      return rows
+    }
+    verify()
+    for (let i = 1; i < files.length; i++) {
+      const file = files[i]
+      verify()
+      const input = uploader(ctx)
+      check(input === appendInput && accepts(input, file), '原图追加入口已变化')
+      check(!input.files.length || (i > 1 && input.files.length === 1 && input.files[0] === files[i - 1]), '上传入口已有其他文件')
+      const transfer = new DataTransfer()
+      transfer.items.add(file)
+      check(sessionStorage.getItem(keys[i]) === null, '原图已尝试上传')
+      sessionStorage.setItem(keys[i], '1')
+      input.files = transfer.files
+      input.dispatchEvent(new Event('change', { bubbles: true }))
+      const deadline = Date.now() + 30000
+      for (;;) {
+        await sleep(100)
+        const rows = verify(true)
+        check(!all(ctx.root, '.upload-error,[data-status=error]').some(visible), '原图上传失败')
+        if (rows[i]) {
+          check(!seen.includes(rows[i]), '图片预览重复')
+          seen.push(rows[i])
+          await sleep(150)
+          verify()
+          progress?.(seen.length)
+          break
+        }
+        check(Date.now() < deadline, '原图上传回读超时，禁止重复上传')
+      }
+    }
+    if (f.title) { fill(f.title, title); heading = title; verify() }
+    if (f.topics && tags) { fill(f.topics, tags); topics = tags; verify() }
+    if (parts[0]) { fill(f.body, parts[0]); expected += parts[0]; verify() }
+    await sleep(200)
+    verify()
+    const bodyText = read(f.body)
+    return { ...info, empty: false, title, body: bodyText.slice(f.title ? 0 : title.length + 2),
+      topics: tags, imageCount: seen.length, orderedHashes: hashes, bodyParts: [bodyText] }
+  }
   async function prepare(draft, files, progress) {
     const info = inspectForm(draft)
     check(info.empty, '仅允许填写空白图文或文章，禁止重复上传')
+    if (info.staged) return prepareXhsStaged(draft, files, progress, info)
     const ctx = identify(draft), f = fields(ctx), url = location.href
     const { title, tags, parts, refs } = copy(draft, f)
     const previewInput = files?.length && uploader(ctx)
     const gallery = ctx.id === 'wechat' && ctx.type === 'image_set' && previewInput?.closest('.image-selector')
     const hashes = await originals(draft, files, previewInput)
     checkAbort()
-    const keys = hashes.map(hash => `deskWrittenEditor:${draft.channelId}:${hash}`)
+    const keys = gallery ? [] : hashes.map(hash => `deskWrittenEditor:${draft.channelId}:${hash}`)
     check(keys.every(key => sessionStorage.getItem(key) === null), '本标签已尝试上传原图，禁止重试')
+    if (gallery) check(inspectForm(draft).empty && uploader(ctx) === previewInput, '贴图编辑页已变化，未重复上传。')
     const seen = []
     let expected = '', heading = '', topics = ''
     function verify(pending = false) {
@@ -336,9 +497,12 @@
       check(!input.files.length || (i && input.files.length === 1 && input.files[0] === files[i-1]), '上传入口已有其他文件')
       const transfer = new DataTransfer()
       transfer.items.add(file)
-      check(sessionStorage.getItem(keys[i]) === null, '原图已尝试上传')
       // Fence before dispatch, including timeouts and failed uploads. Never replay a selection.
-      sessionStorage.setItem(keys[i], '1')
+      if (gallery) photoStarted = true
+      else {
+        check(sessionStorage.getItem(keys[i]) === null, '原图已尝试上传')
+        sessionStorage.setItem(keys[i], '1')
+      }
       input.files = transfer.files
       input.dispatchEvent(new Event('change', { bubbles: true }))
       const deadline = Date.now() + 30000
@@ -405,6 +569,7 @@
     return { ok: true, scheduledAt: at, timeZone: 'Asia/Shanghai' }
   }
   globalThis.deskWrittenEditor = Object.freeze({
+    get photoStarted() { return photoStarted },
     async inspect(draft) { return inspectForm(draft) },
     async prepare(draft, files, signal, progress) { return exclusive(signal, () => prepare(draft, files, progress)) },
     async schedule(draft, signal) { return exclusive(signal, () => schedule(draft)) },

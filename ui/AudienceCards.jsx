@@ -230,7 +230,7 @@ function AccountSummary({ report, overview, name, parseTime, sync, onCollection,
     <div className="ph"><h3>账号概况</h3><div className="capture-actions">
       <button type="button" className="text-button" data-add-account="">新增账号</button>
       {sync && <OverviewCapture sync={sync} onCollection={onCollection} />}
-      {showCollection && <a className="link-more" href="#analytics?collection=1" onClick={onCollection}>采集工具 ›</a>}
+      {showCollection && <a className="link-more" href="#analytics?collection=1" onClick={onCollection}>采集工具</a>}
     </div></div>
     <div className="insight-content">
       <div className="insight-stats">

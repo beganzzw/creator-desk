@@ -9,7 +9,8 @@ import { basePlatform } from '../content-key.mjs'
 import { publishAction, nonVideo, materialKind, PlatformMaterial } from './PlatformMaterial'
 import { scheduleLabels } from './publish-schedule.mjs'
 import { PublicationSync } from './PublicationSync'
-import { AdvancedBots, isBasePlatform, allChannelsAwaitReview, platformStateChoices, StickerListingLink, Cover, WorkChannelPills, Logo, useDesk } from './shared'
+import { WorkAlerts } from './WorkMonitor'
+import { AdvancedBots, isBasePlatform, allChannelsAwaitReview, platformStateChoices, Cover, WorkChannelPills, Logo, useDesk } from './shared'
 import { Action, FilterSelect, PageHead } from './ViewParts'
 import { Calendar } from './Calendar'
 
@@ -27,16 +28,6 @@ function Search({ filter, setFilter }) {
       value={value} onChange={event => setFilter({ ...filter, query: event.target.value })} />
     {value && <button type="button" className="search-clear" aria-label="清空搜索" onClick={() => setFilter({ ...filter, query: '' })}>×</button>}
   </label>
-}
-
-function stickerListingInfo(work) {
-  const sticker = work.channels.stickers
-  if (!sticker || Object.keys(work.channels).length !== 1) return ''
-  if (sticker.status === 'approved') return '待上架'
-  if (sticker.status !== 'listed') return ''
-  if (!sticker.publishedAt) return '已上架 · 上架日期待确认'
-  const label = sticker.publishedAt.length === 10 ? '上架日期' : '上架时间'
-  return `${label} ${sticker.publishedAt.replace('T', ' ')}`
 }
 
 function matchesPlatform(id, filter) {
@@ -72,9 +63,8 @@ function WorkSummary({ work, entries, compact = false }) {
   const next = entries.map(({ schedule, channel }) => schedule ?? (channel.status === 'planned' && channel.scheduledAt
     ? { label:'仅计划', at:channel.scheduledAt } : null)).filter(Boolean).sort((a,b) => a.at.localeCompare(b.at))[0]
   const date = done.map(e => e.channel.publishedAt).filter(Boolean).sort().at(-1)
-  const sticker = stickerListingInfo(work)
-  const status = sticker || (allChannelsAwaitReview(work) ? '已提交' : entries.length ? `${done.length}/${entries.length} 已发` : '暂无平台')
-  const time = next ? `${next.label} ${shortDate(next.at)}` : !sticker && date ? shortDate(date).slice(0,5) : ''
+  const status = allChannelsAwaitReview(work) ? '已提交' : entries.length ? `${done.length}/${entries.length} 已发` : '暂无平台'
+  const time = next ? `${next.label} ${shortDate(next.at)}` : date ? shortDate(date).slice(0,5) : ''
   return <span className="work-summary">{[!compact && work.series, status, time].filter(Boolean).join(' · ')}</span>
 }
 
@@ -99,7 +89,7 @@ function DistributionCard({ work, archived, platformId, columns, all }) {
   const desk = useDesk()
   const { episodeLabel, platform } = desk
   const entries = all.filter(({ id }) => matchesPlatform(id, platformId))
-  const channel = platformId ? entries[0]?.id : work.channels.stickers?.status === 'approved' ? 'stickers' : undefined
+  const channel = platformId ? entries[0]?.id : undefined
   return <article className="distribution-card" aria-label={work.title}>
     <Action className="distribution-card-media" data-work={work.id} aria-label={`查看作品 · ${work.title}`}>
       <Cover work={work} className="distribution-card-cover" />
@@ -107,6 +97,7 @@ function DistributionCard({ work, archived, platformId, columns, all }) {
     </Action>
     <div className="distribution-card-body">
       <h2><Action className="work-title-btn" data-work={work.id}>{work.title}</Action></h2>
+      <WorkAlerts workId={work.id} />
       <WorkSummary work={work} entries={all} />
     </div>
     <div className="distribution-card-platforms">
@@ -126,7 +117,6 @@ function DistributionCard({ work, archived, platformId, columns, all }) {
       {!entries.length && <span className="gpill">暂未关联平台</span>}
     </div>
     <div className="distribution-card-actions">
-      <StickerListingLink work={work} />
       <MaterialPreview work={work} entries={entries} />
       <Action data-work={work.id}>详情</Action>
       <WorkMenu work={work} archived={archived} channel={channel} />
@@ -138,10 +128,9 @@ const stages = [
   ['ready', '待发布', status => ['prepared', 'pending'].includes(status)],
   ['scheduled', '已排期', status => ['planned', 'booked'].includes(status) || Object.hasOwn(scheduleLabels, status)],
   ['review', '待审核', status => ['queued', 'review'].includes(status)],
-  ['listing', '待上架', status => status === 'approved'],
 ]
 
-export function Distribution({ filter = {}, setFilter, stickerSync, publicationSync, preserveEditingFocus, calendarMonth, setCalendarMonth }) {
+export function Distribution({ filter = {}, setFilter, publicationSync, preserveEditingFocus, calendarMonth, setCalendarMonth }) {
   const { catalog, seriesNames, distributionEntries, live, platform, platformShortNames, matchesWork, byActivity } = useDesk()
   const calendar = filter.view === 'calendar'
   const all = catalog.works
@@ -153,11 +142,6 @@ export function Distribution({ filter = {}, setFilter, stickerSync, publicationS
   const matchesEntry = ({ id, status }) => matchesPlatform(id, filter.platform) &&
     (!filter.status || status === filter.status) && (!stage || stage(status))
   const query = (filter.query ?? '').trim().toLowerCase()
-  function setPlatformFilter(next) {
-    const reset = next.platform && next.platform !== 'stickers'
-    setFilter({ ...next, status: reset && next.status === 'approved' ? '' : next.status,
-      stage: reset && next.stage === 'listing' ? '' : next.stage })
-  }
   const archived = filter.scope === 'archived'
   const showAll = filter.scope === 'all' && !stage
   const candidates = all.filter(work => {
@@ -189,7 +173,7 @@ export function Distribution({ filter = {}, setFilter, stickerSync, publicationS
       <Action className="btn btn-pill btn-sm" data-add-account="">新增账号</Action>
       <Action id="new-plan" className="btn btn-primary btn-sm" data-open-plan="">＋ 登记计划</Action>
     </>} />
-    <PublicationSync sync={publicationSync} stickerSync={stickerSync} preserveEditingFocus={preserveEditingFocus} />
+    <PublicationSync sync={publicationSync} preserveEditingFocus={preserveEditingFocus} />
     <div className="filters publish-filters">
       <div className="filter-pills" role="group" aria-label="发布计划范围">
         <Action className={`filter-pill${showAll ? ' on' : ''}`} aria-pressed={showAll}
@@ -209,10 +193,10 @@ export function Distribution({ filter = {}, setFilter, stickerSync, publicationS
       <Search filter={filter} setFilter={setFilter} />
       <FilterSelect filter={filter} setFilter={setFilter} name="series" label="按系列筛选"
         choices={ [['', '全部系列'], ...seriesNames().map(name => [name, name])] } />
-      <FilterSelect filter={filter} setFilter={setPlatformFilter} name="platform" label="按包含平台筛选"
+      <FilterSelect filter={filter} setFilter={setFilter} name="platform" label="按包含平台筛选"
         choices={ [['', '全部平台'], ...platforms.map(item => [item.id, item.name])] } />
       <FilterSelect filter={filter} setFilter={next => setFilter({ ...next, stage: '' })} name="status" label="按包含状态筛选"
-        choices={ [['', '全部状态'], ...platformStateChoices({ ...catalog.states, planned: '仅计划', ...scheduleLabels }, filter.platform)] } />
+        choices={ [['', '全部状态'], ...platformStateChoices({ ...catalog.states, planned: '仅计划', ...scheduleLabels }, filter.platform).filter(([id]) => !['approved', 'listed'].includes(id))] } />
       {(filter.query || filter.platform || filter.status || filter.series || stage) ?
         <Action className="btn btn-pill btn-sm" data-clear-filter="" onClick={event => {
           event.preventDefault()
@@ -266,10 +250,10 @@ export function ArchiveCard({ work, singleSeries }) {
     </div>
     <div className="archive-body">
       <h2><Action className="work-title-btn" data-work={work.id}>{work.title}</Action></h2>
+      <WorkAlerts workId={work.id} />
       <div className="archive-foot">
         <span className="archive-stage">{workStages[stage]}</span>
         <WorkSummary work={work} entries={entries} compact />
-        <StickerListingLink work={work} />
         {hasReady ? <Action className="text-button launch-btn" {...publishAction(work)}>发布</Action>
           : canDistribute && <Action className="text-button launch-btn" {...publishAction(work)}>分发</Action>}
         <WorkMenu work={work} />

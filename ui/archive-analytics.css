@@ -300,15 +300,223 @@
 .analytics-overview .om-metric:not(:has(.om-bar i)) .om-ranking:has(ol:empty) h4 { display: none; }
 .analytics-overview .om-ranking ol:empty { display: none; }
 
-#analytics-collection {
-  inset: 0 0 0 auto;
-  transform: none;
-  max-width: min(920px, 100vw);
-  max-height: 100dvh;
-  border-radius: 0;
+/* 采集工具。标题和操作固定，只有当前页内容滚动。 */
+#analytics-collection, .album-traffic {
+  --capture-pad: 24px;
+  --capture-muted: #616b78;
+  --capture-success: #18835e;
+  --capture-warn: #985400;
+  --capture-tint: #f5f6f8;
 }
-#analytics-collection .traffic-sync { box-shadow: none; border-radius: 0; }
+#analytics-collection {
+  width: min(754px, calc(100vw - 48px));
+  max-height: calc(100dvh - 44px);
+  overflow: hidden;
+}
+#analytics-collection .traffic-sync {
+  grid-template-rows: auto minmax(0, 1fr); gap: 0; max-height: inherit;
+  padding: 0; border-radius: 0; box-shadow: none; font-variant-numeric: tabular-nums;
+}
 .filter-select-content.analytics-collection-menu { z-index: 52; }
+.capture-toolbar { position: relative; min-width: 0; padding: 18px var(--capture-pad) 0; }
+#analytics-collection .traffic-heading { padding-right: 48px; }
+#analytics-collection .dialog-header { display: contents; }
+#analytics-collection .close-button { position: absolute; right: 20px; top: 20px; width: 32px; height: 32px; }
+#analytics-collection .dialog-header h2 { font-size: 19px; font-weight: 650; }
+.capture-toolbar .capture-actions { gap: 10px; }
+.capture-toolbar .capture-actions button { min-height: 36px; font-size: 13px; }
+.capture-toolbar .btn-primary:disabled { color: #727986; background: var(--capture-tint); opacity: 1; }
+.capture-navigation, .capture-tabs, .cadence-heading { display: flex; align-items: center; }
+.capture-navigation { justify-content: space-between; gap: 12px; margin-top: 10px; border-bottom: 1px solid var(--line); }
+.capture-tabs { gap: 22px; }
+.capture-tabs button {
+  position: relative; padding: 0 1px; min-height: 43px; white-space: nowrap;
+  border: 0; background: transparent; color: var(--capture-muted); font-size: 14px; font-weight: 550;
+}
+.capture-tabs button:hover { color: var(--t1); }
+.capture-tabs button[data-state=active] { color: var(--info); font-weight: 650; }
+.capture-tabs button[data-state=active]::after {
+  content: ''; position: absolute; inset: auto 0 -1px; height: 3px; background: currentColor; border-radius: 3px;
+}
+.capture-next, .cadence-heading { color: var(--capture-muted); font-size: 12px; }
+.capture-next time { margin: 0 3px; font-weight: 550; color: #3b4757; }
+.capture-toolbar .traffic-error { margin-top: 8px; }
+.capture-body { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scroll-padding: 12px; }
+.capture-body > [role=tabpanel] { min-width: 0; padding: 18px var(--capture-pad) 12px; }
+.capture-body > [role=tabpanel]:focus-visible { outline-offset: -4px; }
+.capture-body > [role=tabpanel] > .traffic-status { padding: 0 0 10px; border: 0; }
+.capture-body .traffic-report { padding: 0; border: 0; }
+.capture-body .traffic-report > .traffic-status { align-items: center; padding-bottom: 14px; }
+.capture-body .traffic-report-title > strong { font-size: 16px; }
+.capture-body .traffic-report-title > span, .capture-body .traffic-progress > span > span { color: var(--capture-muted); }
+.capture-body .traffic-progress { gap: 8px; width: 242px; }
+.capture-body .traffic-progress progress:has(+ .capture-segments) {
+  position: absolute; width: 1px; height: 1px; clip-path: inset(50%);
+}
+.capture-segments { display: flex; gap: 3px; height: 6px; }
+.capture-segments i { flex: 1; background: #dce2e9; border-radius: 2px; }
+.capture-segments i[data-status=done] { background: var(--capture-success); }
+.capture-segments i:is([data-status=awaiting_login],[data-status=partial]) { background: #e89a27; }
+.capture-segments i[data-status=failed] { background: var(--crit); }
+.capture-segments i[data-status=running] { background: var(--accent); }
+.capture-body .traffic-attention, .capture-body .traffic-stage { margin: 0 0 14px; }
+.capture-body .traffic-section-heading { margin-bottom: 6px; }
+.capture-body .traffic-issue {
+  align-items: center; padding: 13px 14px; gap: 10px 12px; border: 0; border-radius: 13px; background: #fff6f4;
+}
+.capture-body .traffic-issue[data-status=awaiting_login] { background: #fff8eb; }
+.capture-body .traffic-issue + .traffic-issue { margin-top: 8px; }
+.capture-body .traffic-issue > .lg { align-self: start; }
+.capture-body .traffic-issue-reason { display: inline; font-size: 12px; color: #634840; }
+.capture-body .traffic-issue .traffic-outcome[data-status=awaiting_login], .capture-warning { color: var(--capture-warn); }
+.capture-body .traffic-login-location { color: #745226; margin: 0 0 0 8px; }
+.capture-body .traffic-entry-details { display: inline; margin: 0; }
+.capture-body .traffic-entry-details > summary {
+  display: inline-flex; align-items: center; gap: 6px; margin-left: 12px; color: var(--capture-muted);
+}
+.capture-body .traffic-issue-actions .btn { border: 0; background: var(--accent); color: white; min-height: 34px; }
+.capture-body .traffic-issue-actions .btn:hover:not(:disabled) { background: var(--accent-h); }
+.capture-body .traffic-issue-actions .text-button { color: #62564c; }
+.capture-body .traffic-report-totals {
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); margin: 0 0 8px; padding: 14px 0;
+  background: var(--capture-tint); border: 0; border-radius: 13px; gap: 0;
+}
+.capture-body .traffic-report-totals > div { padding: 0 18px; }
+.capture-body .traffic-report-totals > div + div { border-left: 1px solid #dfe2e7; }
+.capture-body .traffic-report-totals dt { min-height: 0; color: var(--capture-muted); }
+.capture-body .traffic-report-totals dd { display: inline-block; margin: 4px 8px 0 0; font-size: 22px; }
+.capture-body .traffic-report-totals small { white-space: nowrap; color: var(--capture-muted); font-size: 11.5px; }
+.traffic-sync .capture-fold { margin: 0; min-width: 0; border: 0; }
+.traffic-sync .capture-fold + .capture-fold, .traffic-batch + .traffic-batch-history, .traffic-batch + .traffic-batch {
+  border-top: 1px solid var(--line);
+}
+.traffic-batch + .traffic-batch { padding-top: 15px; }
+.traffic-sync .capture-fold > summary {
+  display: flex; gap: 10px; align-items: center; min-height: 48px; padding: 8px 2px;
+  list-style: none; cursor: pointer; font-size: 13.5px; color: var(--t1); font-weight: 550;
+}
+.traffic-sync .capture-fold > summary:hover, .traffic-sync .capture-fold[open] > summary { color: var(--info); }
+.capture-fold > summary::-webkit-details-marker, .capture-body .traffic-entry-details > summary::-webkit-details-marker { display: none; }
+.capture-fold > summary::after, .capture-body .traffic-entry-details > summary::after {
+  content: ''; flex: none; width: 6px; height: 6px; border: solid var(--capture-muted);
+  border-width: 0 1.5px 1.5px 0; transform: translateY(-2px) rotate(45deg);
+}
+.capture-fold[open] > summary::after, .capture-body .traffic-entry-details[open] > summary::after { transform: translateY(2px) rotate(225deg); }
+.capture-fold > summary > span:first-child { margin-right: auto; }
+.capture-fold > summary b { font-weight: 500; background: #eef1f4; font-size: 12px; border-radius: 6px; padding: 2px 6px; margin-left: 4px; }
+.capture-fold-meta { display: flex; align-items: center; justify-content: end; flex-wrap: wrap; gap: 3px 6px; font-size: 12px; color: var(--capture-muted); font-weight: 400; text-align: right; }
+.capture-fold-meta .lg { width: 16px; height: 16px; }
+.capture-body .traffic-batch-history > .traffic-report { padding-inline-start: 14px; border-left: 2px solid var(--line); }
+.capture-body .traffic-result-entry { overflow-wrap: anywhere; }
+.capture-body .traffic-outcome[data-status=done] { color: var(--capture-success); }
+.capture-body .traffic-result-summary { padding-block: 9px; }
+.capture-body .traffic-entry-identity > span { color: var(--capture-muted); }
+.cadence-heading { justify-content: space-between; margin-bottom: 6px; }
+.cadence-heading strong { color: var(--t1); font-size: 14px; }
+.cadence-heading > span { display: none; }
+.capture-body .traffic-cadence th { font-weight: 500; color: var(--capture-muted); white-space: normal; }
+.capture-body .traffic-cadence :is(td,th) { padding: 10px 4px; }
+.capture-body .traffic-cadence th:first-child { width: 42%; }
+.traffic-cadence :is(td,th):not(:first-child) { text-align: center; }
+.cadence-account { display: flex; align-items: center; min-width: 0; gap: 9px; line-height: 1.45; }
+.cadence-account > div { min-width: 0; }
+.cadence-account > div > span:first-child { font-weight: 550; }
+.cadence-account .traffic-outcome, .cadence-account .cadence-boosted { display: inline-block; margin-left: 6px; font-size: 12px; }
+.cadence-boosted { color: var(--info); }
+.traffic-cadence .work-sub { display: inline-block; margin-left: 8px; font-size: 11.5px; color: var(--capture-muted); }
+.capture-form { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.capture-form .traffic-fields { align-items: end; }
+.capture-form:has(.traffic-fields) { flex-direction: column-reverse; }
+.capture-form .traffic-registration { gap: 10px; }
+.capture-accounts h3 { font-size: 14px; margin: 16px 0 8px; }
+.capture-body .traffic-account-record { margin: 0; padding: 4px 0; }
+.capture-body .traffic-account > summary > .lg { flex: none; margin: 0; }
+.capture-body .traffic-account-record > details + details { margin: 0; }
+.capture-body .traffic-account > summary { overflow-wrap: anywhere; min-height: 44px; }
+.capture-account-title { margin-right: auto; font-weight: 450; min-width: 0; }
+.capture-account-title strong { font-weight: 600; }
+.capture-account-count { display: inline-block; line-height: 1.5; color: var(--capture-muted); }
+.capture-form .text-button:disabled { color: var(--capture-muted); }
+.capture-body .traffic-account .capture-warning { font-size: 12px; flex: none; }
+.capture-body .capture-days > summary { color: var(--capture-muted); padding-left: 31px; font-size: 12px; }
+.capture-inventory { padding: 0 0 12px 31px; font-size: 13px; }
+.capture-inventory > p { margin-bottom: 8px; }
+.capture-body .traffic-account table { table-layout: fixed; font-size: 12px; }
+.capture-body .traffic-account table :is(th, td) { padding: 8px 6px; white-space: normal; }
+.capture-body .traffic-account table th:nth-child(2) { width: 85px; }
+.capture-body .traffic-account ul { padding-left: 31px; margin: 0 0 10px; list-style: none; font-size: 12px; }
+.capture-body .traffic-account li { line-height: 1.7; overflow-wrap: anywhere; }
+.capture-body .traffic-account li + li { margin-top: 6px; }
+.capture-body .traffic-account .traffic-item-metric { max-width: 100%; overflow-wrap: anywhere; }
+@media (max-width: 700px) {
+  #analytics-collection {
+    --capture-pad: 16px;
+    inset: 0; transform: none; width: 100%; max-width: none; height: 100dvh; max-height: 100dvh; border-radius: 0;
+  }
+  #analytics-collection .traffic-sync { height: 100%; }
+  #analytics-collection .dialog-header h2 { font-size: 18px; }
+  #analytics-collection .close-button { top: 8px; right: 8px; width: 44px; height: 44px; background: var(--capture-tint); }
+  .capture-toolbar { padding-top: 8px; }
+  .capture-toolbar .capture-actions button { min-height: 44px; padding-inline: 10px; font-size: 12.5px; }
+  .capture-toolbar .capture-actions .btn-primary { position: absolute; top: 60px; right: var(--capture-pad); }
+  .capture-navigation { margin-top: 8px; padding-bottom: 5px; }
+  .capture-tabs { gap: clamp(10px, 3vw, 20px); }
+  .capture-tabs button { font-size: 13px; min-height: 44px; }
+  .capture-tabs button[data-state=active]::after { bottom: -6px; }
+  .capture-next { display: none; }
+  .capture-body > [role=tabpanel] { padding-top: 14px; }
+  .capture-body .traffic-report > .traffic-status { display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; }
+  .capture-body .traffic-progress { width: 100%; gap: 5px; }
+  .capture-body .traffic-issue { grid-template-columns: 20px minmax(0,1fr); padding: 12px; gap: 4px 8px; }
+  .capture-body .traffic-issue .traffic-entry-identity { margin-bottom: 3px; }
+  .capture-body .traffic-issue-actions { justify-content: start; grid-column: 2; }
+  .capture-body .traffic-issue-actions :is(.btn,.text-button), .capture-body .traffic-section-heading .text-button { min-height: 44px; }
+  .capture-body .traffic-entry-details > summary { font-size: 12px; min-height: 34px; }
+  .capture-body .traffic-report-totals { grid-template-columns: repeat(auto-fit, minmax(30%,1fr)); padding: 12px 0; }
+  .capture-body .traffic-report-totals > div { padding-inline: 9px; }
+  .capture-body .traffic-report-totals dt { font-size: 11.5px; }
+  .capture-body .traffic-report-totals dd { display: block; margin: 4px 0 1px; }
+  .capture-body .traffic-report-totals small { display: block; font-size: 11px; white-space: normal; }
+  .capture-body .traffic-batch-history > .traffic-report { padding-inline-start: 7px; }
+  .capture-body .traffic-result-summary { padding-block: 11px; }
+  .capture-body .traffic-coverage dl { gap: 4px 10px; }
+  .traffic-sync .capture-fold > summary { font-size: 13px; }
+  .capture-fold-meta { font-size: 11.5px; }
+  .cadence-heading > span { display: block; }
+  .capture-body .traffic-cadence th:first-child { width: 41%; }
+  .capture-body .traffic-cadence :is(td,th) { padding: 7px 2px; font-size: 12px; }
+  .cadence-account { align-items: start; gap: 6px; }
+  .cadence-account > div > span:first-child { display: block; }
+  .cadence-divider { display: none; }
+  .cadence-account .traffic-outcome, .cadence-account .cadence-boosted { display: block; margin-left: 0; }
+  .traffic-cadence time { display: block; }
+  .traffic-cadence .work-sub { margin-left: 0; }
+  .capture-inventory { padding-left: 0; }
+  .capture-body .traffic-account > summary { padding-block: 10px; }
+  .capture-count-separator { display: none; }
+  .capture-account-count { display: block; margin-top: 3px; font-size: 12px; }
+  .capture-body .traffic-account table th:nth-child(2) { width: 66px; }
+  .capture-body .traffic-account td .text-button { padding-inline: 2px; min-height: 44px; }
+  .capture-body .traffic-item-metric { display: block; margin-right: 0; }
+  .capture-form :is(button,input,select) { min-height: 44px; }
+  .capture-form .traffic-registration:has(.traffic-fields) { width: 100%; }
+  .capture-form .traffic-fields { grid-template-columns: minmax(0,1fr) auto; display: grid; gap: 6px; }
+  .capture-form .traffic-fields label:first-child { grid-column: 1 / -1; }
+  .capture-form .traffic-fields :is(input,select) { width: 100%; }
+}
+@media (max-width: 374px) {
+  #analytics-collection { --capture-pad: 13px; }
+  .capture-toolbar .capture-actions .btn-primary { padding-inline: 8px; }
+  .capture-tabs { gap: 10px; }
+  .capture-body .traffic-report-totals > div { padding-inline: 7px; }
+  .capture-body .traffic-report-totals dt { font-size: 11px; }
+  .capture-body .traffic-entry-details > summary { margin-left: 6px; }
+}
+@media (max-width: 326px) {
+  .capture-tabs { gap: 6px; }
+  .capture-tabs button { font-size: 12px; }
+  .capture-toolbar .capture-actions .btn-primary { font-size: 12px; }
+}
 
 .fan-analysis, .fa-charts { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); min-width: 0; }
 .fan-analysis { container-type: inline-size; font-size: 13px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }

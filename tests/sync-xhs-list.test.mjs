@@ -22,7 +22,7 @@ test('only explicit labels classify status, never title, time alone or missing m
 })
 
 // A read-only DOM double. No real user, storage, network or browser process.
-function fixture({ identities = [job.nativeId, job.nativeId], wrongProfile = false, login = false, nativeCard = false, name = job.account, scroll, filter = false } = {}) {
+function fixture({ identities = [job.nativeId, job.nativeId], wrongProfile = false, login = false, nativeCard = false, name = job.account, scroll, filter = false, notes, publishedNotes = notes } = {}) {
   const calls = []
   const node = (innerText, map = {}) => ({ innerText, getClientRects: () => [1], querySelectorAll: selector => map[selector] || [] })
   const card = node('', { '.note-card__title': [node('测试笔记')], '.note-card__time': [node('定时发布 2026-01-02 09:00:00')],
@@ -33,10 +33,23 @@ function fixture({ identities = [job.nativeId, job.nativeId], wrongProfile = fal
     card.querySelectorAll=sel=>sel.includes('play_time_wrap')?[node('00:45')]:sel.endsWith('.play')?[node('▶')]:query(sel)
     card.getAttribute=()=>JSON.stringify({noteTarget:{value:{noteId:cardId}}})
   }
-  const cards = [card], active = node(scroll ? '全部笔记(2)' : '全部笔记(1)')
+  const makeCard = ({ id = cardId, time = '2026-12-29 05:02', labels = [], permission }) => {
+    const item = node('', { '.note-card__title': [node('违规、已删除和已恢复正常')], '.note-card__time': [node(time)],
+      '.permission_msg': permission ? [node(permission)] : [] })
+    const query = item.querySelectorAll
+    item.querySelectorAll = selector => selector.includes('.note-card__row--time') ? [node([...labels, time].join('\n'))] : query(selector)
+    item.getAttribute = () => JSON.stringify({ noteTarget: { value: { noteId: id } } })
+    return item
+  }
+  const cards = notes ? notes.map(makeCard) : [card], active = node(`全部笔记(${scroll ? 2 : cards.length})`)
   const published = node('已发布')
   published.closest = () => null
-  published.click = () => { calls.push('filter'); active.innerText = '已发布(1)'; cards.splice(0, 1) }
+  published.click = () => {
+    calls.push('filter')
+    if (publishedNotes) cards.splice(0, cards.length, ...publishedNotes.map(makeCard))
+    else cards.splice(0, 1)
+    active.innerText = `已发布(${cards.length})`
+  }
   card.scrollIntoView = () => {
     calls.push('scroll')
     if (scroll === 'stuck') return
@@ -93,6 +106,52 @@ test('scrolls to total and confirms only matching IDs through the published filt
   assert.deepEqual(Array.from(rows, r => r.status), ['scheduled', 'published'])
   assert.equal(rows[1].verifiedBy, '已发布')
   for (const scroll of ['stuck', 'duplicate']) assert.equal((await collectXhsList(job, fixture({ scroll }))).complete, false)
+})
+
+test('monitor 只采信卡片状态和权限，按平台 ID 合并并保留全部页独有的异常', async () => {
+  const notes = [
+    { permission: '仅自己可见' }, { labels: ['笔记违规', '不予推荐'] }, { labels: ['已下架'] },
+    { labels: ['已删除'] }, { labels: ['定时发布'] }, { labels: ['已置顶', '原创'], time: '2026年12月28日 18:20' },
+    { labels: ['笔记状态正常'] }, { labels: ['已恢复正常'] }, {}, { labels: ['审核中'] }
+  ].map((note, i) => ({ ...note, id: String(i).repeat(24) }))
+  const publishedNotes = notes.filter((_, i) => ![2, 3, 8, 9].includes(i)).reverse()
+  const { rows, complete } = await collectXhsList({ accountBinding: binding, monitor: true }, fixture({ notes, publishedNotes, filter: true }))
+  assert.equal(complete, true)
+  assert.deepEqual(rows.map(r => r.id), notes.map(n => n.id))
+  assert.deepEqual(rows.map(r => r.monitor), [
+    { flags: ['private'], evidence: '仅自己可见', clear: false },
+    { flags: ['violation', 'limited'], evidence: '笔记违规 不予推荐', clear: false },
+    { flags: ['removed'], evidence: '已下架', clear: false }, { flags: ['deleted'], evidence: '已删除', clear: false }, null,
+    { flags: [], evidence: '已发布', clear: false }, { flags: [], evidence: '笔记状态正常', clear: true },
+    { flags: [], evidence: '已恢复正常', clear: true }, null, null
+  ])
+})
+
+test('monitor 保留明确违规标签附带的原因', async () => {
+  const notes = [{ id:cardId, labels:['违规：品牌推广', '限制推荐'] }]
+  const { rows } = await collectXhsList({...job,monitor:true},fixture({notes}))
+  assert.deepEqual(rows[0].monitor,{flags:['violation','limited'],evidence:'违规：品牌推广 限制推荐',clear:false})
+})
+
+test('monitor 不将推测、可见范围、单项恢复或未知状态判定为违规或整体正常', async () => {
+  const notes = ['涉嫌违规', '仅粉丝可见', '已恢复推荐', '已恢复展示', '已恢复公开', '已解除限制', '已恢复', '推荐正常', '状态待确认', '未违规']
+    .map((permission, i) => ({ id: String(i).repeat(24), permission }))
+  notes.push({ id: cardId, permission: '正常' })
+  const input = { ...job, monitor: true }
+  const { rows } = await collectXhsList(input, fixture({ notes, filter: true }))
+  assert.deepEqual(rows.map(r => r.monitor), notes.map(() => null))
+  const conflict = await collectXhsList(input, fixture({ notes: [{ labels: ['状态正常'] }], publishedNotes: [{ permission: '仅自己可见' }], filter: true }))
+  assert.deepEqual(conflict.rows[0].monitor, { flags: ['private'], evidence: '状态正常 仅自己可见', clear: false })
+})
+
+test('monitor 翻页核实普通笔记，拒绝账号切换，默认回执不带监控字段', async () => {
+  const input = { ...job, monitor: true }
+  const { rows } = await collectXhsList(input, fixture({ scroll: 'more', filter: true }))
+  assert.deepEqual(rows, [{ id: cardId, monitor: null }, { id: 'c'.repeat(24), monitor: { flags: [], evidence: '已发布', clear: false } }])
+  await assert.rejects(collectXhsList(input, fixture({ identities: [job.nativeId, cardId] })), /account_mismatch/)
+  const receipt = await collectXhsList(job, fixture({ notes: [{}], filter: true }))
+  assert.equal(receipt.rows[0].status, 'published')
+  assert.equal('monitor' in receipt.rows[0], false)
 })
 
 test('reject missing and contradictory identities before launching', async () => {

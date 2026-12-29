@@ -134,14 +134,17 @@ class PublishBrowser(unittest.TestCase):
         def item(key, series, episode):
             return {**CATALOG['works'][0], 'id':key, 'title':'作品'+key, 'episode':episode, 'series':series}
         catalog['works'] = [item('ten','甲','10'),item('one','甲','01'),item('two','甲','2'),item('second','甲','02'),
-                            item('b','乙','01'),item('c','丙','01'),item('d','丁','01')]
+                            item('eleven','甲','第十一期'),item('b','乙','01'),item('c','丙','01'),item('d','丁','01')]
         catalog['works'][0]['videoUpdatedAt'] = 10
         self.context.route('**/api/catalog', lambda route: route.fulfill(json=catalog))
         self.page.goto(os.environ['DESK_TEST_URL'] + '/#overview')
         hero = self.page.locator('.hero')
         def selected(key, series='甲'):
             expect(hero.locator('h1')).to_have_text('作品'+key)
-            expect(hero.locator('.ct.on')).to_have_text(series+' - 作品'+key)
+            expect(hero.get_by_role('combobox',name='全部系列').locator(':scope > span').first).to_have_text(series+' - 作品'+key)
+            expect(hero.locator('.hero-series-picker .hero-option')).to_be_hidden()
+            expect(hero.locator('.hero-foot .btn-primary')).to_have_text('发布到 小红书')
+            expect(hero.locator('.hero-foot [data-channel=xhs]')).to_have_attribute('data-enqueue-work', key)
             expect(hero.locator('[data-launch]')).to_have_count(0)
             for selector in ('[data-method=manual]', ':not([data-method])'):
                 expect(hero.locator('.hero-foot [data-enqueue-work]' + selector)).to_have_attribute('data-enqueue-work', key)
@@ -152,19 +155,29 @@ class PublishBrowser(unittest.TestCase):
         selected('two')
         prev.press('ArrowLeft')
         selected('second')
-        hero.get_by_role('button',name='乙 - 作品b').click()
+        series = hero.get_by_role('combobox', name='全部系列')
+        series.click()
+        expect(self.page.get_by_role('option')).to_have_count(4)
+        self.page.get_by_role('option', name='乙 - 作品b').click()
+        expect(series).to_be_focused()
         selected('b','乙')
         expect(hero.locator('.hero-pager')).to_have_count(0)
-        hero.get_by_role('button',name='甲 - 作品second').click()
+        series.click()
+        self.page.get_by_role('option',name='甲 - 作品second').click()
         selected('second')
         prev.click()
         selected('one')
         prev.click()
+        selected('eleven')
+        prev.click()
         selected('ten')
-        hero.get_by_role('button',name='同系列下一件作品').click()
+        next_work = hero.get_by_role('button', name='同系列下一件作品')
+        next_work.click()
+        selected('eleven')
+        next_work.click()
         selected('one')
         self.page.set_viewport_size({'width':390,'height':844})
-        stage = hero.locator('.stage')
+        stage = hero.locator('.hero-body')
         stage.dispatch_event('touchstart',{'touches':[{'identifier':1,'clientX':260,'clientY':155}]})
         stage.dispatch_event('touchend',{'touches':[],'changedTouches':[{'identifier':1,'clientX':80,'clientY':156}]})
         selected('second')
@@ -173,6 +186,97 @@ class PublishBrowser(unittest.TestCase):
         selected('d','丁')
         self.assertTrue(hero.evaluate('c=>c.scrollWidth <= c.clientWidth+1'))
         self.assertEqual(self.posts, [])
+
+    def test_focus_channels_share_labels_and_keep_each_action(self):
+        catalog = copy.deepcopy(CATALOG)
+        catalog['states'].update(published='已发布', booked='已预约（手动登记）')
+        catalog['platforms'] += [
+            {'id': 'xhs__image_set', 'name': '小红书 · 图文'},
+            {'id': 'channels', 'name': '微信视频号'},
+            {'id': 'wechat', 'name': '微信公众号'},
+            {'id': 'wechat__image_set', 'name': '微信公众号 · 图文'},
+        ]
+        day = self.page.evaluate("new Date().toLocaleDateString('sv-SE', {timeZone:'Asia/Shanghai'})")
+        writes = []
+        self.page.on('request', lambda r: writes.append(r.method) if r.method != 'GET' else None)
+        current = dict(CATALOG['works'][0], title='刚刚做好的新作品', videoUpdatedAt=100, video={'href':'/asset/clip.mp4'}, channels={
+            'xhs': {'status': 'published'}, 'channels': {'status': 'published'},
+            'wechat': {'status': 'prepared'},
+            'wechat__image_set': dict(status='prepared', contentType='image_set', title='测试图文',
+                                      body='图文正文', materialKey='green', images=[dict(order=1, href='/asset/green')]),
+            'xhs__image_set': {'status': 'booked', 'contentType': 'image_set', 'scheduledAt': day+'T23:59'},
+        })
+        schedule = [dict(CATALOG['works'][1], id='slot'+str(i), title='预约作品'+str(i), channels={
+            'xhs': {'status': 'booked', 'scheduledAt': day+f'T{i:02}:15'}}) for i in range(15)]
+        catalog['works'] = [current, *schedule]
+        self.context.route('**/api/catalog', lambda route: route.fulfill(json=catalog))
+        self.context.route('**/asset/**', lambda route: route.fulfill(status=204))
+        self.context.route('**/api/creative-sessions?*', lambda route: route.fulfill(json={'items': [], 'preferences': {}}))
+        self.page.set_viewport_size({'width': 2048, 'height': 1111})
+        self.page.goto(os.environ['DESK_TEST_URL'] + '/#overview')
+        hero = self.page.get_by_role('region', name='焦点作品')
+        expect(hero.locator('h1')).to_have_text(current['title'])
+        expect(hero.locator('.hero-foot .btn-primary')).to_have_text('选择平台发布')
+        expect(hero.locator('.hero-channel-set')).to_have_count(3)
+        expect(hero.locator('.hero-channel-set > span')).to_have_text(['已发布 2/5', '已备稿 2', '已预约（手动登记）'])
+        expect(hero.locator('.pl')).to_have_count(5)
+        for key, name in [('xhs', '小红书 · 视频'), ('channels', '视频号 · 视频'), ('wechat','公众号 · 视频'),
+                          ('wechat__image_set','公众号 · 图文'), ('xhs__image_set','小红书 · 图文')]:
+            link = hero.get_by_role('button', name=name)
+            expect(link).to_have_attribute('data-channel', key)
+            if key.startswith('wechat'):
+                expect(link).to_have_attribute('data-enqueue-work', 'one')
+                expect(link).to_have_attribute('data-method', 'manual')
+            else:
+                expect(link).to_have_attribute('data-work', 'one')
+                self.assertIsNone(link.get_attribute('data-enqueue-work'))
+        expect(hero.locator('[title],[role=tooltip],.tagz,.ctabs')).to_have_count(0)
+        for key in ('wechat__image_set', 'wechat', 'xhs__image_set', 'xhs', 'channels'):
+            button = hero.locator(f'.pl[data-channel="{key}"]')
+            button.click()
+            if key.startswith('wechat'):
+                dialog = self.page.locator('#agent-enqueue-form')
+                expect(dialog.locator('input[name=platforms]:checked')).to_have_value(key)
+            else:
+                dialog = self.page.locator('#detail')
+                expect(dialog).to_be_visible()
+            expect(dialog).to_have_attribute('data-work-id', current['id'])
+            self.page.keyboard.press('Escape')
+            expect(dialog).to_have_count(0)
+            expect(button).to_be_focused()
+        events = self.page.locator('.focus-event')
+        expect(events).to_have_count(16)
+        self.assertLess(hero.bounding_box()['height'], 405)
+        days = self.page.locator('.focus-days')
+        self.assertTrue(days.evaluate('e=>e.scrollHeight>e.clientHeight'))
+        events.last.focus()
+        expect(events.last).to_be_in_viewport()
+        self.assertGreater(days.evaluate('e=>e.scrollTop'), 0)
+        for w in (390, 360):
+            self.page.set_viewport_size({'width':w, 'height':800})
+            self.page.evaluate('window.scrollTo(0,0)')
+            expect(hero).to_be_in_viewport()
+            self.assertLess(hero.bounding_box()['y'] + hero.bounding_box()['height'], 800)
+            self.assertTrue(hero.evaluate('e=>e.scrollWidth<=e.clientWidth+1'))
+            self.assertTrue(days.evaluate('e=>e.scrollHeight<=e.clientHeight+1'))
+        hero.get_by_role('button', name='同系列下一件作品').click()
+        expect(hero.locator('.hero-foot .btn-primary')).to_have_text('继续创作')
+        expect(hero.get_by_role('button', name='分发到更多平台')).to_be_visible()
+        create = hero.get_by_role('button', name='继续创作')
+        selected = create.get_attribute('data-work')
+        self.assertEqual(selected, 'slot0')
+        with self.page.expect_request('**/api/creative-sessions?workId=' + selected):
+            create.click()
+        detail = self.page.locator('#detail')
+        expect(detail).to_have_attribute('data-work-id', selected)
+        expect(detail.locator('#detail-title')).to_have_text('预约作品0')
+        expect(detail.get_by_role('button', name='AI 创作', exact=True)).to_have_attribute('aria-expanded', 'true')
+        expect(detail.locator('#work-sessions')).to_contain_text('暂无关联会话')
+        self.page.keyboard.press('Escape')
+        expect(detail).to_have_count(0)
+        expect(create).to_be_focused()
+        self.assertEqual(self.posts, [])
+        self.assertEqual(writes, [])
 
     def test_overview_shows_accounts_inside_platform_cards_and_navigates(self):
         day = self.page.evaluate("new Date().toLocaleDateString('sv-SE', {timeZone:'Asia/Shanghai'})")

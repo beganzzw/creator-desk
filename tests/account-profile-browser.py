@@ -421,6 +421,9 @@ class AccountProfiles(unittest.TestCase):
         expect(dialog).to_have_count(0)
         self.page.clock.fast_forward(16000)
         self.assertEqual(len(self.posts), 4)
+        # The page has already cancelled both fetches. Release the intercepted routes before closing Playwright.
+        for route in self.pending_bindings:
+            route.abort('aborted')
 
     def test_wait_expires_or_ends_on_context_change(self):
         self.bindings = self.bindings[:1]  # ego-two is free for a legitimate switch

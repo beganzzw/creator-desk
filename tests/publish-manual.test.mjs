@@ -83,6 +83,29 @@ after(async () => {
   rmSync(dir,{recursive:true,force:true})
 })
 
+test('独立专辑可新建和撤销登记，两个流量接口分开读取且禁止表情自动策略', async () => {
+  const local = (path, body, status) => request(path, body, status, { origin })
+  const album = await local('/api/works', { title: '插画专辑', series: '表情', platform: 'stickers' }, 201)
+  const find = catalog => catalog.works.find(w => w.id === album.id)
+  assert.deepEqual(find(album.catalog).channels, { stickers: { status: 'pending' } })
+  await local('/api/accounts', { action: 'add', platform: 'stickers', account })
+  const record = { workId: album.id, platform: 'stickers', account, status: 'listed', publishedAt: past }
+  const listed = find(await local('/api/plans', record))
+  assert.equal(listed.channels.stickers.status, 'listed')
+  const media = await local('/api/traffic-sync')
+  const albums = await local('/api/sticker-traffic')
+  assert.equal(media.eligible.some(e => e.platform === 'stickers'), false)
+  assert.deepEqual(albums.eligible.map(e => e.workId), [album.id])
+  assert.equal(albums.strategy, 'off')
+  await local('/api/sticker-traffic', { action: 'settings', strategy: 'smart' }, 400)
+  await local('/api/sticker-traffic', { action: 'start', mode: 'works', platform: 'xhs', workIds: [album.id] }, 400)
+  assert.deepEqual(await local('/api/sticker-traffic'), albums)
+  assert.deepEqual(await local('/api/traffic-sync'), media)
+  const reset = find(await local('/api/plans', { ...record, remove: true }))
+  assert.deepEqual(reset.channels, { stickers: { status: 'pending' } })
+  assert.deepEqual(tasks(), [])
+})
+
 const titlePath = '/api/publish-title'
 const ordinary = platform => request('/api/publish?' + new URLSearchParams({workId,platform}))
 
@@ -277,6 +300,33 @@ test('小红书立即视频用原素材换取预约指纹，已有回执任务�
   assert.equal(saved.verified,false)
   await draft(platform,options,409)
   assert.deepEqual(plan(platform),saved)
+})
+
+test('同一作品的小红书视频已预约时，图文回读可独立绑定时间及笔记 ID', async () => {
+  await request('/api/accounts',{action:'add',platform:'xhs',account},200,{origin})
+  const before = tasks()
+  const video = await draft('xhs',{scheduledAt:future})
+  await request(endpoint,{...payload(video),reportedWorkId:'0123456789abcdef01234567'})
+  const savedVideo = plan('xhs')
+  const platform = 'xhs__image_set', scheduledAt = '2099-12-01T10:20'
+  const original = await draft(platform)
+  const booking = await draft(platform,{scheduledAt,materialKey:original.sourceMaterialKey})
+  assert.equal(booking.sourceMaterialKey,original.sourceMaterialKey)
+  assert.notEqual(booking.materialKey,original.materialKey)
+  assert.equal(plan(platform),null)
+  const body = {...payload(booking),reportedWorkId:'123456789abcdef012345678',reviewStatus:'reviewing'}
+  await request(endpoint,{...body,materialKey:original.materialKey},409)
+  await request(endpoint,body)
+  const saved = plan(platform)
+  assert.equal(saved.status,'booked')
+  assert.equal(saved.reviewStatus,'reviewing')
+  assert.equal(saved.scheduledAt,scheduledAt)
+  assert.equal(saved.reportedWorkId,body.reportedWorkId)
+  assert.equal(saved.contentType,'image_set')
+  assert.equal(saved.verified,false)
+  assert.equal(saved.publishedAt,undefined)
+  assert.deepEqual(plan('xhs'),savedVideo)
+  assert.deepEqual(tasks(),before)
 })
 
 test('重复登记不能给已验证记录补写标题或覆盖原证据', async () => {
@@ -520,4 +570,75 @@ test('文章与图文跨平台自动复用同类型素材与文案，登记回�
   const zhChannel = cat.works.find(w => w.id === soloWorkId).channels.zhihu__article
   assert.equal(zhChannel.status, 'published')
   assert.deepEqual(zhChannel.assetErrors ?? [], [])
+})
+
+test('扩展选作品接口 /api/publish-works 仅返回轻量自媒体作品，排除微信表情且不泄露路径或分析数据', async () => {
+  const local = (path, body, status = 200) => request(path, body, status, { origin })
+  const album = await local('/api/works', { title: '纯表情测试专辑', series: '表情', platform: 'stickers' }, 201)
+
+  const extRes = await fetch(origin + '/api/publish-works', { headers: { origin: extension } })
+  assert.equal(extRes.status, 200)
+  assert.equal(extRes.headers.get('access-control-allow-origin'), extension)
+  const data = await extRes.json()
+
+  // 拒绝外来 Origin，且不允许扩展向该只读接口发 POST
+  const foreign = await fetch(origin + '/api/publish-works', { headers: { origin: 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } })
+  assert.equal(foreign.status, 403)
+  const extPost = await fetch(origin + '/api/publish-works', { method: 'POST', headers: { origin: extension, 'content-type': 'application/json' }, body: '{}' })
+  assert.equal(extPost.status, 403)
+
+  // 严格排除微信表情平台和纯表情作品
+  assert.equal(data.platforms.some(p => p.id === 'stickers' || p.basePlatform === 'stickers'), false)
+  assert.equal(data.works.some(w => w.id === album.id), false)
+  assert.equal(data.works.some(w => w.channels.some(ch => ch.id === 'stickers' || ch.basePlatform === 'stickers')), false)
+
+  // 校验字段结构与零泄露
+  const raw = JSON.stringify(data)
+  assert.equal(raw.includes(dir), false)
+  assert.equal(raw.includes(folder), false)
+  for (const forbidden of ['snapshots', 'followerSnapshots', 'followerChanges', 'agentTasks', 'creativeDrafts', 'copyFile']) {
+    assert.equal(raw.includes(`"${forbidden}"`), false, `should not leak ${forbidden}`)
+  }
+
+  const mainWork = data.works.find(w => w.id === workId)
+  const soloWork = data.works.find(w => w.id === soloWorkId)
+  assert.ok(mainWork && soloWork)
+  assert.ok(Number.isFinite(mainWork.materialUpdatedAt) && mainWork.materialUpdatedAt > 0)
+  assert.equal(mainWork.activityAt, mainWork.materialUpdatedAt)
+  assert.equal(soloWork.videoUpdatedAt, 0)
+  assert.ok(Number.isFinite(soloWork.materialUpdatedAt) && soloWork.materialUpdatedAt > 0, '纯图文和文章也有制作时间')
+  assert.equal(soloWork.activityAt, soloWork.materialUpdatedAt)
+  assert.equal(typeof mainWork.episodeNumber, 'number')
+  assert.ok(!mainWork.coverHref || mainWork.coverHref.startsWith('/asset/'))
+  const mainWx = mainWork.channels.find(c => c.id === 'wechat')
+  assert.equal(mainWx.ready, true)
+  assert.equal(mainWx.hasOwnCopy, true)
+  assert.equal(mainWx.configured, true)
+  const mainImg = mainWork.channels.find(c => c.id === 'xhs__image_set')
+  assert.equal(mainImg.contentType, 'image_set')
+  assert.equal(mainImg.ready, true)
+  // 纯图文/文章作品不应列出视频渠道
+  assert.equal(soloWork.channels.some(c => c.contentType === 'video'), false)
+  assert.equal(soloWork.channels.find(c => c.id === 'xhs__image_set')?.ready, true)
+  assert.equal(soloWork.channels.find(c => c.id === 'zhihu__article')?.ready, true)
+
+  // 未来预约改变渠道状态，不能推进这件作品的制作时间或打乱其他平台的选稿顺序。
+  const bookedDraft = await draft('wechat', { scheduledAt: future })
+  await request(endpoint, payload(bookedDraft))
+  const afterBook = await request('/api/publish-works')
+  const ranks = index => index.works.map(w => [w.id, w.materialUpdatedAt, w.activityAt])
+  assert.deepEqual(ranks(afterBook), ranks(data))
+  const bookedWork = afterBook.works.find(w => w.id === workId)
+  assert.ok(bookedWork.materialUpdatedAt < Date.parse(`${future}+08:00`))
+  const bookedWx = bookedWork.channels.find(c => c.id === 'wechat')
+  assert.equal(bookedWx.status, 'booked')
+  assert.equal(bookedWx.blocked, true)
+  assert.equal(bookedWx.ready, false)
+  assert.equal(bookedWx.scheduledAt, future)
+  const receipt = plan('wechat')
+  for (const [field, status] of [['publishedAt','published'], ['submittedAt','queued']]) {
+    const updated = { ...receipt, status, scheduledAt:'', [field]:future }
+    db.prepare('UPDATE plans SET payload=? WHERE work_id=? AND platform=?').run(JSON.stringify(updated), workId, 'wechat')
+    assert.deepEqual(ranks(await request('/api/publish-works')), ranks(data), field)
+  }
 })

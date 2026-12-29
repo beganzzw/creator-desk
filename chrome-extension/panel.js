@@ -1,6 +1,6 @@
 import { publishingTools, supportsWechatHome } from './publishing-tools.js'
 import { originalTitle, savePublishCopy, savePublishTitle, titleStats } from './title-editor.js'
-import { activeEditor, editorSite, reserveEditor, runEditor } from './manual.js'
+import { activeEditor, editorSite, photoEditorGone, reserveEditor, runEditor } from './manual.js'
 import {
   adaptable,
   allowCreatorPage,
@@ -13,8 +13,19 @@ import {
   uploadCreatorFile,
   uploadCreatorVideo,
   videoProgress,
+  videoSiteForDraft,
 } from './creator-page.js'
-import { deskOrigin, deskRequest, fetchDraft, registerPublishWatch, watchSkipped, slot } from './desk-api.js'
+import {
+  deskOrigin,
+  deskRequest,
+  detectPlatformFromUrl,
+  fetchDraft,
+  fetchPublishWorks,
+  orderPublishWorks,
+  registerPublishWatch,
+  slot,
+  watchSkipped,
+} from './desk-api.js'
 import { reportedPhases } from './publication-state.mjs'
 import { mountReceiptAccount, receiptAccountChoices } from './receipt-account.js'
 
@@ -36,6 +47,24 @@ let receiptSaving = false
 let titleSaving = false
 let copySaving = false
 let titleRefresh
+let tabBindSelection = null
+let pickerOpen = false
+let pickerData = null
+let pickerLoading = false
+let pickerRequest = 0
+let picking = false
+let pickerPlatform = 'all'
+let pickerSeries = ''
+let pickerScope = 'pending'
+let pickerQuery = ''
+let platformOverridden = false
+let detectedPlatform = null
+const expandedWorks = new Set()
+const shortBaseNames = {
+  douyin: '抖音', xhs: '小红书', channels: '视频号', wechat: '公众号',
+  bilibili: 'B站', kuaishou: '快手', youtube: 'YouTube', zhihu: '知乎',
+}
+const kindNames = { video: '视频', image_set: '图文', article: '文章' }
 const titleInput = find('publish-title')
 const copySourceSelect = find('copy-source')
 const copyBodyInput = find('publish-body')
@@ -46,8 +75,9 @@ const receiptAccountUI = mountReceiptAccount(find('receipt-account-root'), {
   onRefresh() { void loadReceiptAccounts() },
 })
 const tools = publishingTools({
-  context: () => ({ task: current, draft, ready: accountsReady, choices: receiptAccountState.choices, busy: pendingAction || receiptSaving || titleSaving || copySaving }),
+  context: () => ({ task: current, draft, ready: accountsReady, choices: receiptAccountState.choices, busy: pendingAction || receiptSaving || titleSaving || copySaving || picking }),
   feedback, setStep, updateReceipt() { receiptMode(); syncReceiptSave() },
+  adoptTab(task, tabId) { return bindTaskTab(task, tabId) },
 })
 const uploaded = new Set()
 const uploadKey = task => `${task.tabId}/${task.workId}/${task.platform}`
@@ -104,9 +134,26 @@ function copyButton(label, value) {
   return button
 }
 
+function setInspectorTab(name) {
+  const isAssets = name === 'assets'
+  const copyTab = find('inspector-tab-copy')
+  const assetsTab = find('inspector-tab-assets')
+  copyTab.setAttribute('aria-selected', String(!isAssets))
+  copyTab.tabIndex = isAssets ? -1 : 0
+  assetsTab.setAttribute('aria-selected', String(isAssets))
+  assetsTab.tabIndex = isAssets ? 0 : -1
+  find('inspector-panel-copy').hidden = isAssets
+  find('inspector-panel-assets').hidden = !isAssets
+}
+
 function materialRows() {
   const { title, body, topics, sourceText } = draft.materials
-  const details = [['标题', title], ['正文', body], ['话题', topics]].filter(([, value]) => value)
+  const titleEditedAbove = !find('title-editor').hidden
+  const details = [
+    ...(!titleEditedAbove ? [['标题', title]] : []),
+    ['正文', body],
+    ['话题', topics],
+  ].filter(([, value]) => value)
   const items = details.map(([name, value]) => {
     const row = element('div', '', 'copy-row')
     const text = element('div')
@@ -121,6 +168,7 @@ function materialRows() {
     if (sourceText) row.append(copyButton('复制原文', sourceText))
     items.push(row)
   }
+  find('copy-preview-block').hidden = !items.length && Boolean(titleEditedAbove && title)
   return items.length ? items : [element('p', '这个平台还没有可复制的文案。', 'help')]
 }
 
@@ -189,6 +237,7 @@ function syncTitle() {
   titleInput.disabled = busy
   find('save-title').disabled = busy || !dirty || over || (!value && draft.materials.title === originalTitle(draft))
   find('save-title').textContent = titleSaving ? '保存中…' : '保存标题'
+  find('copy-title').disabled = !value
   find('reset-title').hidden = draft.materials.title === originalTitle(draft)
   find('reset-title').disabled = busy
   find('cancel-title').hidden = !dirty
@@ -228,6 +277,16 @@ titleInput.addEventListener('input', () => {
   syncButtons()
 })
 find('save-title').addEventListener('click', () => saveTitle(titleInput.value.trim()))
+find('copy-title').addEventListener('click', async () => {
+  const value = titleInput.value.trim() || draft?.materials?.title || ''
+  if (!value) return
+  const button = find('copy-title')
+  try {
+    await navigator.clipboard.writeText(value)
+    button.textContent = '已复制'
+    setTimeout(() => { button.textContent = '复制标题' }, 1600)
+  } catch { feedback('feedback', '剪贴板不可用，可以选中文案手动复制。', 'error') }
+})
 find('reset-title').addEventListener('click', () => saveTitle(''))
 find('cancel-title').addEventListener('click', () => {
   titleInput.value = draft.materials.title || ''
@@ -312,11 +371,13 @@ function syncButtons() {
   find('auto-start-label').hidden = needsCheck
   find('schedule-only').hidden = !draft.scheduledAt
   find('schedule-only').disabled = locked
-  find('auto-box').querySelector('details:not(#preferences)').hidden = manual || draft.platform.id === 'wechat'
+  find('step-tools').hidden = manual || draft.platform.id === 'wechat'
   const video = draft.assets.find(asset => /\.mp4$/i.test(asset.path))
   const cover = site ? pickCoverAsset(draft.assets, site) : null
 
   find('auto-box').hidden = !canPrepare
+  find('auto-details').hidden = !canPrepare
+  find('open-page').hidden = !canPrepare
   find('fallback-actions').hidden = canPrepare || Boolean(draft.blocked)
   find('auto-fill-all').disabled = fillLocked
   find('auto-fill-all').textContent = pendingAction ? '正在自动填好…' : '一键自动填好'
@@ -331,6 +392,10 @@ function syncButtons() {
   find('upload').disabled = fillLocked || fileHandedOff
   find('autofill').disabled = fillLocked
   find('upload-cover').disabled = locked
+  const openLabel = current.tabId == null ? '打开发布页' : '切回发布页'
+  find('open-page').textContent = openLabel
+  find('open-page-fallback').textContent = openLabel
+  syncPickerToggle()
 }
 
 function syncReceiptSave() {
@@ -352,7 +417,7 @@ async function loadReceiptAccounts() {
   const seq = ++accountRequest
   const chosen = receipt.elements.account.value
   const same = () => seq === accountRequest && current && current.workId === target.workId &&
-    current.platform === target.platform && current.origin === target.origin && current.tabId === target.tabId
+    current.platform === target.platform && current.origin === target.origin && current.startedAt === target.startedAt
   accountsReady = false
   receiptAccountState = { ...receiptAccountState, disabled: true, loading: true, error: '' }
   syncReceiptSave()
@@ -417,18 +482,22 @@ function render() {
   const timed = Boolean(draft.scheduledAt)
   find('manual-account').checked = false
   find('platform').textContent = platform.name
+  find('platform').dataset.platform = platform.id
   find('timing').hidden = !timed
   find('timing').textContent = timed ? `北京时间 ${draft.scheduledAt.replace('T',' ')}` : ''
   document.querySelector('[data-step=video] b').textContent = written(draft) ? `原图 · ${draft.images.length} 张` : '上传成片'
   document.querySelector('[data-step=cover] b').textContent = written(draft) ? '平台声明' : '封面与平台声明'
   document.querySelector('[data-step=confirm] b').textContent = timed ? '人工确认预约' : '人工确认发布'
   document.querySelector('[data-step=schedule]').hidden = !timed
-  find('receipt-heading').textContent = manual || draft.watchEnabled === false || watchSkipped(current.watch) ? '平台结果' : '后台回执核对'
+  find('receipt-heading').textContent = manual || current.pickedInPanel || draft.watchEnabled === false || watchSkipped(current.watch) ? '平台结果' : '后台回执核对'
   find('booked-option').hidden = find('booked-option').disabled = !timed
   find('status').textContent = channel.statusLabel
+  find('status').dataset.tone = channelTone({ status: channel.status, blocked: Boolean(draft.blocked) })
   find('account').textContent = [channel.account || channel.configuredAccount, channel.note].filter(Boolean).join(' · ')
   find('copy-fields').replaceChildren(...materialRows())
   find('assets').replaceChildren(...assetRows())
+  find('assets-count').textContent = draft.assets.length ? String(draft.assets.length) : ''
+  setInspectorTab('copy')
   resetSteps()
   syncButtons()
   receipt.querySelector('[type=submit]').textContent = manual ? '保存手动登记' : '保存回执'
@@ -448,12 +517,61 @@ function render() {
   receipt.elements.url.value = channel.url ?? ''
 }
 
+const panelOrigin = () => current?.origin || deskOrigin
+const syncDeskLink = () => { find('desk-link').href = `${panelOrigin()}/#distribution` }
+function safeOrigin(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return ''
+  try {
+    const url = new URL(rawUrl)
+    return url.protocol === 'https:' ? url.origin : ''
+  } catch { return '' }
+}
+
+function syncPickerToggle() {
+  const toggle = find('toggle-picker')
+  const busy = pendingAction || receiptSaving || titleSaving || copySaving || picking
+  toggle.disabled = busy
+  toggle.hidden = pickerOpen && !draft
+  toggle.setAttribute('aria-expanded', String(pickerOpen))
+  toggle.textContent = pickerOpen ? '返回当前' : (draft ? '切换作品' : '选择作品')
+}
+
+function setPickerOpen(next) {
+  pickerOpen = Boolean(next)
+  find('picker').hidden = !pickerOpen
+  find('draft').hidden = pickerOpen || !draft
+  if (pickerOpen) find('empty').hidden = true
+  syncDeskLink()
+  syncPickerToggle()
+}
+
+async function bindTaskTab(task, tabId) {
+  if (!task || task !== current || tabId == null || task.tabId === tabId) return task
+  task.tabId = tabId
+  task.freshTab = false
+  const stored = { ...task }
+  tabBindSelection = stored
+  await chrome.storage.session.set({ [key]: stored })
+  if (current === task && draft) syncButtons()
+  return task
+}
+
+async function adoptActiveTab(task, site) {
+  if (!task || task !== current || task.tabId != null || !site?.origin) return null
+  const [tab] = await chrome.tabs.query({ windowId: task.windowId, active: true }).catch(() => [])
+  if (!tab?.url || task !== current) return null
+  if (safeOrigin(tab.url) !== site.origin) return null
+  await bindTaskTab(task, tab.id)
+  return tab.id
+}
+
 async function switchToTargetTab() {
-  const tab = await chrome.tabs.update(current.tabId, { active: true }).catch(() => null)
+  if (!current || !draft) return
+  const task = current
+  const tab = task.tabId != null ? await chrome.tabs.update(task.tabId, { active: true }).catch(() => null) : null
   if (!tab) {
     const replacement = await chrome.tabs.create({ url: draft.platform.upload, windowId, active: true })
-    current = { ...current, tabId: replacement.id, freshTab: false }
-    await chrome.storage.session.set({ [slot(windowId)]: current })
+    await bindTaskTab(task, replacement.id)
   }
 }
 
@@ -498,13 +616,17 @@ async function prepareManual(scheduleOnly) {
   await runAction(async (task, details, signal) => {
     const denied = await granted
     if (denied) throw denied
-    if (task !== selected || signal.aborted) return
+    if (task !== selected || signal.aborted || !find('manual-account').checked) return
+    if (!scheduleOnly && task.platform === 'wechat__image_set' && tools.detected) {
+      throw Error('已读取这件图文的平台结果，请先核对回执，未重复上传。')
+    }
+    await adoptActiveTab(task, site)
     const tabId = await activeEditor(task, site)
     const report = text => { if (current === task) feedback('feedback', text) }
     if (!scheduleOnly) resetSteps()
     if (written(details)) {
       await runEditor(task, details, tabId, signal, report, scheduleOnly, count => {
-        if (current === task) setStep('video', 'running', `已核对 ${count}/${details.images.length} 张`)
+        if (current === task) setStep('video', 'active', `已核对 ${count}/${details.images.length} 张`)
       })
       if (!scheduleOnly) {
         setStep('video','done',`${details.images.length} 张已核对`)
@@ -512,7 +634,7 @@ async function prepareManual(scheduleOnly) {
       }
     } else {
       if (!scheduleOnly) {
-        const videoSite = adaptable[details.platform.id]
+        const videoSite = videoSiteForDraft(details)
         const documentId = await checkBlankVideoPage(tabId, videoSite, signal)
         if (await activeEditor(task, site) !== tabId) throw Error('发布页已切换，未上传。')
         signal.throwIfAborted()
@@ -567,12 +689,14 @@ async function runAutoFill({ fromAutoStart = false } = {}) {
       const denied = await permission
       if (denied) throw denied
       if (current !== task) return
+      await adoptActiveTab(task, site)
       if (!wechat && !confirmedVideo) await switchToTargetTab()
     }
     if (signal.aborted) return
     const prepared = current
     let documentId
     const tabId = wechat || confirmedVideo ? await activeEditor(prepared,site) : prepared.tabId
+    if (tabId == null) throw Error(`请先打开或切到${site.name}发布页。`)
     if (confirmedVideo) documentId = await reserveConfirmedVideo(prepared, site, tabId, signal)
     if (wechat) {
       const [frame] = await chrome.scripting.executeScript({target:{tabId},func:inspectCreatorPage,args:[site]})
@@ -612,7 +736,7 @@ function showWatch(watch) {
 }
 
 async function resumeWatch(selection, details, seq) {
-  if (selection.method === 'manual') return
+  if (selection.method === 'manual' || selection.pickedInPanel || selection.tabId == null) return
   if (selection.watch || details.blocked) {
     showWatch(details.blocked ? null : selection.watch)
     return
@@ -649,6 +773,12 @@ async function claimFreshTab(selection, seq) {
 }
 
 async function load(selection) {
+  if (tabBindSelection && sameSelection(tabBindSelection, selection) && sameSelection(current, selection)) {
+    tabBindSelection = null
+    syncButtons()
+    return
+  }
+  tabBindSelection = null
   const seq = ++loading
   if (!selection) {
     abortController?.abort()
@@ -657,8 +787,8 @@ async function load(selection) {
     accountsReady = false
     syncReceiptSave()
     find('draft').hidden = true
-    find('empty').textContent = '暂无发布任务。'
-    find('empty').hidden = false
+    find('empty').hidden = true
+    void openPicker({ resetOverride: true })
     return
   }
   const refreshed = sameSelection(titleRefresh?.selection, selection) ? titleRefresh.next : null
@@ -666,6 +796,7 @@ async function load(selection) {
   if (!refreshed && !pendingAction && sameSelection(current, selection) && draft) {
     current = selection
     if (selection.watch) showWatch(selection.watch)
+    setPickerOpen(false)
     syncButtons()
     return
   }
@@ -673,6 +804,7 @@ async function load(selection) {
   accountRequest++
   accountsReady = false
   syncReceiptSave()
+  setPickerOpen(false)
   find('draft').hidden = true
   find('empty').hidden = false
   find('empty').textContent = '正在读取发布素材…'
@@ -681,6 +813,7 @@ async function load(selection) {
     if (seq !== loading) return
     current = selection
     draft = details
+    syncDeskLink()
     feedback('feedback', '')
     feedback('receipt-feedback', '')
     feedback('watch-feedback', '')
@@ -701,18 +834,426 @@ async function load(selection) {
     if (seq !== loading) return
     current = draft = null
     find('empty').textContent = error.message
+    syncPickerToggle()
   }
 }
 
+const episodeLabel = value => !value ? '' : (/期$/.test(value) ? value : `第 ${value} 期`)
+const normalizeSearch = value => String(value ?? '').normalize('NFKC').toLowerCase().replace(/\s+/g, '').replace(/(?<!\d)0+(\d+)期/g, '$1期')
+function matchesPickerWork(work, query) {
+  if (!query) return true
+  const haystack = [work.series, episodeLabel(work.episode), work.title, work.topic || '', work.episode || ''].join(' ')
+  return normalizeSearch(haystack).includes(normalizeSearch(query))
+}
+
+function pickerBasePlatforms() {
+  const seen = new Set()
+  const list = []
+  for (const item of pickerData?.platforms ?? []) {
+    if (!item?.basePlatform || seen.has(item.basePlatform)) continue
+    seen.add(item.basePlatform)
+    const label = shortBaseNames[item.basePlatform] ? item.name.replace(/·.*$/, '').trim() : item.name
+    list.push({ id: item.basePlatform, name: label })
+  }
+  return list
+}
+
+function syncPickerSelects() {
+  const platformSelect = find('picker-platform')
+  const bases = pickerBasePlatforms()
+  const platformOptions = [['all', '全部平台'], ...bases.map(item => [item.id, item.name])]
+  platformSelect.replaceChildren(...platformOptions.map(([value, label]) => {
+    const opt = document.createElement('option')
+    opt.value = value
+    opt.textContent = label
+    return opt
+  }))
+  if (!platformOptions.some(([value]) => value === pickerPlatform)) pickerPlatform = 'all'
+  platformSelect.value = pickerPlatform
+
+  const seriesSelect = find('picker-series')
+  const seriesOptions = [['', '全部系列'], ...(pickerData?.series ?? []).map(name => [name, name])]
+  seriesSelect.replaceChildren(...seriesOptions.map(([value, label]) => {
+    const opt = document.createElement('option')
+    opt.value = value
+    opt.textContent = label
+    return opt
+  }))
+  if (!seriesOptions.some(([value]) => value === pickerSeries)) pickerSeries = ''
+  seriesSelect.value = pickerSeries
+}
+
+function channelTone(channel) {
+  if (channel.materialError) return 'is-error'
+  if (live.has(channel.status)) return 'is-live'
+  if (channel.status === 'booked' || channel.status === 'planned') return 'is-booked'
+  if (['queued', 'review', 'uploaded'].includes(channel.status)) return 'is-queued'
+  if (channel.ready) return 'is-ready'
+  return ''
+}
+
+function channelShortStatus(channel) {
+  if (channel.materialError) return '素材异常'
+  if (channel.status === 'booked') return '已预约'
+  if (channel.status === 'uploaded') return '待核实'
+  return channel.statusLabel || channel.status
+}
+
+function channelButtonLabel(channel, singlePlatform) {
+  const kind = kindNames[channel.contentType] || channel.contentType
+  if (singlePlatform) return kind
+  const base = shortBaseNames[channel.basePlatform] || channel.basePlatform
+  return channel.contentType === 'video' ? base : `${base}·${kind}`
+}
+
+function renderPickerMeta() {
+  const chip = find('picker-detected')
+  if (detectedPlatform?.basePlatform) {
+    const base = shortBaseNames[detectedPlatform.basePlatform] || detectedPlatform.basePlatform
+    const kind = detectedPlatform.preferredContentType ? `·${kindNames[detectedPlatform.preferredContentType] || ''}` : ''
+    chip.textContent = `当前页 · ${base}${kind}`
+    chip.hidden = false
+  } else {
+    chip.hidden = true
+    chip.textContent = ''
+  }
+  find('picker-scope-pending').setAttribute('aria-pressed', String(pickerScope === 'pending'))
+  find('picker-scope-all').setAttribute('aria-pressed', String(pickerScope === 'all'))
+  find('picker-refresh').disabled = pickerLoading || picking
+}
+
+function renderPickerList() {
+  renderPickerMeta()
+  const container = find('picker-list')
+  const countNode = find('picker-count')
+  if (pickerLoading && !pickerData) {
+    countNode.textContent = ''
+    container.replaceChildren(element('div', '正在读取作品列表…', 'picker-empty'))
+    return
+  }
+  if (!pickerData) {
+    countNode.textContent = ''
+    container.replaceChildren()
+    return
+  }
+  const singlePlatform = pickerPlatform !== 'all'
+  const preferred = singlePlatform && detectedPlatform?.basePlatform === pickerPlatform
+    ? detectedPlatform.preferredContentType
+    : ''
+  const query = pickerQuery.trim()
+  const filtered = []
+  for (const work of pickerData.works ?? []) {
+    if (pickerSeries && work.series !== pickerSeries) continue
+    if (!matchesPickerWork(work, query)) continue
+    const matchingChannels = (work.channels ?? []).filter(ch => !singlePlatform || ch.basePlatform === pickerPlatform)
+    if (!matchingChannels.length) continue
+    if (pickerScope === 'pending' && !matchingChannels.some(ch => ch.ready)) continue
+    filtered.push({ ...work, channels: matchingChannels })
+  }
+  countNode.textContent = `${filtered.length} 件`
+  if (!filtered.length) {
+    const box = element('div', '', 'picker-empty')
+    box.append(element('span', pickerScope === 'pending' ? '当前筛选无待发布作品' : '没有匹配的作品'))
+    if (pickerScope === 'pending') {
+      const showAll = element('button', '查看全部作品')
+      showAll.type = 'button'
+      showAll.addEventListener('click', () => {
+        pickerScope = 'all'
+        renderPickerList()
+      })
+      box.append(showAll)
+    }
+    container.replaceChildren(box)
+    return
+  }
+  const origin = panelOrigin()
+  container.classList.toggle('is-single-platform', singlePlatform)
+  const ordered = orderPublishWorks(filtered, pickerScope === 'pending' ? preferred : '')
+  const cards = ordered.map(work => {
+    const matchingChannels = work.channels
+    const card = element('article', '', 'picker-card')
+    const isWorkCurrent = Boolean(current && current.workId === work.id)
+    if (isWorkCurrent) card.classList.add('is-current')
+    const head = element('div', '', 'picker-card-head')
+    if (work.coverHref) {
+      const img = new Image()
+      img.className = 'picker-thumb'
+      img.alt = ''
+      img.loading = 'lazy'
+      img.decoding = 'async'
+      img.src = `${origin}${work.coverHref}`
+      head.append(img)
+    } else {
+      head.append(element('div', (work.series || work.title || '作').slice(0, 1), 'picker-thumb-fallback'))
+    }
+    const meta = element('div', '', 'picker-meta')
+    const eyebrow = [work.series, episodeLabel(work.episode), work.deliveryStage === 'review' ? '待审核交付' : ''].filter(Boolean).join(' · ')
+    if (eyebrow) meta.append(element('div', eyebrow, 'picker-eyebrow'))
+    meta.append(element('div', work.title, 'picker-title'))
+    head.append(meta)
+    card.append(head)
+
+    let visibleChannels = matchingChannels
+    let extraChannels = []
+    if (singlePlatform) {
+      visibleChannels = [...matchingChannels].sort((a, b) => {
+        if (pickerScope === 'pending' && a.ready !== b.ready) return a.ready ? -1 : 1
+        const prefA = preferred && a.contentType === preferred ? 0 : 1
+        const prefB = preferred && b.contentType === preferred ? 0 : 1
+        if (prefA !== prefB) return prefA - prefB
+        const cfgA = a.configured ? 0 : 1
+        const cfgB = b.configured ? 0 : 1
+        return cfgA - cfgB
+      })
+    } else {
+      const primary = matchingChannels.filter(ch => ch.configured && (pickerScope !== 'pending' || ch.ready))
+      const others = matchingChannels.filter(ch => !primary.includes(ch) && (pickerScope !== 'pending' || ch.ready))
+      if (primary.length) {
+        visibleChannels = primary
+        extraChannels = others
+      } else {
+        visibleChannels = others.slice(0, 4)
+        extraChannels = others.slice(4)
+      }
+    }
+    const expanded = expandedWorks.has(work.id)
+    const shown = expanded ? [...visibleChannels, ...extraChannels] : visibleChannels
+    const channelsRow = element('div', '', 'picker-channels')
+    for (const ch of shown) {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = `picker-channel ${channelTone(ch)}`.trim()
+      const isCurrentChannel = Boolean(current && current.workId === work.id && current.platform === ch.id)
+      if (isCurrentChannel) {
+        btn.classList.add('is-current')
+        btn.setAttribute('aria-current', 'true')
+      } else if (singlePlatform && detectedPlatform?.basePlatform === ch.basePlatform && detectedPlatform.preferredContentType === ch.contentType) {
+        btn.classList.add('is-preferred')
+      }
+      btn.dataset.workId = work.id
+      btn.dataset.channelId = ch.id
+      if (ch.basePlatform) btn.dataset.basePlatform = ch.basePlatform
+      btn.disabled = picking
+      btn.append(element('b', channelButtonLabel(ch, singlePlatform)), element('span', channelShortStatus(ch)))
+      btn.addEventListener('click', () => void pickWorkChannel(work, ch))
+      channelsRow.append(btn)
+    }
+    if (!singlePlatform && extraChannels.length > 0) {
+      const more = element('button', expanded ? '收起' : `+${extraChannels.length} 平台`, 'picker-more')
+      more.type = 'button'
+      more.disabled = picking
+      more.addEventListener('click', () => {
+        if (expanded) expandedWorks.delete(work.id)
+        else expandedWorks.add(work.id)
+        renderPickerList()
+      })
+      channelsRow.append(more)
+    }
+    card.append(channelsRow)
+    return card
+  })
+  container.replaceChildren(...cards)
+}
+
+async function detectActiveTabPlatform() {
+  const [tab] = await chrome.tabs.query({ windowId, active: true }).catch(() => [])
+  return detectPlatformFromUrl(tab?.url, pickerData?.platforms)
+}
+
+async function refreshDetectedTab() {
+  if (!pickerOpen) return
+  const next = await detectActiveTabPlatform()
+  if (!pickerOpen) return
+  const changed = detectedPlatform?.basePlatform !== next?.basePlatform ||
+    detectedPlatform?.preferredContentType !== next?.preferredContentType
+  detectedPlatform = next
+  const bases = new Set(pickerBasePlatforms().map(item => item.id))
+  if (!platformOverridden && next?.basePlatform && bases.has(next.basePlatform)) {
+    pickerPlatform = next.basePlatform
+    find('picker-platform').value = pickerPlatform
+  }
+  if (changed || !platformOverridden) renderPickerList()
+}
+
+async function openPicker({ resetOverride = false, forceFetch = true } = {}) {
+  if (pendingAction || receiptSaving || titleSaving || copySaving || picking) return
+  if (resetOverride) platformOverridden = false
+  setPickerOpen(true)
+  feedback('picker-error', '')
+  const req = ++pickerRequest
+  if (forceFetch || !pickerData) {
+    pickerLoading = true
+    renderPickerList()
+    try {
+      const data = await fetchPublishWorks(panelOrigin(), AbortSignal.timeout(15000))
+      if (req !== pickerRequest) return
+      pickerData = data
+    } catch (error) {
+      if (req !== pickerRequest) return
+      feedback('picker-error', error.message || '无法读取作品列表。', 'error')
+      pickerLoading = false
+      renderPickerList()
+      return
+    } finally {
+      if (req === pickerRequest) pickerLoading = false
+    }
+  }
+  if (req !== pickerRequest || !pickerOpen) return
+  detectedPlatform = await detectActiveTabPlatform()
+  if (req !== pickerRequest || !pickerOpen) return
+  const bases = new Set(pickerBasePlatforms().map(item => item.id))
+  if (!platformOverridden) {
+    if (detectedPlatform?.basePlatform && bases.has(detectedPlatform.basePlatform)) {
+      pickerPlatform = detectedPlatform.basePlatform
+    } else if (draft?.platform?.id && bases.has(draft.platform.id)) {
+      pickerPlatform = draft.platform.id
+    } else {
+      pickerPlatform = 'all'
+    }
+  }
+  syncPickerSelects()
+  renderPickerList()
+}
+
+async function pickWorkChannel(work, channel) {
+  if (picking || pendingAction || receiptSaving || titleSaving || copySaving) return
+  const origin = panelOrigin()
+  picking = true
+  feedback('picker-error', '')
+  syncPickerToggle()
+  renderPickerList()
+  try {
+    if (current && draft && current.workId === work.id && current.platform === channel.id && current.origin === origin) {
+      const task = current
+      const uploadOrigin = safeOrigin(draft.platform?.upload)
+      if (task.tabId == null) {
+        if (uploadOrigin) await adoptActiveTab(task, { origin: uploadOrigin })
+      } else if (channel.id === 'wechat__image_set' && await photoEditorGone(task, editorSite(draft))) {
+        // Rebind only on explicit re-selection, keeping edits and the existing receipt.
+        const [tab] = await chrome.tabs.query({ windowId, active: true })
+        if (current !== task) return
+        if (uploadOrigin && safeOrigin(tab?.url) === uploadOrigin) {
+          find('manual-account').checked = false
+          resetSteps()
+          feedback('feedback', '')
+          await bindTaskTab(task, tab.id)
+        }
+      }
+      if (current === task) setPickerOpen(false)
+      return
+    }
+    const isWrittenChannel = channel.contentType === 'image_set' || channel.contentType === 'article'
+    const wantManual = isWrittenChannel && !channel.blocked && !channel.materialError && !channel.hasActiveTask
+    let details
+    let manualMode = false
+    if (wantManual) {
+      try {
+        details = await fetchDraft(origin, work.id, channel.id, { method: 'manual' })
+        manualMode = details.method === 'manual'
+      } catch (error) {
+        if (error.status !== 409) throw error
+        details = await fetchDraft(origin, work.id, channel.id)
+      }
+    } else {
+      details = await fetchDraft(origin, work.id, channel.id)
+    }
+    const uploadOrigin = safeOrigin(details.platform?.upload)
+    const managerOrigin = details.platform?.id === 'zhihu' && details.contentType === 'article' ? 'https://www.zhihu.com' : uploadOrigin
+    const [activeTab] = await chrome.tabs.query({ windowId, active: true }).catch(() => [])
+    const activeOrigin = safeOrigin(activeTab?.url)
+    const tabId = activeOrigin && (activeOrigin === uploadOrigin || (Boolean(details.blocked) && activeOrigin === managerOrigin))
+      ? activeTab.id : null
+    const selection = {
+      ...(manualMode ? { method: 'manual', scheduledAt: '' } : {}),
+      ...(details.sourceMaterialKey ? { sourceMaterialKey: details.sourceMaterialKey } : {}),
+      startedAt: Date.now(),
+      windowId,
+      workId: work.id,
+      platform: channel.id,
+      origin,
+      materialKey: details.materialKey || '',
+      tabId,
+      freshTab: false,
+      pickedInPanel: true,
+      watch: null,
+    }
+    titleRefresh = { selection, next: details }
+    await chrome.storage.session.set({ [key]: selection })
+    if (titleRefresh && sameSelection(titleRefresh.selection, selection)) await load(selection)
+  } catch (error) {
+    feedback('picker-error', error.message || '读取作品失败。', 'error')
+  } finally {
+    picking = false
+    if (pickerOpen) {
+      syncPickerToggle()
+      renderPickerList()
+    } else if (draft) {
+      syncButtons()
+    } else {
+      syncPickerToggle()
+    }
+  }
+}
+
+find('toggle-picker').addEventListener('click', () => {
+  if (pickerOpen) {
+    if (draft) setPickerOpen(false)
+  } else {
+    void openPicker({ resetOverride: true })
+  }
+})
+find('picker-refresh').addEventListener('click', () => void openPicker({ resetOverride: false, forceFetch: true }))
+find('picker-search').addEventListener('input', event => {
+  pickerQuery = event.target.value
+  renderPickerList()
+})
+find('picker-platform').addEventListener('change', event => {
+  pickerPlatform = event.target.value
+  platformOverridden = true
+  renderPickerList()
+})
+find('picker-series').addEventListener('change', event => {
+  pickerSeries = event.target.value
+  renderPickerList()
+})
+find('picker-scope-pending').addEventListener('click', () => {
+  pickerScope = 'pending'
+  renderPickerList()
+})
+find('picker-scope-all').addEventListener('click', () => {
+  pickerScope = 'all'
+  renderPickerList()
+})
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && pickerOpen && draft && !picking) {
+    if (document.activeElement === find('picker-search') && find('picker-search').value) return
+    setPickerOpen(false)
+  }
+})
+
 find('open-page').addEventListener('click', switchToTargetTab)
 find('open-page-fallback').addEventListener('click', switchToTargetTab)
-find('manual-account').addEventListener('change', syncButtons)
+for (const [id, name] of [['inspector-tab-copy', 'copy'], ['inspector-tab-assets', 'assets']]) {
+  find(id).addEventListener('click', () => setInspectorTab(name))
+  find(id).addEventListener('keydown', event => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+    event.preventDefault()
+    const next = event.key === 'Home' ? 'copy' : event.key === 'End' ? 'assets' : (name === 'copy' ? 'assets' : 'copy')
+    setInspectorTab(next)
+    find(next === 'copy' ? 'inspector-tab-copy' : 'inspector-tab-assets').focus()
+  })
+}
+find('manual-account').addEventListener('change', () => {
+  if (!find('manual-account').checked && current?.platform === 'wechat__image_set') abortController?.abort()
+  syncButtons()
+})
 find('extra-only').addEventListener('click', () => {
   const site = editorSite(draft)
   const granted = allowCreatorPage(site).catch(error => error)
   runAction(async (task, details, signal) => {
     const denied = await granted
     if (denied) throw denied
+    await adoptActiveTab(task, site)
     await tools.supplement(task, details, await activeEditor(task, site), signal, true)
     if (task === current) feedback('feedback', '')
   }, '正在核对发布设置…')
@@ -725,55 +1266,76 @@ find('auto-start').addEventListener('change', () => {
   chrome.storage.local.set({ [AUTO_PREF_KEY]: find('auto-start').checked }).catch(() => {})
 })
 
-find('autofill').addEventListener('click', () => runAction(async (task, details) => {
-  const site = adaptable[details.platform.id]
-  await allowCreatorPage(site)
-  if (['bilibili','youtube','zhihu'].includes(site.id) && await activeEditor(task,site) !== task.tabId) throw Error(`请切回本次 ${site.name}投稿页。`)
-  const results = await chrome.scripting.executeScript({
-    target: { tabId: task.tabId },
-    func: fillCreatorPage,
-    args: [site, details.materials, { copyOnly:true, includeTopics: find('opt-topics').checked }],
-  })
-  if (!results[0]?.result?.ok) throw new Error(results[0]?.result?.error ?? '发布表单暂时不可用。')
-  setStep('copy', 'done', '标题与正文已填入并回读一致')
-  if (current === task) feedback('feedback', '文案已填入并回读一致，请在平台核对。', 'good')
-}, '正在填写发布文案…', true))
+find('autofill').addEventListener('click', () => {
+  const site = videoSiteForDraft(draft)
+  if (!site) return
+  const granted = allowCreatorPage(site).catch(error => error)
+  runAction(async (task, details) => {
+    const denied = await granted
+    if (denied) throw denied
+    await adoptActiveTab(task, site)
+    if (task.tabId == null) throw Error(`请先打开或切到${site.name}发布页。`)
+    if (['bilibili','youtube','zhihu'].includes(site.id) && await activeEditor(task,site) !== task.tabId) throw Error(`请切回本次 ${site.name}投稿页。`)
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: task.tabId },
+      func: fillCreatorPage,
+      args: [site, details.materials, { copyOnly:true, includeTopics: find('opt-topics').checked }],
+    })
+    if (!results[0]?.result?.ok) throw new Error(results[0]?.result?.error ?? '发布表单暂时不可用。')
+    setStep('copy', 'done', '标题与正文已填入并回读一致')
+    if (current === task) feedback('feedback', '文案已填入并回读一致，请在平台核对。', 'good')
+  }, '正在填写发布文案…', true)
+})
 
-find('upload').addEventListener('click', () => runAction(async (task, details, signal) => {
-  const site = adaptable[details.platform.id]
-  const video = details.assets.find(asset => /\.mp4$/i.test(asset.path))
-  await allowCreatorPage(site)
-  const options = ['bilibili','youtube','zhihu'].includes(site.id) ? {userInitiated:true, accountVerified:find('manual-account').checked,
-    documentId:await reserveConfirmedVideo(task, site, task.tabId, signal)} : {}
-  const result = await uploadCreatorVideo(task.tabId, site, video, `${task.origin}${video.href}`, (...progress) => {
-    if (current === task) {
-      setStep('video', 'active', videoProgress(...progress))
-      feedback('feedback', videoProgress(...progress))
+find('upload').addEventListener('click', () => {
+  const site = videoSiteForDraft(draft)
+  if (!site) return
+  const granted = allowCreatorPage(site).catch(error => error)
+  runAction(async (task, details, signal) => {
+    const video = details.assets.find(asset => /\.mp4$/i.test(asset.path))
+    const denied = await granted
+    if (denied) throw denied
+    await adoptActiveTab(task, site)
+    if (task.tabId == null) throw Error(`请先打开或切到${site.name}发布页。`)
+    const options = ['bilibili','youtube','zhihu'].includes(site.id) ? {userInitiated:true, accountVerified:find('manual-account').checked,
+      documentId:await reserveConfirmedVideo(task, site, task.tabId, signal)} : {}
+    const result = await uploadCreatorVideo(task.tabId, site, video, `${task.origin}${video.href}`, (...progress) => {
+      if (current === task) {
+        setStep('video', 'active', videoProgress(...progress))
+        feedback('feedback', videoProgress(...progress))
+      }
+    }, signal, options)
+    if (site.id === 'zhihu' && !result?.ok) throw Error('知乎视频状态已变化，未重复上传。')
+    if (site.id === 'youtube' && !result?.ok) throw Error('YouTube 视频状态已变化，未重复上传。')
+    if (site.id === 'bilibili' && !result?.ok) throw Error('B站已有素材，未重复上传。')
+    if (site.id === 'channels' && !result?.ok) throw Error('视频号已有素材或正在上传，未重复上传。')
+    uploaded.add(uploadKey(task))
+    if (current !== task) return
+    setStep('video', 'done', '成片已交给发布页上传')
+    feedback('feedback', '成片已交给平台，请查看上传进度。', 'good')
+  }, '正在准备成片…', true)
+})
+
+find('upload-cover').addEventListener('click', () => {
+  const site = videoSiteForDraft(draft)
+  if (!site) return
+  const granted = allowCreatorPage(site).catch(error => error)
+  runAction(async (task, details, signal) => {
+    const cover = pickCoverAsset(details.assets, site)
+    const denied = await granted
+    if (denied) throw denied
+    await adoptActiveTab(task, site)
+    if (task.tabId == null) throw Error(`请先打开或切到${site.name}发布页。`)
+    const res = await uploadCreatorFile(task.tabId, site, cover, `${task.origin}${cover.href}`, { kind: 'cover', signal, userInitiated:true, accountVerified:find('manual-account').checked })
+    if (res.skipped) {
+      setStep('cover', 'warn', res.reason)
+      feedback('feedback', res.reason)
+    } else {
+      setStep('cover', 'done', `已传入「${cover.title}」，请在页面核对裁切`)
+      feedback('feedback', `已传入封面「${cover.title}」，请在平台页面确认构图。`, 'good')
     }
-  }, signal, options)
-  if (site.id === 'zhihu' && !result?.ok) throw Error('知乎视频状态已变化，未重复上传。')
-  if (site.id === 'youtube' && !result?.ok) throw Error('YouTube 视频状态已变化，未重复上传。')
-  if (site.id === 'bilibili' && !result?.ok) throw Error('B站已有素材，未重复上传。')
-  if (site.id === 'channels' && !result?.ok) throw Error('视频号已有素材或正在上传，未重复上传。')
-  uploaded.add(uploadKey(task))
-  if (current !== task) return
-  setStep('video', 'done', '成片已交给发布页上传')
-  feedback('feedback', '成片已交给平台，请查看上传进度。', 'good')
-}, '正在准备成片…', true))
-
-find('upload-cover').addEventListener('click', () => runAction(async (task, details, signal) => {
-  const site = adaptable[details.platform.id]
-  const cover = pickCoverAsset(details.assets, site)
-  await allowCreatorPage(site)
-  const res = await uploadCreatorFile(task.tabId, site, cover, `${task.origin}${cover.href}`, { kind: 'cover', signal, userInitiated:true, accountVerified:find('manual-account').checked })
-  if (res.skipped) {
-    setStep('cover', 'warn', res.reason)
-    feedback('feedback', res.reason)
-  } else {
-    setStep('cover', 'done', `已传入「${cover.title}」，请在页面核对裁切`)
-    feedback('feedback', `已传入封面「${cover.title}」，请在平台页面确认构图。`, 'good')
-  }
-}, '正在传递封面…'))
+  }, '正在传递封面…')
+})
 
 function receiptMode() {
   const at = draft.scheduledAt || tools.detected?.scheduledAt || ''
@@ -851,8 +1413,10 @@ receipt.addEventListener('submit', async event => {
     if (task !== current) return
     if (manual) {
       draft = { ...draft, blocked:'该渠道已有提交记录。' }
-      find('copy-source-bar').hidden = find('title-editor').hidden = find('receipt').hidden = find('auto-box').hidden = true
+      find('copy-source-bar').hidden = find('title-editor').hidden = find('receipt').hidden = find('auto-box').hidden = find('auto-details').hidden = find('open-page').hidden = true
       find('status').textContent = ({ booked:'已预约', queued:'待审核', published:'已发布' })[result.status] + '（手动登记）'
+      find('status').dataset.tone = channelTone({ status: result.status, blocked: true })
+      find('copy-fields').replaceChildren(...materialRows())
       feedback('feedback','')
       return
     }
@@ -862,7 +1426,11 @@ receipt.addEventListener('submit', async event => {
     feedback('feedback', `${result.channel.statusLabel}已写回工作台。`, 'good')
   } catch (error) {
     if (task === current) feedback('receipt-feedback', error.message, 'error')
-  } finally { receiptSaving = false; if (draft && !find('receipt').hidden) syncButtons() }
+  } finally {
+    receiptSaving = false
+    if (draft && !find('receipt').hidden) syncButtons()
+    else syncPickerToggle()
+  }
 })
 
 const prefs = await chrome.storage.local.get(AUTO_PREF_KEY).catch(() => ({}))
@@ -870,12 +1438,19 @@ find('auto-start').checked = prefs[AUTO_PREF_KEY] !== false
 
 windowId = (await chrome.windows.getCurrent()).id
 const key = slot(windowId)
+syncDeskLink()
 let selectionChanged = false
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'session' && key in changes) {
     selectionChanged = true
     load(changes[key].newValue)
   }
+})
+chrome.tabs.onActivated?.addListener(info => {
+  if (pickerOpen && info.windowId === windowId) void refreshDetectedTab()
+})
+chrome.tabs.onUpdated?.addListener((_tabId, changeInfo, tab) => {
+  if (pickerOpen && tab?.windowId === windowId && tab.active && changeInfo.url) void refreshDetectedTab()
 })
 const initialSelection = (await chrome.storage.session.get(key))[key]
 if (!selectionChanged) load(initialSelection)

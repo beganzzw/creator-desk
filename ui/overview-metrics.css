@@ -33,38 +33,66 @@
   .om-metric + .om-metric { padding: 16px 0 0; border: 0; border-top: 1px solid var(--line); }
 }
 
-.focus-main { display:grid; grid-template-columns:minmax(0,1.6fr) minmax(0,1fr); gap:var(--gap); align-items:start }
-.focus-main .hero { min-height:0 }
-.focus-main .hero .stage { min-width:0; gap:12px; padding:12px 16px 18px }
-.focus-main .hero .cv { width:min(154px,100%) }
-.focus-main .hero h1,.focus-main .cv-fallback { overflow-wrap:anywhere }
-.focus-main .hero-foot { margin-top:0 }
-.focus-main .hero .inf { justify-content:center }
+.focus-main { display:grid; grid-template-columns:minmax(0,1.45fr) minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); gap:var(--gap); align-items:stretch }
+.focus-main > :first-child { grid-column:1; grid-row:1 }
 .focus-main .focus-empty { padding:16px; font-size:13px; color:var(--t2) }
 .focus-head,.focus-numbers { display:flex; align-items:baseline; gap:8px 16px; flex-wrap:wrap; font-size:13px; color:var(--t2) }
 .focus-head h2 { margin:0; font-size:17px; color:var(--t1) }
-.focus-head a { color:var(--accent); font-size:13px; font-weight:550 }
+.focus-head { align-items:center; column-gap:8px }
+.overview-action svg { flex:none; color:#505058 }
+.fan-summary:hover .overview-action { background:var(--action-hover); color:var(--t1) }
+.fan-summary:active .overview-action { background:var(--action-pressed) }
+.hero-foot .btn.overview-action { min-height:36px; padding-inline:12px; font-size:13px }
+@media(max-width:640px) {
+  .focus-head .btn.overview-action, .fan-summary .btn.overview-action { min-height:36px; padding-inline:9px; font-size:12px }
+  .hero-foot .btn.overview-action { min-height:44px; padding-inline:9px }
+}
+@media(max-width:370px) {
+  .focus-head .btn.overview-action { padding-inline:7px; gap:3px }
+  .focus-head .overview-action svg { width:13px }
+}
 .focus-agenda .focus-head,.focus-numbers { justify-content:space-between }
 .focus-agenda,.focus-recent { min-width:0; font-variant-numeric:tabular-nums }
-.focus-agenda { display:grid; gap:var(--gap); align-items:start; grid-template-columns:minmax(0,1fr) }
+.focus-agenda { grid-column:2; grid-row:1/3; display:grid; gap:var(--gap); align-items:stretch; grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr) }
 .focus-agenda .panel,.focus-recent { padding:14px 18px; min-width:0 }
 .focus-main .focus-head h2 { margin-right:auto }
-.focus-recent { grid-column:1/-1 }
-.focus-recent .focus-head { margin-bottom:5px }
-.focus-release { display:grid; grid-template-columns:auto minmax(0,1fr) auto; gap:12px; width:100%; align-items:center; padding:8px 0; border:0; background:none; color:var(--t1); font-size:13px; text-align:left; cursor:pointer }
+.focus-recent { grid-column:1; grid-row:2 }
+.focus-main:not(:has(.focus-recent)) { grid-template-rows:auto }
+.focus-main:not(:has(.focus-recent)) .focus-agenda { grid-row:1 }
+.focus-recent .focus-head { margin-bottom:4px }
+.focus-release { display:grid; grid-template-columns:auto minmax(0,1fr) auto; gap:10px; width:100%; align-items:center; padding:7px 0; border:0; background:none; color:var(--t1); font-size:13px; text-align:left; cursor:pointer }
 .focus-release + .focus-release { border-top:1px solid var(--line) }
+.focus-release .release-title { min-width:0 }
 .focus-release b,.focus-release small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .focus-release .release-title b,.focus-release small { display:block }
-.focus-release small { color:var(--t2); font-size:12px; margin-top:2px }
-.focus-release .release-metric { text-align:right }
+.focus-release small { color:var(--t2); font-size:11.5px; margin-top:2px }
+.focus-release .release-metric { text-align:right; white-space:nowrap }
 .focus-release:hover { color:var(--accent) }
 .focus-agenda p { margin:10px 0 0; font-size:13px; color:var(--t2) }
 
-.focus-day h3 { font-size:13px; margin:16px 0 4px; color:var(--t2) }
-.focus-event { display:grid; grid-template-columns:auto auto minmax(0,1fr) auto; align-items:center; gap:10px; width:100%; min-height:48px; background:transparent; padding:6px 0; border:0; text-align:left; color:var(--t1); font-size:14px; cursor:pointer }
-.focus-event:hover { color:var(--accent) }
-.focus-event span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
-.focus-event small { color:var(--t2); display:block; font-size:12px; max-width:12em; text-wrap:balance }
+.focus-schedule h2 small { margin-left:8px; font-size:13px; font-weight:500; color:var(--t2) }
+.focus-day h3 { margin:0; padding:6px 0 2px; line-height:18px; font-size:12px; font-weight:550; color:var(--t2) }
+.focus-event {
+  display:grid; grid-template-columns:40px 20px 7em minmax(0,1fr) auto; align-items:center; gap:8px;
+  width:100%; min-height:31px; padding:3px 0; border:0; text-align:left; color:var(--t1);
+  background:transparent; font-size:13px; cursor:pointer;
+}
+.focus-event time { font-weight:550 }
+.focus-event .event-platform,.focus-event small { color:var(--t2); font-size:12px }
+.focus-event .event-title { overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.focus-event:hover .event-title { color:var(--accent) }
+.focus-event:focus-visible { outline-offset:-2px }
+@media(min-width:981px) {
+  .focus-days { max-height:calc(9 * 31px + 2 * 26px); overflow-y:auto; scrollbar-width:thin; scroll-padding-top:26px }
+  .focus-day h3 { position:sticky; top:0; z-index:1; background:var(--card) }
+}
+@media(max-width:1199px), (pointer:coarse) {
+  .focus-event { grid-template-columns:40px 20px minmax(0,1fr) auto; gap:1px 8px; min-height:46px }
+  .focus-event time,.focus-event .lg { grid-row:1/3 }
+  .focus-event .event-platform { grid-area:2/3; overflow-wrap:anywhere }
+  .focus-event .event-title { grid-area:1/3/2/-1 }
+  .focus-event small { grid-area:2/4; text-align:right; text-wrap:balance; max-width:10em }
+}
 
 .focus-task {
   display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:8px;
@@ -76,9 +104,6 @@
 .task-platforms { display:flex; gap:5px; flex-wrap:wrap; margin-right:auto }
 .task-platforms > span { display:flex }
 .focus-task > span:last-child { font-size:20px; line-height:1 }
-.focus-event time,.focus-event > small { padding:4px 8px; background:var(--bg); border-radius:9px; font-weight:600 }
-.focus-event time { background:var(--info-bg); color:var(--info) }
-.focus-event .lg { border-radius:50% }
 .sr-only {
   position: absolute;
   width: 1px;
@@ -138,7 +163,7 @@
   box-shadow: 0 1px 3px rgba(0, 0, 0, .12), 0 0 0 .5px rgba(0, 0, 0, .04);
 }
 
-.focus-accounts .focus-head { margin:4px 0 12px; align-items:center; gap:8px 12px }
+.focus-accounts .focus-head { margin:4px 0 12px; gap:8px }
 .focus-accounts .focus-head > button { margin-left:auto }
 
 .fan-summary {
@@ -151,12 +176,9 @@
 .fan-summary:hover { box-shadow:inset 0 0 0 1px rgba(0,113,227,.18), var(--shadow-h); }
 .fan-summary:active { transform:scale(.997); }
 .fan-rail-metrics { display:flex; align-items:center; flex-wrap:wrap; gap:8px 0; min-width:0; }
-.fan-rail-cta {
-  display:inline-flex; align-items:center; gap:3px; flex:none;
-  color:var(--accent); font-size:12.5px; font-weight:600; white-space:nowrap;
-}
+.fan-rail-cta { flex:none }
 .fan-chevron { flex:none; transition:transform 180ms cubic-bezier(.22,1,.36,1), opacity 150ms ease; }
-.fan-summary:hover .fan-rail-cta .fan-chevron { transform:translateX(3px); }
+
 
 .focus-stat {
   display:inline-flex; align-items:baseline; gap:6px; padding:0 16px;
@@ -276,16 +298,23 @@
 .focus-accounts .pac-pending b { color:inherit }
 .focus-accounts .pac-pending.warn { color:#915000; background:#fff5e5 }
 .focus-accounts .pac-pending.info { color:var(--info); background:var(--info-bg) }
-@media(min-width:1800px){
-  .focus-main { grid-template-columns:minmax(0,1.75fr) repeat(2,minmax(0,1fr)); grid-template-rows:auto 1fr }
-  .focus-main > :first-child { grid-row:1/3 }
+@media(min-width:1680px){
+  .focus-main { grid-template-columns:minmax(0,1.2fr) minmax(0,1.05fr) minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); align-items:stretch }
+  .focus-main > :first-child { grid-column:1; grid-row:1/3 }
   .focus-agenda { display:contents }
-  .focus-recent { grid-column:2/-1 }
-  .focus-accounts .pac-grid { grid-template-columns:repeat(8,minmax(0,1fr)); gap:10px }
+  .focus-agenda > :first-child { grid-column:2; grid-row:1 }
+  .focus-agenda > :nth-child(2) { grid-column:3; grid-row:1/3 }
+  .focus-recent { grid-column:2; grid-row:2 }
+  .focus-main:not(:has(.focus-recent)) { grid-template-rows:auto }
+  .focus-main:not(:has(.focus-recent)) > :first-child,
+  .focus-main:not(:has(.focus-recent)) .focus-agenda > * { grid-row:1 }
+  .focus-accounts .pac-grid:has(> :nth-child(5)) { grid-template-columns:repeat(auto-fit,minmax(min(100%,195px),1fr)); gap:clamp(10px,0.55vw,14px) }
 }
 @media(max-width:980px){
-  .focus-main { grid-template-columns:minmax(0,1fr) }
-  .focus-agenda:has(.focus-task) { order:-1 }
+  .focus-main { grid-template-columns:minmax(0,1fr); grid-template-rows:auto; align-items:start }
+  .focus-main > :first-child,.focus-agenda,.focus-recent { grid-column:auto; grid-row:auto }
+  .focus-agenda { display:contents }
+  .focus-agenda:has(.focus-task) > :first-child { order:-1 }
 }
 @media(max-width:800px){
   .focus-accounts .pac-grid { grid-template-columns:repeat(2,minmax(0,1fr)) }
@@ -293,11 +322,11 @@
 }
 @media(max-width:640px){
   .focus-accounts .focus-head { gap:6px 8px }
-  .focus-accounts .focus-head h2 { flex:1 0 calc(100% - 170px) }
+  .focus-accounts .focus-head h2 { flex:1 0 auto }
   .focus-accounts .seg-control { order:1; width:100%; justify-content:space-between; }
   .focus-accounts .seg-btn { flex:1; text-align:center; padding:6px 6px; font-size:12px; }
   .fan-summary { flex-direction:column; align-items:stretch; padding:10px 12px; gap:8px; }
-  .fan-rail-cta { order:-1; justify-content:space-between; padding-bottom:6px; border-bottom:1px solid var(--line); }
+  .fan-rail-cta { order:-1; align-self:flex-end; }
   .fan-rail-metrics { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px 10px; }
   .focus-stat { padding:0; border:0 !important; flex-wrap:wrap; gap:2px 5px; font-size:11.5px; }
   .focus-stat b { font-size:15px; }
@@ -315,10 +344,10 @@
   .fan-details { font-size:11px }
   .focus-head a,.focus-head button { min-height:36px; align-content:center }
   .focus-release { grid-template-columns:auto minmax(0,1fr); gap:4px 8px }
-  .focus-release .release-metric { grid-column:2; text-align:left }
+  .focus-release .release-metric { grid-column:2; text-align:left; white-space:normal }
   .focus-release small { white-space:normal; overflow-wrap:anywhere }
-  .focus-event,.focus-task { gap:6px }
-  .focus-event > small { max-width:7.5em; text-align:center }
+  .focus-event { column-gap:6px }
+  .focus-task { gap:6px }
 }
 @media(prefers-reduced-motion:reduce){
   .seg-control[data-animated="true"] .seg-thumb,
@@ -335,13 +364,5 @@
 @media(min-width:2200px){
   .focus-ready .archive-grid { grid-template-columns:repeat(8,minmax(0,1fr)) }
   .focus-ready .archive-card:nth-child(n+7) { display:flex }
-}
-@media(min-width:981px) and (max-width:1799px){
-  .focus-recent { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); column-gap:18px }
-  .focus-recent .focus-head { grid-column:1/-1 }
-  .focus-recent .focus-release { grid-template-columns:auto minmax(0,1fr); gap:4px 10px; border-top:none; padding-bottom:0 }
-  .focus-release .release-metric { grid-column:2; text-align:left }
-  .focus-release small { display:inline; margin-left:6px }
-  .focus-release .release-title small { display:block; margin-left:0 }
 }
 @media(min-width:801px) and (max-width:1199px){ .focus-accounts .pac-grid { grid-template-columns:repeat(3,minmax(0,1fr)) } }

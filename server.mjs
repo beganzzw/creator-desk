@@ -1,4 +1,5 @@
 import { publicationPhases, reportedPhases, planPhaseChoices } from './chrome-extension/publication-state.mjs'
+import { createWorkMonitor } from './work-monitor.mjs'
 import { createPublicationSync, moderationNotices } from './publication-sync.mjs'
 import { createStorage } from './storage/service.mjs'
 import { storageRoute } from './storage/http.mjs'
@@ -7,6 +8,7 @@ import { createMessageCenter } from './agent/message-center.mjs'
 import { publishNotices } from './agent/publish-notices.mjs'
 import { collectionNotices } from './agent/collection-notices.mjs'
 import { taskSchedule, scheduleLabels } from './ui/publish-schedule.mjs'
+import { episodeNumber } from './ui/archive-order.mjs'
 import { canSyncPublication, basePlatform, contentKind, isWritten, migrateContentKeys } from './content-key.mjs'
 import { contentRoutes, contentReadbackProblem, contentReceiptProblem } from './agent/content-proof.mjs'
 import { changedImages, wechatChannel, imageDetails, freezeImages, imageFilesProblem, imageReadbackProblem } from './agent/image-set.mjs'
@@ -198,6 +200,7 @@ const insertTaskRow = db.prepare('INSERT INTO agent_tasks (id, work_id, platform
 const updateTaskRow = db.prepare('UPDATE agent_tasks SET status = ?, note = ?, result_json = ?, updated_at = ? WHERE id = ?')
 const removeTaskRow = db.prepare('DELETE FROM agent_tasks WHERE id = ?')
 const activeTasksForChannel = db.prepare("SELECT * FROM agent_tasks WHERE work_id = ? AND platform = ? AND status IN ('queued', 'running', 'awaiting_login', 'awaiting_user')")
+const listActiveTaskChannels = db.prepare("SELECT work_id, platform FROM agent_tasks WHERE status IN ('queued', 'running', 'awaiting_login', 'awaiting_user')")
 const latestTaskForChannel = db.prepare('SELECT id FROM agent_tasks WHERE work_id = ? AND platform = ? ORDER BY rowid DESC LIMIT 1')
 const savedPageConflict = db.prepare(`SELECT id FROM agent_tasks WHERE id <> ? AND status IN ('queued', 'running', 'awaiting_login', 'awaiting_user')
   AND json_extract(result_json, '$.taskSpaceId') = ? AND json_extract(result_json, '$.pageLabel') = ? LIMIT 1`)
@@ -244,7 +247,11 @@ const publicationSync = createPublicationSync({db,transaction,plans:listPlans,sa
     return map
   }})
 const baselineCatalog = () => loadCatalog([], listWorks.all(), stickerSync.applySources)
-let catalogAssets, messageTitles
+let catalogAssets, messageTitles, legacyXhs = []
+const workMonitor = createWorkMonitor({db,plans:listPlans,binding:bindingForAccount,
+  titles(){ if (!messageTitles) catalog(); return messageTitles }, legacy:()=>legacyXhs,
+  busy:()=>stopping || publicationSync.active() || trafficSync.active() || bindingReads.size>0 || runningIds().length>0,
+  allowTimer:process.env.CREATOR_DESK_STARTUP_SYNC!=='0' && !process.env.NODE_TEST_CONTEXT})
 function catalog() {
   const scan = loadCatalog(listPlans.all().map(row => JSON.parse(row.payload)), listWorks.all(), stickerSync.applySources)
   const byId = new Map(scan.data.works.map(work => [work.id, work]))
@@ -362,6 +369,8 @@ function catalog() {
     }
   }
   messageTitles = new Map(scan.data.works.map(work=>[work.id,work.title]))
+  legacyXhs = scan.data.works.filter(w=>w.channels.xhs?.status==='published' && (!w.channels.xhs.local || w.channels.xhs.sourceStatus==='published'))
+    .map(w=>({workId:w.id,status:'published',account:w.channels.xhs.account,publishedAt:w.channels.xhs.publishedAt}))
   catalogAssets = scan.assets
   return scan
 }
@@ -1095,6 +1104,159 @@ function manualUploadPage(channelId) {
   if (!isWritten(contentKind(channelId))) return publishingPages[channelId]
   const [host] = contentRoutes[channelId]
   return `https://${host}${writtenEntryPaths[channelId] ?? '/'}`
+}
+
+function channelKindForWork(work, id) {
+  return id === 'wechat' && !work.channels.wechat__image_set && work.channels[id]?.contentType === 'image_set'
+    ? 'image_set' : contentKind(id)
+}
+
+function publishChannelError(work, id, platformName) {
+  const channel = work.channels[id]
+  if (channel?.assetErrors?.length) return channel.assetErrors.join(' ')
+  const kind = channelKindForWork(work, id)
+  if (kind === 'video') {
+    if (channel?.contentType && channel.contentType !== 'video') return '视频渠道的素材类型不一致。'
+    const selected = work.platformMaterials?.[id]
+    for (const [key, name] of Object.entries(materialLabels)) {
+      if (selected?.paths?.[key] && !selected[key]?.href) return `${name}文件无效，请重新选择。`
+    }
+    if (selected?.paths?.copy && selected.copy?.href && !selected.copyText) return `文案缺少唯一可用的${platformName}章节。`
+    const hasNonVideo = Object.keys(work.channels).some(key => channelKindForWork(work, key) !== 'video')
+    if (hasNonVideo && !videoAssets(work, id).video?.href) return '缺少视频素材。'
+    return ''
+  }
+  if (channel?.contentType === kind) {
+    if (kind === 'image_set' || channel.images?.length) {
+      const images = Array.isArray(channel.images) ? channel.images.filter(Boolean).sort((a, b) => a.order - b.order) : []
+      if (!images.length || images.length !== channel.images.length) return '缺少原图。'
+      const invalid = images.find((image, index) => !image.href || image.order !== index + 1)
+      if (invalid) return `原图文件或编号异常：${invalid.name || invalid.order}`
+    }
+    const type = kind === 'article' ? '文章' : '图片'
+    if (!channel.title?.trim() || !channel.body?.trim()) return `缺少${type}标题或正文。`
+    if (!channel.materialKey?.trim()) return `缺少${type}素材指纹。`
+    return ''
+  }
+  return collectWorkCopySources(work, kind).length ? '' : '缺少对应类型的素材。'
+}
+
+// Lightweight media-only work index for the Chrome extension side-panel picker.
+// Excludes sticker albums, metrics/snapshots, AI drafts/sessions, and local filesystem paths.
+function publishWorksPayload() {
+  const { data, assets } = catalog()
+  const mediaPlatforms = data.platforms.filter(item => basePlatform(item.id) !== 'stickers')
+  const platforms = mediaPlatforms.map(item => {
+    const kind = contentKind(item.id)
+    return {
+      id: item.id,
+      name: item.name,
+      basePlatform: basePlatform(item.id),
+      contentType: kind,
+      color: item.color || '',
+      upload: isWritten(kind) ? manualUploadPage(item.id) : publishingPages[item.id],
+    }
+  })
+  const mediaWorks = []
+  for (const work of data.works) {
+    if (!work.channels.stickers) {
+      mediaWorks.push(work)
+      continue
+    }
+    const { stickers: _ignored, ...channels } = work.channels
+    if (Object.keys(channels).length || work.video) mediaWorks.push({ ...work, channels })
+  }
+  const mtimeCache = new Map()
+  const hrefMtime = href => {
+    if (typeof href !== 'string' || !href.startsWith('/asset/')) return 0
+    const key = href.slice('/asset/'.length)
+    if (mtimeCache.has(key)) return mtimeCache.get(key)
+    const path = assetPath(assets.get(key))
+    const mtime = (path && statSync(path, { throwIfNoEntry: false })?.mtimeMs) || 0
+    mtimeCache.set(key, mtime)
+    return mtime
+  }
+  // Only the delivered files date a work. Publication events belong to a single channel.
+  const materialUpdatedAt = work => {
+    let latest = Number(work.videoUpdatedAt) || 0
+    const consider = value => { if (Number.isFinite(value) && value > latest) latest = value }
+    const considerAsset = item => consider(hrefMtime(item?.href))
+    considerAsset(work.video)
+    considerAsset(work.cover)
+    considerAsset(work.copy)
+    for (const cover of work.covers ?? []) considerAsset(cover)
+    for (const selected of Object.values(work.platformMaterials ?? {})) {
+      considerAsset(selected?.video)
+      considerAsset(selected?.cover)
+      considerAsset(selected?.copy)
+    }
+    for (const ch of Object.values(work.channels ?? {})) {
+      considerAsset(ch?.video)
+      considerAsset(ch?.cover)
+      considerAsset(ch?.copyFile)
+      for (const image of ch?.images ?? []) considerAsset(image)
+    }
+    return Math.round(latest)
+  }
+  const activePairs = new Set(listActiveTaskChannels.all().map(row => `${row.work_id}\0${row.platform}`))
+  const works = mediaWorks.map(work => {
+    const updated = materialUpdatedAt(work)
+    const caps = workCapabilities(work)
+    const cover = work.covers?.find(item => item.title?.includes('3:4')) ?? work.cover ?? work.covers?.[0] ?? null
+    const coverHref = typeof cover?.href === 'string' && cover.href.startsWith('/asset/') ? cover.href : ''
+    const channels = []
+    for (const item of mediaPlatforms) {
+      const configured = Object.hasOwn(work.channels, item.id)
+      const kind = channelKindForWork(work, item.id)
+      if (!configured) {
+        if (kind === 'video' && !caps.video) continue
+        if (kind === 'image_set' && !caps.image_set) continue
+        if (kind === 'article' && !caps.article) continue
+      }
+      const ch = work.channels[item.id]
+      const status = ch?.status || 'pending'
+      const blocked = Object.hasOwn(blockedPublish, status)
+      const materialError = publishChannelError(work, item.id, item.name)
+      const selected = work.platformMaterials?.[item.id]
+      const hasOwnCopy = kind === 'video'
+        ? (selected?.paths?.copy ? Boolean(selected.copyText) : Boolean(ch && !ch.reusedFrom && !ch.assetErrors?.length && (ch.copyFile || ch.copyText?.trim() || ch.body?.trim())))
+        : Boolean(ch && !ch.reusedFrom && !ch.assetErrors?.length && ch.contentType === kind && ch.materialKey)
+      channels.push({
+        id: item.id,
+        basePlatform: basePlatform(item.id),
+        contentType: kind,
+        status,
+        statusLabel: states[status] ?? status,
+        account: ch?.account || ch?.configuredAccount || '',
+        scheduledAt: ch?.scheduledAt || '',
+        publishedAt: ch?.publishedAt || '',
+        blocked,
+        materialError,
+        ready: !blocked && !materialError && work.deliveryStage !== 'review',
+        hasOwnCopy,
+        configured,
+        hasActiveTask: activePairs.has(`${work.id}\0${item.id}`),
+      })
+    }
+    return {
+      id: work.id,
+      title: work.title,
+      series: work.series || '',
+      episode: work.episode || '',
+      episodeNumber: episodeNumber(work),
+      topic: work.topic || '',
+      deliveryStage: work.deliveryStage || '',
+      videoUpdatedAt: work.videoUpdatedAt || 0,
+      materialUpdatedAt: updated,
+      activityAt: updated, // Compatibility with already open side panels.
+      coverHref,
+      channels,
+    }
+  })
+  works.sort((a, b) => b.materialUpdatedAt - a.materialUpdatedAt || b.episodeNumber - a.episodeNumber ||
+    a.title.localeCompare(b.title, 'zh-CN') || a.id.localeCompare(b.id))
+  const series = [...new Set(works.map(work => work.series).filter(Boolean))]
+  return { platforms, series, works }
 }
 
 // A shared image package can have the same catalog key on several channels.
@@ -2684,7 +2846,7 @@ const controlToken = randomUUID()
 let controlId
 const executingTasks = db.prepare(`SELECT COUNT(*) AS count FROM agent_tasks WHERE status = 'running'
   OR (? = 1 AND ((status = 'queued' AND json_extract(result_json, '$.autoStart') = 1) OR json_type(result_json, '$.chatRequested') = 'object')) OR id IN (SELECT value FROM json_each(?))`)
-const activeTasks = () => Number(publicationSync.active()) + Number(storage.active()) + executingTasks.get(Number(botEnabled('pi-local')), JSON.stringify(runningIds())).count + Number(stickerSync.active()) + Number(trafficSync.active()) + Number(workComments.active()) + workReviews.active() + qualityRuns.size + repairRuns.size + bindingReads.size + botRuntimes.active() + (runner.stoppingCount?.() || 0)
+const activeTasks = () => Number(workMonitor.active()) + Number(publicationSync.active()) + Number(storage.active()) + executingTasks.get(Number(botEnabled('pi-local')), JSON.stringify(runningIds())).count + Number(stickerSync.active()) + Number(trafficSync.active()) + Number(workComments.active()) + workReviews.active() + qualityRuns.size + repairRuns.size + bindingReads.size + botRuntimes.active() + (runner.stoppingCount?.() || 0)
 let controlFile
 let stopping = false
 const qualityRuns = new Map()
@@ -2745,7 +2907,7 @@ function scanMessages() {
   if (!messageTitles) catalog()
   const traffic=trafficSync.noticeState?.() ?? {}
   traffic.eligible=Array.from(messageTitles,([workId,title])=>({workId,title}))
-  const items = [...moderationNotices(listPlans.all(),messageTitles,now), ...publishNotices(db,now), ...collectionNotices(db,now,traffic,stickerSync.state?.() ?? {}),
+  const items = [...workMonitor.notices(now), ...moderationNotices(listPlans.all(),messageTitles,now), ...publishNotices(db,now), ...collectionNotices(db,now,traffic,stickerSync.state?.() ?? {}),
     {id:'system:version',key:currentVersion,title:'洞察工作台',at:now,category:'系统',summary:`当前版本 v${currentVersion}`,pending:false,preference:'none'}]
   if (updateReady) items.push({id:'system:update',key:updateReady,title:'洞察工作台',at:now,category:'系统',summary:`新版本 v${updateReady} 已就绪`,pending:false,preference:'none'})
   for (const item of items) {
@@ -2802,7 +2964,7 @@ const server = createServer(async (req, res) => {
       const selectViewport = 'sha256-441zG27rExd4/il+NvIqyL8zFx5XmyNQtE381kSkUJk='
       res.setHeader('Content-Security-Policy', `${res.getHeader('Content-Security-Policy')}; style-src-elem 'self' '${scrollLock}' '${selectViewport}'`)
     }
-    const extensionRoute = (req.method === 'GET' && pathname === '/api/accounts') || pathname === '/api/publish' || pathname === '/api/publish-title' || pathname === '/api/publish-copy' || pathname === '/api/publish-manual' || pathname === '/api/publish-watch' || pathname === '/api/publish-receipt' || pathname.startsWith('/asset/')
+    const extensionRoute = (req.method === 'GET' && (pathname === '/api/accounts' || pathname === '/api/publish-works')) || pathname === '/api/publish' || pathname === '/api/publish-title' || pathname === '/api/publish-copy' || pathname === '/api/publish-manual' || pathname === '/api/publish-watch' || pathname === '/api/publish-receipt' || pathname.startsWith('/asset/')
     if (req.headers.origin === extensionOrigin && extensionRoute) {
       res.setHeader('Access-Control-Allow-Origin', extensionOrigin)
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
@@ -2930,6 +3092,7 @@ const server = createServer(async (req, res) => {
         stopping = false
         return response(res, 503, { error: '部分 Bot 进程未能关闭，请停止相应 Bot 后重试。' })
       }
+      workMonitor.stop()
       publicationSync.stop()
       trafficSync.stop()
       stickerSync.stop()
@@ -3176,6 +3339,15 @@ const server = createServer(async (req, res) => {
       if (result.error) return response(res, result.errorStatus, { error: result.error })
       return response(res, 200, catalogPayload())
     }
+    if (pathname === '/api/work-monitor') {
+      if (req.method === 'GET') return response(res,200,workMonitor.state())
+      if (req.method === 'POST') {
+        const body=await requestObject(req,res,4096)
+        if (!body) return
+        const result=workMonitor.request(body)
+        return result.failure ? response(res,400,{error:result.failure}) : response(res,200,result)
+      }
+    }
     if (pathname === '/api/publication-sync') {
       if (req.method === 'GET') return response(res,200,publicationSync.state())
       if (req.method === 'POST') {
@@ -3185,11 +3357,13 @@ const server = createServer(async (req, res) => {
         return response(res,result.error?400:200,result)
       }
     }
-    if (pathname === '/api/traffic-sync') {
-      if (req.method === 'GET') return response(res, 200, trafficSync.state())
+    if (pathname === '/api/traffic-sync' || pathname === '/api/sticker-traffic') {
+      const albums = pathname === '/api/sticker-traffic'
+      if (req.method === 'GET') return response(res, 200, albums ? trafficSync.stickerState() : trafficSync.state())
       if (req.method === 'POST') {
         if (!req.headers['content-type']?.startsWith('application/json')) return response(res, 415, { error: '请提交 JSON 表单。' })
-        const result = trafficSync.request(await input(req, 1_048_576))
+        const body = await input(req, 1_048_576)
+        const result = albums ? trafficSync.stickerRequest(body) : trafficSync.request(body)
         return response(res, result.errorStatus ?? 200, result)
       }
     }
@@ -3740,6 +3914,9 @@ const server = createServer(async (req, res) => {
       const path = assetPath(catalogAssets?.get(key) ?? catalog().assets.get(key))
       return path ? file(res, path) : response(res, 404, { error: '工作区中找不到该素材。' })
     }
+    if (req.method === 'GET' && pathname === '/api/publish-works') {
+      return response(res, 200, publishWorksPayload())
+    }
     if (req.method === 'GET' && pathname === '/api/publish') {
       if (searchParams.get('method') === 'manual') {
         if (token != null) return response(res, 409, { error:'任务凭据不能用于手动发布。' })
@@ -3822,7 +3999,7 @@ const server = createServer(async (req, res) => {
       if (baselineCatalog().data.works.some(work => work.title === title && work.series === series)) {
         return response(res, 409, { error: '这个系列已经有同名作品。' })
       }
-      const id = `local-${randomUUID()}`
+      const id = body.platform === 'stickers' ? `local-stickers-${randomUUID()}` : `local-${randomUUID()}`
       if (!insertWork.run(id, title, series).changes) return response(res, 409, { error: '这个系列已经有同名作品。' })
       return response(res, 201, { id, catalog: catalogPayload() })
     }
@@ -3997,6 +4174,7 @@ server.listen(port, host, () => {
   stickerSync.start()
   trafficSync.start()
   publicationSync.start()
+  workMonitor.start()
   const address = `http://${host}:${server.address().port}`
   console.log(`洞察  ${address}`)
   if (process.argv.includes('--open') && process.platform === 'win32') {

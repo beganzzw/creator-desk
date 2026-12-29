@@ -1,6 +1,6 @@
 const numerals = '零一二三四五六七八九'
 
-function episodeNumber(work) {
+export function episodeNumber(work) {
   const value = String(work.episode ?? '').normalize('NFKC').trim()
   const match = value.match(/^(?:第\s*)?(\d+|[零一二三四五六七八九十]+)\s*[期集]?$/) ??
     work.title?.match(/^第\s*(\d+|[零一二三四五六七八九十]+)\s*[期集]/)

@@ -66,6 +66,29 @@ test('login required keeps automatic retry alive and recovers after the user log
  assert.equal(f.calls,3);assert.equal(f.plan().status,'booked');assert.equal(f.sync.state().last.results.xhs.loginRequired,false);assert.deepEqual(f.sync.state().last.results.xhs.issues,[])
 })
 
+test('automatic checks verify sessions despite traffic flags and only clear the verified account',async()=>{
+ const f=fixture()
+ f.db.exec("INSERT INTO traffic_login_blocks VALUES ('xhs','账号'),('wechat','账号'),('xhs','其他')")
+ const blocks=()=>f.db.prepare('SELECT count(*) n FROM traffic_login_blocks').get().n
+ f.loginFail=true
+ f.sync.tick();await wait()
+ assert.equal(f.calls,1);assert.equal(blocks(),3)
+ assert.match(f.sync.state().last.results.xhs.issues[0],/默认浏览器环境/)
+ f.loginFail=false;f.wrong=true
+ f.now+=31*60000;f.sync.tick();await wait()
+ assert.equal(blocks(),3)
+ f.wrong=false;f.workTitle='作品名称';f.remote={title:'不匹配的笔记标题'}
+ f.now+=31*60000;f.sync.tick();await wait()
+ const result=f.sync.state().last.results.xhs
+ assert.equal(f.calls,3);assert.equal(blocks(),2)
+ assert.equal(f.db.prepare("SELECT 1 FROM traffic_login_blocks WHERE platform='xhs' AND account='账号'").get(),undefined)
+ assert.equal(result.loginRequired,false)
+ assert.equal(result.workIssues[0].title,'作品名称')
+ assert.equal(result.workIssues[0].platformTitle,row.title)
+ assert.equal(result.workIssues[0].issue,result.issues[0])
+ assert.equal(result.changed,0)
+})
+
 import {reconcileWechat} from '../publication-sync.mjs'
 const timer={workId:'w',platform:'wechat__image_set',contentType:'image_set',account,status:'booked',scheduledAt:'2026-02-01T09:59'}
 const image={title:'图片标题',contentType:'image_set',at:'2026-02-01 09:59',status:'published',id:'123:1',url:'https://mp.weixin.qq.com/s/example'}

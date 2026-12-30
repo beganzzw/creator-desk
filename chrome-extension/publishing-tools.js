@@ -70,12 +70,16 @@ export function publishingTools({ context, feedback, setStep, updateReceipt, ado
     }
   }
   // Explicit video reads may open a task-owned list. Never navigate the editor or scan other tabs.
-  async function resultTab(task, site, manager, valid) {
+  async function resultTab(task, site, manager, valid, wxHome) {
     const key = resultKey(task)
     const listKey = `manager:${key}`
     const session = await chrome.storage.session.get([key, listKey])
     const [tab] = await chrome.tabs.query({windowId:task.windowId, active:true})
     const url = tab?.url && new URL(tab.url)
+    // An explicit receipt lookup can read an independently opened WeChat home.
+    // Never grant editor ownership or use this exception for background polling.
+    if (wxHome && site.id === 'wechat' && url?.origin === site.origin && !tab.pendingUrl &&
+        /^\/cgi-bin\/home\/?$/.test(url.pathname)) return tab.id
     const owned = url?.origin === site.origin && (tab.id === task.tabId || tab.id === session[key])
     const bili = site.id === 'bilibili'
     const yt = site.id === 'youtube'
@@ -232,7 +236,7 @@ export function publishingTools({ context, feedback, setStep, updateReceipt, ado
         }
       } else if (!await hasCreatorPermission(site)) return
       if (!valid()) return
-      if (explicit && task.tabId == null && adoptTab) {
+      if (explicit && task.tabId == null && adoptTab && !supportsWechatHome(site.id, kind)) {
         const [active] = await chrome.tabs.query({ windowId: task.windowId, active: true }).catch(() => [])
         if (valid() && active?.url) {
           try {
@@ -245,12 +249,11 @@ export function publishingTools({ context, feedback, setStep, updateReceipt, ado
       const yt = site.id === 'youtube' && (draft.contentType || 'video') === 'video'
       const domestic = ['zhihu','kuaishou','douyin','channels'].includes(site.id)
       const lookupToday = explicit && (wxHome || bili || yt || domestic || site.id === 'xhs') && !draft.scheduledAt
-      const wxArticle = wxHome && kind === 'article'
-      const lookupHistory = lookupToday && (site.id === 'douyin' || wxArticle) && !task.scheduledAt
+      const lookupHistory = lookupToday && (site.id === 'douyin' || wxHome) && !task.scheduledAt
       const manager = explicit && (domestic || bili || yt || site.id === 'xhs' && ['video','image_set'].includes(kind))
       if (task.materialKey && draft.materialKey !== task.materialKey) throw Error('工作台备稿已变化，请从工作台重新打开这期作品，只读取结果。')
       if (manager) feedback('read-feedback','')
-      const tabId = await resultTab(task, site, manager, valid)
+      const tabId = await resultTab(task, site, manager, valid, wxHome)
       if (!valid()) return
       const args = {origin:site.origin,platform:site.id,contentType:draft.contentType || 'video',title:lookupTitle, body:draft.materials.body || '', topics:draft.materials.topics || '',
         account:account(),accounts:choices,scheduledAt:draft.scheduledAt || '',startedAt:task.startedAt}
@@ -295,7 +298,7 @@ export function publishingTools({ context, feedback, setStep, updateReceipt, ado
         await new Promise(resolve => setTimeout(resolve,400))
         if (!valid()) return
       }
-      if (wxHome && !result) throw Error('请在本次公众号页面打开首页，核对定时发表或近期发表记录。')
+      if (wxHome && !result) throw Error('请打开公众号首页，核对定时发表或近期发表记录。')
       if (result?.reason) throw Error(result.reason)
       if (domestic && !result) throw Error(`${site.name}无法核对作品，请检查登录状态、草稿或编辑窗口。`)
       if (yt && !result) throw Error('未读到 YouTube 频道内容，请等待列表加载后重试。')
@@ -322,11 +325,11 @@ export function publishingTools({ context, feedback, setStep, updateReceipt, ado
         const sameDay = lookupToday && (domestic ? !!result.platformWorkId : (site.id === 'xhs' ? /^[a-f\d]{24}$/i : yt ? /^[\w-]{11}$/ : bili ? /^BV[\da-zA-Z]{10}$/ : /^\d+:\d+$/).test(result.platformWorkId)) &&
           result.submittedAt.slice(0,10) === new Date(Date.now()+28800000).toISOString().slice(0,10)
         const historical = lookupHistory && result.historical === true && result.status === 'published' &&
-          (wxArticle ? /^[1-9]\d{0,19}:[1-9]\d{0,2}$/.test(result.platformWorkId) &&
+          (wxHome ? /^[1-9]\d{0,19}:[1-9]\d{0,2}$/.test(result.platformWorkId) &&
             result.url?.startsWith(`${site.origin}/s/`) && /^[\w-]{1,128}$/.test(result.url.slice(site.origin.length+3)) :
             /^[1-9]\d{15,19}$/.test(result.platformWorkId) && result.url === `https://www.douyin.com/${kind === 'video' ? 'video' : 'note'}/${result.platformWorkId}`)
-        if (wxArticle && (draft.channel?.url && draft.channel.url !== result.url ||
-            [draft.channel?.platformWorkId,draft.channel?.reportedWorkId].some(id=>id && id!==result.platformWorkId))) throw Error('公众号文章与原登记链接或作品 ID 不一致。')
+        if (wxHome && (draft.channel?.url && draft.channel.url !== result.url ||
+            [draft.channel?.platformWorkId,draft.channel?.reportedWorkId,draft.channel?.publicationSync?.id].some(id=>id && id!==result.platformWorkId))) throw Error('公众号作品与原登记链接或作品 ID 不一致。')
         if (historical && [draft.channel?.platformWorkId,draft.channel?.reportedWorkId].some(id => id && id !== result.platformWorkId)) throw Error('历史作品 ID 与原登记不一致。')
         if (!Number.isFinite(time) || (!sameDay && !historical && time < Math.floor(task.startedAt/60000)*60000) || time > Date.now() || (args.scheduledAt && result.submittedAt < args.scheduledAt)) throw Error('平台时间不在本次发布范围内。')
       }
@@ -382,5 +385,5 @@ export function publishingTools({ context, feedback, setStep, updateReceipt, ado
     }
     preferences()
   }
-  return { supplement, preferences, reset, accountChanged, rememberEditor, get matchPending() { return !!matchValue() && evidence?.matchedTitle !== matchValue() }, get evidence() { return evidence }, get detected() { return detected } }
+  return { supplement, preferences, reset, accountChanged, rememberEditor, get matchPending() { return !!matchValue() && evidence?.matchedTitle !== matchValue() }, get evidence() { return evidence }, get detected() { return detected }, get hasEdits() { return dirty || !!detected }, get readingResult() { return readingExplicit } }
 }

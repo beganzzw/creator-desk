@@ -22,6 +22,19 @@
   // This isolated world lives for one document. sessionStorage also survives reloads
   // and is copied to new child tabs, so it cannot identify a WeChat photo editor.
   let photoStarted = false
+  let photoAttempt
+  // The gallery can flatten line breaks. Keep all other characters significant.
+  function photoTextMatches(actual, expected) {
+    if (actual === expected) return true
+    const lines = expected.replaceAll('\u00a0', ' ').split(/[ \t]*(?:\n[ \t]*)+/)
+    let rest = actual
+    for (const [i,line] of lines.entries()) {
+      if (i) rest = rest.replace(/^[ \t\n]+/, '')
+      if (!rest.startsWith(line)) return false
+      rest = rest.slice(line.length)
+    }
+    return !rest
+  }
   function checkAbort() {
     if (activeSignal?.aborted) throw new DOMException('已取消填写', 'AbortError')
   }
@@ -248,18 +261,24 @@
     selection.removeAllRanges()
     selection.addRange(range)
   }
-  function fill(el, value) {
+  function fill(el, value, replace = false) {
     checkAbort()
     writable(el)
     if (el.isContentEditable) {
       caret(el)
       checkAbort()
-      if (el.matches('.tiptap.ProseMirror')) {
+      if (replace) {
+        const range = el.ownerDocument.createRange()
+        range.selectNodeContents(el)
+        const selection = el.ownerDocument.getSelection()
+        selection.removeAllRanges()
+        selection.addRange(range)
+      } else if (el.matches('.tiptap.ProseMirror')) {
         const before = read(el)
         const dt = new DataTransfer()
         dt.setData('text/plain', value)
         el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }))
-        if (read(el) === before + value) return
+        if (read(el) === before + value || (el.closest('.share-text__input') && read(el) !== before)) return
       }
       check(el.ownerDocument.execCommand('insertText', false, value), '编辑器不支持插入文字')
     } else {
@@ -322,12 +341,25 @@
       check(input.form === container.closest('form'), '原图入口与正文分属不同表单')
     }
     const photo = ctx.id === 'wechat' && ctx.type === 'image_set'
-    const photoBusy = photo && (all(ctx.root, '.image-selector input[type=file]').some(el => el.files?.length) ||
-      all(ctx.root, '.image-selector [aria-busy=true],.image-selector[aria-busy=true],.image-selector .weui-desktop-loading,.image-selector [role=progressbar],.image-selector progress').some(visible))
-    const empty = !photoBusy && !imageCount && !input?.files?.length && !Object.values(f).some(el => read(el)) &&
-      !all(ctx.root, '.uploading,.upload-error,[data-status=uploading],[data-status=error]').some(visible)
+    const unsettled = all(ctx.root, '.uploading,.upload-error,[data-status=uploading],[data-status=error]').some(visible) ||
+      photo && all(ctx.root, '.image-selector [aria-busy=true],.image-selector[aria-busy=true],.image-selector .weui-desktop-loading,.image-selector [role=progressbar],.image-selector progress').some(visible)
+    const photoBusy = photo && all(ctx.root, '.image-selector input[type=file]').some(el => el.files?.length)
+    const empty = !unsettled && !photoBusy && !imageCount && !input?.files?.length && !Object.values(f).some(el => read(el))
     if (photo && empty && !draft.scheduleOnly) check(!photoStarted, '本页已尝试上传原图，未重复上传。请核对草稿后新建空白贴图。')
-    return { ...result, empty, imageCount, title: read(f.title), body: read(f.body), topics: read(f.topics) }
+    const info = { ...result, empty, imageCount, title: read(f.title), body: read(f.body), topics: read(f.topics) }
+    if (photo && !draft.scheduleOnly && !empty && info.title === draft.materials.title &&
+        imageCount < draft.images.length && !photoAttempt?.complete && draft.materialKey) {
+      const { parts, tags } = copy(draft, f)
+      const rows = sources(ctx, f.body)
+      const prefix = photoAttempt?.seen || []
+      const compatible = !photoAttempt || (photoAttempt.key === draft.materialKey &&
+        prefix.length <= rows.length && rows.length <= photoAttempt.sent && prefix.every((src,i) => rows[i] === src))
+      if (compatible && input && !input.files.length && !unsettled && !info.body.includes(slot) &&
+          info.topics === (f.topics ? tags : '') && rows.every(Boolean) && new Set(rows).size === rows.length) {
+        info.resume = { rows, body:info.body, overwrite:!photoTextMatches(info.body, parts[0]), url:location.href }
+      }
+    }
+    return info
   }
   function accepts(input, file) {
     return !input.accept || input.accept.toLowerCase().split(',').some(t =>
@@ -452,7 +484,9 @@
   }
   async function prepare(draft, files, progress) {
     const info = inspectForm(draft)
-    check(info.empty, '仅允许填写空白图文或文章，禁止重复上传')
+    const resume = draft.resume
+    check(resume ? info.resume && JSON.stringify(info.resume) === JSON.stringify(resume) : info.empty,
+      resume ? '贴图内容已变化，未覆盖。' : '仅允许填写空白图文或文章，禁止重复上传')
     if (info.staged) return prepareXhsStaged(draft, files, progress, info)
     const ctx = identify(draft), f = fields(ctx), url = location.href
     const { title, tags, parts, refs } = copy(draft, f)
@@ -462,9 +496,19 @@
     checkAbort()
     const keys = gallery ? [] : hashes.map(hash => `deskWrittenEditor:${draft.channelId}:${hash}`)
     check(keys.every(key => sessionStorage.getItem(key) === null), '本标签已尝试上传原图，禁止重试')
-    if (gallery) check(inspectForm(draft).empty && uploader(ctx) === previewInput, '贴图编辑页已变化，未重复上传。')
-    const seen = []
-    let expected = '', heading = '', topics = ''
+    const seen = resume ? [...resume.rows] : []
+    if (resume) {
+      check(gallery, '贴图编辑页已变化，未覆盖。')
+      const prefix = seen.length ? `请确认已有 ${seen.length} 张是本次原图的前 ${seen.length} 张，顺序正确。` : ''
+      check(window.confirm(`《${title}》\n${prefix}确认上次上传已停止，${resume.overwrite ? '覆盖当前正文并' : ''}从第 ${seen.length+1} 张继续上传，共 ${files.length} 张？`), '已取消，未覆盖或上传。')
+      checkAbort()
+    }
+    if (gallery) {
+      const fresh = inspectForm(draft)
+      check((resume ? JSON.stringify(fresh.resume) === JSON.stringify(resume) : fresh.empty) && uploader(ctx) === previewInput,
+        '贴图编辑页已变化，未重复上传。')
+    }
+    let expected = resume ? resume.body : '', heading = resume ? title : '', topics = resume ? info.topics : ''
     function verify(pending = false) {
       checkAbort()
       check(location.href === url && identify(draft).root === ctx.root, '编辑页面已改变')
@@ -473,20 +517,29 @@
       const rows = sources(ctx, f.body)
       check(rows.length >= seen.length && rows.length <= seen.length + Number(pending) && seen.every((src,i) => src === rows[i]), '图片数量或顺序已变化')
       const value = read(f.body)
-      check(value === expected || (pending && refs.length && value === expected + slot), '正文或文章插图位置回读不符')
+      if (gallery) check(photoTextMatches(value, expected), '公众号贴图正文发生变化，请核对后重新填写。')
+      else check(value === expected || (pending && refs.length && value === expected + slot), '正文或文章插图位置回读不符')
       return rows
     }
     verify()
-    if (f.title) { fill(f.title, title); heading = title; verify() }
-    if (f.topics && tags) { fill(f.topics, tags); topics = tags; verify() }
+    if (!resume && f.title) { fill(f.title, title); heading = title; verify() }
+    if (!resume && f.topics && tags) { fill(f.topics, tags); topics = tags; verify() }
     function append(part) {
       if (!part) return
       fill(f.body, part)
       expected += part
       verify()
     }
-    append(parts[0])
-    for (const [i, file] of files.entries()) {
+    if (resume) {
+      if (resume.overwrite) fill(f.body, parts[0], true)
+      expected = parts[0]
+      verify()
+      if (seen.length) progress?.(seen.length)
+    } else append(parts[0])
+    const start = seen.length
+    if (gallery) photoAttempt = { key:draft.materialKey, seen, sent:start, complete:false }
+    for (let i = start; i < files.length; i++) {
+      const file = files[i]
       if (refs.length) caret(f.body)
       verify()
       const input = uploader(ctx)
@@ -498,7 +551,7 @@
       const transfer = new DataTransfer()
       transfer.items.add(file)
       // Fence before dispatch, including timeouts and failed uploads. Never replay a selection.
-      if (gallery) photoStarted = true
+      if (gallery) { photoStarted = true; photoAttempt.sent = i+1 }
       else {
         check(sessionStorage.getItem(keys[i]) === null, '原图已尝试上传')
         sessionStorage.setItem(keys[i], '1')
@@ -509,7 +562,8 @@
       for (;;) {
         await sleep(100)
         const rows = verify(true)
-        check(!all(ctx.root, '.upload-error,[data-status=error]').some(visible), '原图上传失败')
+        check(!all(ctx.root, '.upload-error,[data-status=error]').some(visible),
+          gallery ? `第 ${i+1} 张上传失败，已保留前 ${seen.length} 张。请清除失败项后重试。` : '原图上传失败')
         if (rows[i]) {
           check(!seen.includes(rows[i]), '图片预览重复')
           seen.push(rows[i])
@@ -519,12 +573,13 @@
           progress?.(seen.length)
           break
         }
-        check(Date.now() < deadline, '原图上传回读超时，禁止重复上传')
+        check(Date.now() < deadline, gallery ? `第 ${i+1} 张上传结果未确认，请核对图片后重试。` : '原图上传回读超时，禁止重复上传')
       }
       append(parts[i+1])
     }
     await sleep(200)
     verify()
+    if (gallery) photoAttempt.complete = true
     const bodyParts = read(f.body).split(slot)
     return { ...info, empty: false, title, body: bodyParts.map((p,i) => p + (refs[i] || '')).join('').slice(f.title ? 0 : title.length + 2),
       topics: tags, imageCount: seen.length, orderedHashes: hashes, bodyParts }

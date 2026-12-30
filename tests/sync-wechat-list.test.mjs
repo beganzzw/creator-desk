@@ -53,10 +53,10 @@ function fixture(job, cards, { tab = `视频 (${cards.length})`, login, secondId
         finish: async options => { assert.deepEqual(options, { keep: [] }); calls.push('finish') } }
     } }
 }
-function media(type, idx, { timer, query = '', href, conflict, missing } = {}) {
+function media(type, idx, { timer, query = '', href, conflict, missing, sendTime = seconds } = {}) {
   const title = node('测试 作品\n视频号', { ':scope > span:first-child': [node('测试 作品')] },
     { href: href ?? (timer ? 'http://mp.weixin.qq.com/s?tempkey=secret#wechat_redirect' : `${host}/s/demo${idx}`) })
-  const data = node('', {}, { href: `${host}/cgi-bin/mpunderline?send_time=${seconds}&appmsg_id=123&item_idx=${idx}&token=secret${query}` })
+  const data = node('', {}, { href: `${host}/cgi-bin/mpunderline?send_time=${sendTime}&appmsg_id=123&item_idx=${idx}&token=secret${query}` })
   return node('', { 'a.weui-desktop-mass-appmsg__title': [title], 'a[href*="send_time="]': timer || missing ? [] : [data] },
     { parentElement: node(), matches: sel => type !== 'other' && sel === '.weui-desktop-mass-appmsg' || sel.split(',').includes(`.weui-desktop-mass-${type}`), dataset: conflict ? { contentType: 'article' } : {} })
 }
@@ -85,6 +85,22 @@ test('公众号同组分别读取原生 ID、类型和标题，复核绑定身�
     account: wx.account, complete: false, rows: ['video','image_set','article'].map((contentType,i) => ({
       id: `123:${i+1}`, contentType, title: '测试 作品', time: '2026-12-18 00:00', status: 'published', url: `${host}/s/demo${i+1}` })) })
   assert.deepEqual(runtime.calls, [host+'/', 'identityView', 'readView', host+'/', 'identityView', 'finish'])
+})
+
+test('公众号贴图统计时间可晚一分钟，按卡片分钟返回，拒绝反向、超差和非贴图偏移', async () => {
+  const card = (idx, clock, sent, type = 'img') => group([media(type, idx, {
+    sendTime: Date.parse(`2026-12-17T${sent}+08:00`) / 1000
+  })], { clock: `昨天 ${clock}` })
+  const { rows } = await scan(wx, [
+    card(1, '16:36', '16:37:11'), card(2, '18:05', '18:06:04'),
+    card(3, '16:36', '16:38:00'), card(4, '16:36', '16:35:59'),
+    card(5, '16:36', '16:37:11', 'video'), card(6, '16:36', '16:37:11', 'appmsg'),
+    group([media('img', 7, { sendTime: now / 1000 + 1 })], { clock: '今天 11:59' })
+  ])
+  assert.deepEqual(rows.map(r => [r.id, r.contentType, r.time, r.status]), [
+    ['123:1', 'image_set', '2026-12-17 16:36', 'published'],
+    ['123:2', 'image_set', '2026-12-17 18:05', 'published']
+  ])
 })
 
 test('公众号定时只读预览证据，跨北京日期，无 ID 和私密链接', async () => {

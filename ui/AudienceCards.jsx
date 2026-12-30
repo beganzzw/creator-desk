@@ -1,4 +1,5 @@
 import React from 'react'
+import { IconAction } from './FormControls'
 import { Modal, DialogHeader } from './DialogParts'
 import { OverviewCapture } from './TrafficSync'
 import { Logo, todayBeijing, useDesk } from './shared'
@@ -228,7 +229,7 @@ function AccountSummary({ report, overview, name, parseTime, sync, onCollection,
   const releaseTime = formatClock(latest?.publishedAt, parseTime)
   return <section className="panel audience-card insights" aria-label="账号概况">
     <div className="ph"><h3>账号概况</h3><div className="capture-actions">
-      <button type="button" className="text-button" data-add-account="">新增账号</button>
+      <IconAction icon="account" label="新增账号" data-add-account="" />
       {sync && <OverviewCapture sync={sync} onCollection={onCollection} />}
       {showCollection && <a className="link-more" href="#analytics?collection=1" onClick={onCollection}>采集工具</a>}
     </div></div>

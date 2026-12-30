@@ -1,4 +1,4 @@
-import { deskOrigin, fetchDraft, registerPublishWatch, slot } from './desk-api.js'
+import { deskOrigin, fetchDraft, localUpdateVersion, registerPublishWatch, slot } from './desk-api.js'
 
 const desks = new Set([deskOrigin, 'http://localhost:8789'])
 const activeWindows = new Set()
@@ -16,14 +16,7 @@ async function checkLocalVersion() {
   if (checking || activeWindows.size) return
   checking = true
   try {
-    const current = chrome.runtime.getManifest()
-    const response = await fetch(chrome.runtime.getURL('manifest.json'), {cache:'no-store'})
-    if (!response.ok) return
-    const next = await response.json()
-    if (next.key !== current.key || next.name !== current.name || !/^\d+(?:\.\d+){0,3}$/.test(next.version)) return
-    const parts = current.version.split('.').map(Number)
-    const delta = next.version.split('.').map((part,i) => Number(part) - (parts[i] || 0))
-    if (!(delta.find(n => n !== 0) > 0)) return
+    if (!await localUpdateVersion()) return
     const records = await chrome.storage.session.get(null)
     const tabs = await chrome.tabs.query({})
     const open = new Set(tabs.map(tab => tab.id))

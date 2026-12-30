@@ -51,6 +51,13 @@ function readView({ platform, name, expanded }) {
   const now = Date.now()
   const beijing = ms => new Date(ms + 28800000).toISOString().slice(0, 16).replace('T', ' ')
   const day = offset => beijing(now + offset * 86400000).slice(0, 10)
+  const matchesClock = (clock, ms) => {
+    const time = beijing(ms), minute = time.slice(11)
+    const weekday = '星期' + '日一二三四五六'[new Date(ms + 28800000).getUTCDay()]
+    return clock === time || (now - ms < 7 * 86400000 && clock === `${weekday} ${minute}`) ||
+      (time.startsWith(day(0)) && clock === `今天 ${minute}`) ||
+      (time.startsWith(day(-1)) && clock === `昨天 ${minute}`)
+  }
   const rows = []
   let complete = false, loading = false
   const invalid = { error: 'unverified_result' }
@@ -150,11 +157,15 @@ function readView({ platform, name, expanded }) {
         const param = key => data.searchParams.getAll(key).length === 1 ? data.searchParams.get(key) : ''
         const msg = param('appmsg_id'), idx = param('item_idx'), seconds = param('send_time')
         if (!/^[1-9]\d{0,19}$/.test(msg) || !/^[1-9]\d{0,2}$/.test(idx) || !/^[1-9]\d{9}$/.test(seconds)) continue
-        const ms = Number(seconds) * 1000, time = beijing(ms)
-        const weekday = '星期' + '日一二三四五六'[new Date(ms + 28800000).getUTCDay()] + ' ' + time.slice(11)
-        if (ms > now || (clock !== time && !(now-ms < 7*86400000 && clock===weekday) && !(time.startsWith(day(0)) && clock === `今天 ${time.slice(11)}`) &&
-          !(time.startsWith(day(-1)) && clock === `昨天 ${time.slice(11)}`))) continue
-        rows.push({ id: `${msg}:${idx}`, contentType, title, time, ...evidence, url: url.href })
+        const ms = Number(seconds) * 1000
+        if (ms > now) continue
+        // 贴图的统计链接可能比同卡发表时间晚一分钟。保留卡片显示的发表分钟。
+        let displayed = ms
+        if (!matchesClock(clock, ms)) {
+          if (contentType !== 'image_set' || !matchesClock(clock, ms - 60000)) continue
+          displayed -= 60000
+        }
+        rows.push({ id: `${msg}:${idx}`, contentType, title, time: beijing(displayed), ...evidence, url: url.href })
       }
     }
   } else {

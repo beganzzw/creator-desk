@@ -130,7 +130,7 @@ def verify(pw, platform, name, domain, upload, manager, work_id, html, *, test_u
             p.write_text(p.read_text('utf8').replace(domain,'editor.invalid').replace(':8789',f':{server.server_port}'),'utf8')
         p = ext/'manifest.json'
         manifest = json.loads(p.read_bytes())
-        assert manifest['version'] == '1.5.21'
+        assert manifest['version'] == '1.5.26'
         manifest['host_permissions'].extend([origin+'/*','https://column.invalid/*'])
         manifest['optional_host_permissions'] = []
         p.write_text(json.dumps(manifest),'utf8')

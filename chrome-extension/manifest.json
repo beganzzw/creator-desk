@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "洞察发布助手",
-  "version": "1.5.21",
+  "version": "1.5.26",
   "description": "从洞察准备视频、图文、文章及平台定时，最终由你在平台确认提交。",
   "minimum_chrome_version": "116",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2D90JanVLUAlUWxtj3ilFrYzeNQDAXKfUgtkp8OVQDyfyJeXHdwUQRknqmwF73tWD/CSi1iZPzZ2u65TUF5D+DUCBNsFaUly+reuxiZ9Q45V2zFZ4SxaOKDiP+8g9E8ET/+SeQa2cau4K6K4kcDPWF0tM1/oeAnfXcmRzQD9cpPHqECte91Bd9iJw8isST4DCEd8AcF56yABxrDFPpl/hoe/2HiVfR3lDB3qluKXZMUQj3LUrX0GzIT6g5Bq8qgt+GE29Pv7k05aqOCxJHguBHkvxbGQODYUa4e7MWCGO2xYmWD7Jv1PV+E4Wk9So7ZVskShnITVhX2ZXgRlu25qDQIDAQAB",

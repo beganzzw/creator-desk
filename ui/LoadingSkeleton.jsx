@@ -1,4 +1,5 @@
 import React from 'react'
+import { ActionIcon } from './FormControls'
 import { PageHead } from './ViewParts'
 
 function Bar({ w = '100%', h = 13, r, soft = false, className = '', style }) {
@@ -200,10 +201,10 @@ function DistributionSkeleton({ calendar = false }) {
   return <div className="publish-board">
     <PageHead title="发布" actions={<>
       <nav className="filter-pills sk-nav-pills" aria-label="发布视图">
-        <a href="#distribution" className={`filter-pill${calendar ? '' : ' on'}`} aria-current={!calendar ? 'page' : undefined}>列表</a>
-        <a href="#calendar" className={`filter-pill${calendar ? ' on' : ''}`} aria-current={calendar ? 'page' : undefined}>日历</a>
+        <a href="#distribution" className={`filter-pill${calendar ? '' : ' on'}`} aria-current={!calendar ? 'page' : undefined} aria-label="列表"><ActionIcon name="list" /></a>
+        <a href="#calendar" className={`filter-pill${calendar ? ' on' : ''}`} aria-current={calendar ? 'page' : undefined} aria-label="日历"><ActionIcon name="calendar" /></a>
       </nav>
-      <Pill w={76} h={32} soft />
+      <Circle size={32} soft />
       <Pill w={92} h={32} />
     </>} />
     <div className="publication-sync sk-sync-bar" aria-hidden="true">
@@ -213,8 +214,7 @@ function DistributionSkeleton({ calendar = false }) {
           <Bar w={140} h={13} soft />
         </div>
         <div className="publication-sync-buttons">
-          <Pill w={88} h={32} soft />
-          <Pill w={64} h={32} soft />
+          {[0,1,2].map(i => <Circle key={i} size={32} soft />)}
         </div>
       </div>
     </div>
@@ -266,8 +266,7 @@ function DistributionSkeleton({ calendar = false }) {
           </div>)}
         </div>
         <div className="distribution-card-actions">
-          <Bar w={36} h={13} soft />
-          <Bar w={26} h={13} soft />
+          {[0,1,2].map(i => <Circle key={i} size={32} soft />)}
         </div>
       </article>)}
     </section>}

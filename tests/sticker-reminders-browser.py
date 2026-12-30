@@ -173,7 +173,9 @@ class StickerReminders(unittest.TestCase):
     def open_center(self):
         self.page.locator('#reminders-btn').click()
         expect(self.page.get_by_role('dialog', name='消息中心')).to_have_attribute('id', 'reminders')
-        expect(self.dialog.locator('[data-message-preferences]')).to_be_enabled()
+        preferences = self.dialog.get_by_role('button', name='偏好设置', exact=True)
+        expect(preferences).to_be_enabled()
+        expect(preferences.locator('svg')).to_be_visible()
 
     def close_center(self):
         self.dialog.get_by_role('button', name='关闭消息中心').click()
@@ -285,6 +287,21 @@ class StickerReminders(unittest.TestCase):
                                              ('publication-sync', {'platform': 'wechat'}),
                                              ('sticker-sync', {'action': 'start'})])
 
+    def test_publication_title_and_retry_fit_without_nested_scroll(self):
+        issue = '登记的短标题 · 未匹配'
+        work = dict(workId='w1', title='作品列表里的完整标题', platformTitle='登记的短标题',
+                    platform='wechat__image_set', issue=issue, message='未匹配')
+        last = dict(issues=[issue, '另一条记录未匹配'], workIssues=[work], checked=2, changed=0)
+        self.publication = dict(platforms=[dict(id='wechat', name='微信公众号', pending=2, last=last)])
+        self.page.goto(os.environ['DESK_TEST_URL'] + '/#distribution')
+        results = self.page.locator('.publication-sync-result')
+        expect(results.get_by_role('button', name=work['title'])).to_have_attribute('data-work', 'w1')
+        expect(results).to_contain_text(work['platformTitle'])
+        for width in (1440, 390, 320):
+            self.page.set_viewport_size(dict(width=width, height=800))
+            expect(results.get_by_role('button', name='重新核对')).to_be_visible()
+            self.assertTrue(results.evaluate('e => e.scrollHeight <= e.clientHeight + 1 && e.scrollWidth <= e.clientWidth + 1'))
+
     def test_login_required_offers_continue_check(self):
         last = {'at': '2026-06-01T04:00:00.000Z', 'checked': 1, 'changed': 0,
                 'issues': ['示例创作者 · 小红书登录已失效，请在绑定的浏览器环境登录'], 'loginRequired': True,
@@ -295,11 +312,17 @@ class StickerReminders(unittest.TestCase):
         card = sync.locator('.publication-sync-platform')
         expect(card).to_contain_text('登录已失效')
         button = card.get_by_role('button', name='已登录，继续核对', exact=True)
-        expect(button).to_be_visible()
+        expect(button.locator('svg')).to_be_visible()
+        for width in (1440, 320):
+            self.page.set_viewport_size(dict(width=width, height=800))
+            for action in (button, sync.get_by_role('button', name='立即同步'), sync.get_by_role('button', name='核对详情')):
+                expect(action.locator('svg')).to_be_visible()
+                self.assertTrue(action.evaluate('e => e.offsetWidth === e.offsetHeight && e.offsetWidth >= (innerWidth <= 640 ? 44 : 32)'))
         self.publication.update(running=True, current='xhs')
         with self.page.expect_response(lambda r: r.url.endswith('/api/publication-sync') and r.request.method == 'POST'):
             button.click()
-        expect(button).to_be_disabled()
+        expect(button).to_have_count(0)
+        expect(sync).not_to_contain_text('登录已失效')
         self.publication.update(running=False, current=None)
         expect(button).to_be_enabled(timeout=8000)
         self.assertEqual(self.sync_actions, [('publication-sync', {'platform': 'xhs'})])

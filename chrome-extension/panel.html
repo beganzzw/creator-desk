@@ -19,18 +19,76 @@
       <strong>洞察发布助手</strong>
     </div>
     <div class="header-actions">
+      <button id="panel-refresh" type="button" aria-label="刷新发布助手" aria-busy="false" disabled>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" aria-hidden="true">
+          <path d="M20.5 10A8.7 8.7 0 0 0 5 6.5L3 9m0-5v5h5 M3.5 14A8.7 8.7 0 0 0 19 17.5l2-2.5m0 5v-5h-5"/>
+        </svg>
+      </button>
       <button id="toggle-picker" type="button" aria-expanded="false" aria-controls="picker">切换作品</button>
       <a id="desk-link" href="http://127.0.0.1:8789/#distribution" target="_blank" rel="noopener noreferrer">返回工作台</a>
     </div>
   </header>
   <main>
+    <p id="refresh-error" role="status" hidden></p>
     <p id="empty" role="status" hidden></p>
+    <section id="offline" aria-labelledby="connection-title" hidden>
+      <img src="icons/icon-128.png" alt="" width="68" height="68">
+      <h1 id="connection-title">尚未连接本地工作台</h1>
+      <p id="connection-status" role="status">Creator Desk · 127.0.0.1:8789</p>
+      <div class="connection-actions">
+        <button type="button" class="primary" id="reconnect">重新连接</button>
+        <details id="install-desk">
+          <summary>安装工作台</summary>
+          <div>
+            <a href="https://nodejs.org/zh-cn/download" target="_blank" rel="noopener noreferrer">Node.js 24 或更高版本</a>
+            <p>在作品目录打开终端，依次运行</p>
+            <code>npm install -g creator-desk</code>
+            <code>creator-desk start --no-open</code>
+            <a href="https://www.npmjs.com/package/creator-desk" target="_blank" rel="noopener noreferrer">查看 npm 软件包</a>
+          </div>
+        </details>
+        <button type="button" class="btn-ghost" id="try-demo">体验演示</button>
+      </div>
+    </section>
+
+    <dialog id="demo" aria-labelledby="demo-heading">
+      <div class="demo-top">
+        <strong id="demo-heading">本地演示</strong>
+        <button type="button" id="demo-exit" autofocus>退出演示</button>
+      </div>
+      <p class="demo-state">示例数据 · 不上传、不发布</p>
+      <div id="demo-choices">
+        <h2>选择作品</h2>
+        <div id="demo-list"></div>
+      </div>
+      <section id="demo-work" hidden>
+        <button id="demo-back" type="button">切换作品</button>
+        <div id="demo-art" aria-hidden="true"></div>
+        <div id="demo-platforms" role="group" aria-label="演示平台"></div>
+        <div class="surface-card demo-copy">
+          <h2 id="demo-title"></h2>
+          <p id="demo-body"></p>
+          <p id="demo-material"></p>
+        </div>
+        <button type="button" id="demo-fill" class="primary">模拟填写</button>
+        <section id="demo-form" class="surface-card" hidden>
+          <h2>模拟发布页</h2>
+          <label>发布标题<input id="demo-input" maxlength="20" autocomplete="off"></label>
+          <label>发布正文<textarea id="demo-text" rows="4" autocomplete="off"></textarea></label>
+          <button type="button" id="demo-result" class="primary">查看模拟回执</button>
+        </section>
+        <div class="surface-card" id="demo-receipt" role="status" hidden>
+          <h2>模拟回执</h2><strong id="demo-post"></strong>
+          <p id="demo-detail"></p>
+          <button type="button" id="demo-again">重新体验</button>
+        </div>
+      </section>
+    </dialog>
 
     <section id="picker" class="surface-card picker" aria-label="选择作品" hidden>
       <div class="picker-head">
         <h2>选择作品</h2>
         <span id="picker-detected" class="picker-chip" hidden></span>
-        <button id="picker-refresh" type="button" class="picker-refresh" aria-label="刷新作品列表">刷新</button>
       </div>
       <div class="picker-filters">
         <label class="picker-search">

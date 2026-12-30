@@ -1,7 +1,7 @@
 import React from 'react'
 import * as Menu from '@radix-ui/react-dropdown-menu'
 import { metricUnits, platformMetrics } from '../traffic-metrics.mjs'
-import { Action, SelectControl } from './FormControls'
+import { Action, SelectControl, ActionIcon, IconAction } from './FormControls'
 import { SegmentedControl } from './ViewParts'
 import { InlineSkeleton } from './LoadingSkeleton'
 import { basePlatform } from '../content-key.mjs'
@@ -17,9 +17,7 @@ const secondary = 'btn btn-sm overview-action'
 const actionIcons = {
   draft: 'M13 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-7M10 14l1-4 7-7a2.1 2.1 0 0 1 3 3l-7 7-4 1Z',
   plan: 'M9 6h11M9 12h11M9 18h11M3 6l1 1 2-2M3 12l1 1 2-2M3 18l1 1 2-2',
-  calendar: 'M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM7 3v4m10-4v4M3 10h18M8 14h1m3 0h1m3 0h1M8 17h1m3 0h1',
   collect: 'M12 3v12m-5-5 5 5 5-5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3',
-  plus: 'M12 4v16M4 12h16',
   chart: 'M5 20V10m7 10V4m7 16v-7',
   fans: 'M13 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM2 20c0-7 14-7 14 0M16 5a3.5 3.5 0 0 1 0 6.5M18 15c2.5.7 4 2.2 4 5',
   grid: 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z',
@@ -181,7 +179,7 @@ function HeroCard({ catalog, heroWorkId, onHeroChange }) {
         <HeroPublishButton work={work} ready={ready} />
         {!createFirst && create}
         {advanced && !reviewing && <Action className={secondary} data-enqueue-work={work.id} aria-haspopup="dialog">交给发布 Bot</Action>}
-        {!reviewing && <Action className={secondary} data-work={work.id}>查看档案</Action>}
+        {!reviewing && <IconAction icon="info" label="查看档案" data-work={work.id} />}
       </div>
     </div>
   </section>
@@ -191,8 +189,8 @@ function AccountMenu({ id, name }) {
   const trigger = React.useRef(null)
   const restore = () => trigger.current?.focus({ preventScroll: true })
   return <Menu.Root modal={false}>
-    <Menu.Trigger asChild><Action ref={trigger} className="work-more" aria-label={`更多操作 · ${name}`}>
-      <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="currentColor">{[3,9,15].map(x => <circle key={x} cx={x} cy="9" r="1.6" />)}</svg>
+    <Menu.Trigger asChild><Action ref={trigger} className="work-more desk-icon" aria-label={`更多操作 · ${name}`}>
+      <ActionIcon name="more" />
     </Action></Menu.Trigger>
     <Menu.Portal><Menu.Content className="filter-select-content work-menu" align="end" sideOffset={4} collisionPadding={8}>
       <Menu.Item asChild onSelect={restore}><Action className="filter-select-item" data-manage-accounts={id}>账号管理</Action></Menu.Item>
@@ -452,7 +450,7 @@ function PlatformAccounts({ catalog, today, slots, aliases, login }) {
     <div className="focus-head">
       <h2>平台账号</h2>
       <SegmentedControl label="粉丝动态周期" options={fanPeriods} value={period} onChange={choosePeriod} />
-      <Action className={secondary} data-add-account=""><OverviewIcon name="plus" />新增账号</Action>
+      <IconAction icon="account" label="新增账号" data-add-account="" />
       <a className={secondary} href="#analytics"><OverviewIcon name="chart" />运营概况</a>
     </div>
     <a href={fansHref} className="fan-summary" aria-live="polite">
@@ -534,7 +532,7 @@ function Agenda({ slots, today, publications, traffic }) {
       {!tasks.length && (state && publications.state ? <p>暂无待处理事项</p> : <InlineSkeleton label="正在读取待处理事项…" rows={1} compact />)}
     </section>
     <section className="panel focus-schedule" aria-label="今明排期">
-    <div className="focus-head"><h2>今明排期{planned.length > 0 && <small>{planned.length}</small>}</h2><a className={secondary} href="#calendar"><OverviewIcon name="calendar" />日历</a></div>
+    <div className="focus-head"><h2>今明排期{planned.length > 0 && <small>{planned.length}</small>}</h2><a className="desk-icon" href="#calendar" aria-label="日历"><ActionIcon name="calendar" /></a></div>
     {!planned.length ? <p>暂无排期</p> : <div className="focus-days">{[0, 1].map(day => {
       const rows = planned.filter(row => Math.floor((row.stamp - start) / 86400000) === day)
       if (!rows.length) return null

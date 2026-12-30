@@ -279,7 +279,7 @@ export function createPublicationSync({db,transaction,plans,savePlan,binding,act
   const history=db.prepare('INSERT INTO publication_sync_history(at,work_id,platform,old,current,evidence) VALUES(?,?,?,?,?,?)')
   const known=db.prepare('SELECT native_id FROM traffic_account_ids WHERE platform=? AND account=?')
   const bound=db.prepare("SELECT work,platform,account,json_extract(payload,'$.id') AS id FROM traffic_bindings")
-  const blocked=db.prepare('SELECT 1 FROM traffic_login_blocks WHERE platform=? AND account=?')
+  const unblock=db.prepare('DELETE FROM traffic_login_blocks WHERE platform=? AND account=?')
   let running=false,timer,stopped=false,current=''
   const all=()=>plans.all().map(x=>JSON.parse(x.payload)).filter(p=>canSyncPublication(p.platform))
   function state(){
@@ -298,14 +298,16 @@ export function createPublicationSync({db,transaction,plans,savePlan,binding,act
   const canRun=auto=>!stopped && (!auto || Boolean(prefs.get().automatic))
   async function scan(platform,auto,candidates,confirmation){
     const suggestions=[]
-    const issues=[],materialChanges=[],loginAccounts=[]
+    const issues=[],workIssues=[],materialChanges=[],loginAccounts=[]
     let changed=0,checked=0
     current=platform
     for(const account of new Set(candidates.map(p=>p.account))){
       if(!canRun(auto)) break
+      let job
       try {
-        if(auto && blocked.get(platform,account)) throw Error('login_required')
-        const job=accountFor(platform,account), batch=candidates.filter(p=>p.account===account)
+        // A past traffic failure is not evidence of the current browser session.
+        job=accountFor(platform,account)
+        const batch=candidates.filter(p=>p.account===account)
         const channels=[...new Set(batch.map(p=>p.platform))]
         const snapshot=()=>new Map(channels.map(k=>[k,drafts(k)]))
         const before=snapshot()
@@ -320,6 +322,7 @@ export function createPublicationSync({db,transaction,plans,savePlan,binding,act
         const rows=view.rows.map(r=>({...r,status:({scheduled:'booked',reviewing:'queued'})[r.status] || r.status,at:platform==='xhs'?r.time?.slice(0,16):r.time,complete:view.complete===true || r.complete===true && Boolean(nativePatterns[platform])}))
         const result=transaction(()=>{
           if(!same(job,accountFor(platform,account))) throw Error('读取期间账号绑定发生变化')
+          unblock.run(platform,account)
           const saved=all().filter(p=>basePlatform(p.platform)===platform),after=snapshot(),links=bound.all().filter(l=>basePlatform(l.platform)===platform)
           let count=0
           for(const p of batch){
@@ -366,7 +369,12 @@ export function createPublicationSync({db,transaction,plans,savePlan,binding,act
               if(links.some(l=>l.work===id && l.platform===key && (l.id && l.id!==next.publicationSync.id || l.account!==account))) throw Error('与既有流量记录冲突')
               next.publicationSync.nativeId=job.nativeId
               next.accountIdentity=view.identity
-            }catch(e){issues.push(`${title||id} · ${e.message}`);continue}
+            }catch(e){
+              const issue=`${title||id} · ${e.message}`
+              issues.push(issue)
+              workIssues.push({workId:id,platform:key,title:d?.workTitle||title||id,platformTitle:title||'',message:e.message,issue})
+              continue
+            }
             if(same(p,next)) continue
             const json=JSON.stringify(next)
             history.run(new Date(clock()).toISOString(),id,key,JSON.stringify(p),json,JSON.stringify(next.publicationSync))
@@ -377,10 +385,10 @@ export function createPublicationSync({db,transaction,plans,savePlan,binding,act
         changed+=result.count
       }catch(e){
         if(e.message==='login_required') loginAccounts.push(account)
-        issues.push(`${account} · ${e.message==='login_required'?`${platforms[platform]}登录已失效，请在绑定的浏览器环境登录`:browserSessionMessages[e.message] || (e.message==='unverified_result'?'平台列表未能核实，请检查作品管理页':null) || (/^[\p{Script=Han}，、]+$/u.test(e.message)?e.message:'平台读取或本地保存失败，请重试')}`)
+        issues.push(`${account} · ${e.message==='login_required'?`${platforms[platform]}需要登录（${job?.accountBinding ? "绑定" : "默认"}浏览器环境）`:browserSessionMessages[e.message] || (e.message==='unverified_result'?'平台列表未能核实，请检查作品管理页':null) || (/^[\p{Script=Han}，、]+$/u.test(e.message)?e.message:'平台读取或本地保存失败，请重试')}`)
       }
     }
-    return {at:new Date(clock()).toISOString(),checked,changed,issues,...(materialChanges.length?{materialChanges}:{}),...(suggestions.length?{suggestions}:{}),loginRequired:loginAccounts.length>0,loginAccounts,...(auto && loginAccounts.length && {loginPageNeeded:true})}
+    return {at:new Date(clock()).toISOString(),checked,changed,issues,...(workIssues.length?{workIssues}:{}),...(materialChanges.length?{materialChanges}:{}),...(suggestions.length?{suggestions}:{}),loginRequired:loginAccounts.length>0,loginAccounts,...(auto && loginAccounts.length && {loginPageNeeded:true})}
   }
   async function run(auto,ids,confirmation){
     const results=Object.fromEntries(state().platforms.filter(p=>p.last).map(p=>[p.id,p.last]))

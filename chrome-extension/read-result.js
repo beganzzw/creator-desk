@@ -418,16 +418,27 @@ export function readPlatformResult({ origin, platform, contentType, title, body 
     const id = param('appmsg_id'), index = param('item_idx'), seconds = param('send_time')
     if (!/^[1-9]\d{0,19}$/.test(id) || !/^[1-9]\d{0,2}$/.test(index) || !/^[1-9]\d{9}$/.test(seconds)) return null
     const ms = Number(seconds)*1000
-    const at = beijing(ms), today = beijing(now).slice(0,10)
-    const day = at.slice(0,10)
-    const historical = contentType === 'article' && explain && lookupToday && lookupHistory && day < today
-    if (ms > now || (ms+1000 <= startedAt && !historical && !(lookupToday && day === today))) return reject('发表时间早于本次操作，未填入回执。')
-    const weekday = '日一二三四五六'[new Date(ms+28800000).getUTCDay()]
-    const [,month,date] = day.split('-')
-    const recentLabel = historical && ((day >= beijing(now-6*86400000).slice(0,10) && label === `星期${weekday} ${at.slice(11)}`) ||
-      (day.slice(0,4)===today.slice(0,4) && label === `${Number(month)}月${Number(date)}日`))
-    if (!recentLabel && label !== at.replace('T',' ') && !(day === today && label === `今天 ${at.slice(11)}`) &&
-        !(day === beijing(now-86400000).slice(0,10) && label === `昨天 ${at.slice(11)}`)) return reject('页面显示时间与公众号发表时间不一致。')
+    if (ms > now) return reject('公众号发表时间不能晚于当前时间。')
+    const today = beijing(now).slice(0,10)
+    const matches = t => {
+      const at = beijing(t), day = at.slice(0,10)
+      if (label === at.replace('T',' ') || (day === today && label === `今天 ${at.slice(11)}`) ||
+          (day === beijing(now-86400000).slice(0,10) && label === `昨天 ${at.slice(11)}`)) return true
+      if (!explain || !lookupToday || !lookupHistory || day >= today) return false
+      const weekday = '日一二三四五六'[new Date(t+28800000).getUTCDay()]
+      const [,month,date] = day.split('-')
+      return (day >= beijing(now-6*86400000).slice(0,10) && label === `星期${weekday} ${at.slice(11)}`) ||
+        (day.slice(0,4)===today.slice(0,4) && label === `${Number(month)}月${Number(date)}日`)
+    }
+    // As in the dashboard reader, a photo's analytics clock may lag its display by one minute.
+    let displayed = ms
+    if (!matches(ms)) {
+      if (contentType !== 'image_set' || !/:\d{2}$/.test(label) || !matches(ms-60000)) return reject('页面显示时间与公众号发表时间不一致。')
+      displayed -= 60000
+    }
+    const at = beijing(displayed), day = at.slice(0,10)
+    const historical = explain && lookupToday && lookupHistory && day < today
+    if (displayed+1000 <= startedAt && !historical && !(lookupToday && day === today)) return reject('发表时间早于本次操作，未填入回执。')
     return {status:'published', ...(historical && {historical:true}), account:actualAccount, submittedAt:at, scheduledAt:'', url:url.href, platformWorkId:`${id}:${index}`}
   }
 

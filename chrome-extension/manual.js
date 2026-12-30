@@ -6,6 +6,24 @@ export function editorSite(draft) {
   return { id: platform.id, name: platform.name, origin, contentType }
 }
 
+// A new WeChat photo editor may have no opener, or may be opened from a
+// different home tab. Pin the user's explicit choice before fetching assets.
+// The injected editor still checks the exact new-photo route, form and contents.
+export async function capturePhotoEditor(windowId, site, permission) {
+  const [tab] = await chrome.tabs.query({ windowId, active:true })
+  const denied = await permission
+  if (denied) throw denied
+  if (!tab?.id || tab.windowId !== windowId || tab.pendingUrl) throw Error('贴图页正在切换，请等待加载完成后重试。')
+  const current = await chrome.tabs.get(tab.id)
+  if (!current.active || current.windowId !== windowId || current.pendingUrl ||
+      !current.url || new URL(current.url).origin !== site.origin || (tab.url && tab.url !== current.url)) {
+    throw Error('请在当前窗口切到公众号新建贴图页后重试。')
+  }
+  const [frame] = await chrome.scripting.executeScript({ target:{tabId:tab.id}, files:['written-editor.js'] })
+  if (!frame?.documentId) throw Error('无法确认公众号贴图页。')
+  return { tabId:tab.id, documentId:frame.documentId }
+}
+
 export async function activeEditor(task, site) {
   const [tab] = await chrome.tabs.query({ windowId: task.windowId, active: true })
   if (!tab?.url || new URL(tab.url).origin !== site.origin || (tab.id !== task.tabId && tab.openerTabId !== task.tabId)) {
@@ -27,9 +45,10 @@ async function editorCommand(id, action, data) {
             (data.channelId === 'wechat__image_set' && info.imageCount !== data.images.length)) {
           throw Error('当前页面未确认本次填写，未设置定时，未重复上传。')
         }
-      } else if (!info?.ok || info.empty === false) throw Error('当前编辑器已有内容，未重复上传。')
-      store.set(id, { controller: new AbortController(), files: [], parts: [], draft: data })
-      return { ok: true }
+      } else if (!info?.ok || (info.empty === false && !info.resume)) throw Error('当前编辑器已有内容或上传尚未结束，未重复上传。')
+      // Keep the actual preview URLs inside this document's isolated world.
+      store.set(id, { controller: new AbortController(), files: [], parts: [], draft: { ...data, resume:info.resume } })
+      return { ok: true, resume:!!info.resume }
     }
     const transfer = store.get(id)
     if (!transfer) throw Error('本次填写已结束。')
@@ -101,7 +120,7 @@ export async function photoEditorGone(task, site, tabId = task.tabId, previous) 
 
 // A new WeChat photo document may replace a closed editor or a blank reload.
 // Keep the owner across panel closures, time changes and ambiguous failures.
-async function prepareWechatPhoto(task, site, tabId, documentId, signal, prepare) {
+async function prepareWechatPhoto(task, site, tabId, documentId, signal, resume, prepare) {
   const key = attemptKey(task)
   await navigator.locks.request(key, { ifAvailable: true }, async lock => {
     if (!lock) throw Error('这件公众号图文正在填写，未重复上传。')
@@ -111,26 +130,34 @@ async function prepareWechatPhoto(task, site, tabId, documentId, signal, prepare
       if (previousTab !== tabId && !await photoEditorGone(task, site, previousTab, previous)) {
         throw Error('这件图文的原编辑页仍打开，未重复上传。请先核对并关闭原页。')
       }
-      if (previous.documentId === documentId) throw Error('本页已尝试上传原图，未重复上传。请核对草稿后新建空白贴图。')
+      if (previous.documentId === documentId && (!resume || previous.complete || previous.materialKey && previous.materialKey !== task.materialKey)) throw Error('本页已尝试上传原图，未重复上传。请核对草稿后新建空白贴图。')
     }
     signal.throwIfAborted()
-    await chrome.storage.session.set({ [key]: { tabId, documentId } })
+    const owner = { tabId, documentId, materialKey:task.materialKey }
+    await chrome.storage.session.set({ [key]:owner })
     let requested = false
     try {
       if (await activeEditor(task, site) !== tabId) throw Error('编辑页已切换。')
       signal.throwIfAborted()
       requested = true
       await prepare()
+      await chrome.storage.session.set({ [key]:{ ...owner, complete:true } })
     } catch (error) {
       // After dispatch only this exact document can confirm that no file was handed off.
-      if (!requested || error.beforePhotoUpload) await chrome.storage.session.remove(key)
+      if (!requested || error.beforePhotoUpload) {
+        if (previous != null) await chrome.storage.session.set({ [key]:previous })
+        else await chrome.storage.session.remove(key)
+      }
       throw error
     }
   })
 }
 
-export async function runEditor(task, details, tabId, signal, progress, scheduleOnly = false, onImage) {
-  const [frame] = await chrome.scripting.executeScript({ target:{ tabId }, files:['written-editor.js'] })
+export async function runEditor(task, details, tabId, signal, progress, scheduleOnly = false, onImage, pinnedPhoto) {
+  const frame = pinnedPhoto ?? (await chrome.scripting.executeScript({ target:{ tabId }, files:['written-editor.js'] }))[0]
+  if (pinnedPhoto && (pinnedPhoto.tabId !== tabId || await activeEditor(task, editorSite(details)) !== tabId)) {
+    throw Error('编辑页已切换，未上传。')
+  }
   if (!frame?.documentId) throw Error('无法确认编辑页。')
   const target = { tabId, documentIds: [frame.documentId] }
   const id = crypto.randomUUID()
@@ -140,6 +167,7 @@ export async function runEditor(task, details, tabId, signal, progress, schedule
     if (!response?.result?.ok) throw Object.assign(Error(response?.result?.error || '编辑器未返回有效结果。'), {
       beforePhotoUpload: response?.result?.beforePhotoUpload === true,
     })
+    return response.result
   }
   const close = () => invoke('close').catch(() => {})
   const { contentType, channelId, scheduledAt, materials, images } = details
@@ -148,7 +176,7 @@ export async function runEditor(task, details, tabId, signal, progress, schedule
     images:images.map(({ name, order, sha256 }) => ({ name, order, sha256 })) }
   signal.addEventListener('abort', close, { once:true })
   try {
-    await invoke('inspect', { ...draft, scheduleOnly })
+    const inspection = await invoke('inspect', { ...draft, scheduleOnly })
     if (!scheduleOnly) {
       for (const [i, image] of images.entries()) {
         if (!image.href?.startsWith('/asset/') || image.order !== i+1 || !/^[a-f0-9]{64}$/.test(image.sha256)) throw Error('原图信息不完整。')
@@ -171,7 +199,7 @@ export async function runEditor(task, details, tabId, signal, progress, schedule
       chrome.runtime.onMessage.addListener(report)
       try {
         if (task.platform === 'wechat__image_set' && channelId === task.platform && contentType === 'image_set' && details.platform.id === 'wechat') {
-          await prepareWechatPhoto(task, editorSite(details), tabId, frame.documentId, signal, () => invoke('prepare'))
+          await prepareWechatPhoto(task, editorSite(details), tabId, frame.documentId, signal, inspection.resume, () => invoke('prepare'))
         } else {
           await reserveEditor(task, tabId)
           await invoke('prepare')

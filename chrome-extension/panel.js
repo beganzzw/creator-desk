@@ -1,6 +1,6 @@
 import { publishingTools, supportsWechatHome } from './publishing-tools.js'
 import { originalTitle, savePublishCopy, savePublishTitle, titleStats } from './title-editor.js'
-import { activeEditor, editorSite, photoEditorGone, reserveEditor, runEditor } from './manual.js'
+import { activeEditor, capturePhotoEditor, editorSite, photoEditorGone, reserveEditor, runEditor } from './manual.js'
 import {
   adaptable,
   allowCreatorPage,
@@ -21,6 +21,7 @@ import {
   detectPlatformFromUrl,
   fetchDraft,
   fetchPublishWorks,
+  localUpdateVersion,
   orderPublishWorks,
   registerPublishWatch,
   slot,
@@ -51,6 +52,7 @@ let tabBindSelection = null
 let pickerOpen = false
 let pickerData = null
 let pickerLoading = false
+let refreshing = false
 let pickerRequest = 0
 let picking = false
 let pickerPlatform = 'all'
@@ -527,11 +529,125 @@ function safeOrigin(rawUrl) {
   } catch { return '' }
 }
 
+function setDisconnected(disconnected) {
+  find('offline').hidden = !disconnected
+  find('desk-link').hidden = disconnected
+  find('panel-refresh').hidden = disconnected
+  if (disconnected) {
+    find('empty').hidden = find('picker').hidden = find('toggle-picker').hidden = true
+    find('connection-status').textContent = 'Creator Desk · ' + new URL(panelOrigin()).host
+  }
+}
+
+find('reconnect').addEventListener('click', async () => {
+  const button = find('reconnect')
+  if (button.disabled) return
+  button.disabled = find('try-demo').disabled = true
+  button.textContent = '正在连接…'
+  try {
+    if (pickerOpen) await openPicker()
+    else {
+      await refreshPanel()
+      // A deleted or otherwise stale saved work must not trap the panel offline.
+      if (!find('offline').hidden && !draft && !pickerOpen) await openPicker()
+    }
+    if (!find('offline').hidden) find('connection-status').textContent = '连接失败，请确认工作台已启动。'
+  } finally {
+    button.disabled = find('try-demo').disabled = false
+    button.textContent = '重新连接'
+  }
+})
+
+// The simulation has its own data and DOM. Never pass a sample to a real publishing handler.
+const demo = find('demo')
+const examples = [
+  { series:'城市漫步', art:'sunset', title:'落日把桥染成了橘色', body:'傍晚沿着河岸走，最后一班渡船从桥下穿过。等它靠岸，桥上的灯就亮了。' },
+  { series:'周末出发', art:'hills', title:'清晨，穿过一片云海', body:'沿山脊走到第二个观景台，雾从山谷里慢慢升了起来。远处的树尖还露在云外。' },
+]
+const samplePlatforms = ['小红书','微信公众号','抖音']
+function resetExample() {
+  find('demo-form').hidden = find('demo-receipt').hidden = true
+  find('demo-input').value = find('demo-text').value = ''
+  find('demo-post').textContent = find('demo-detail').textContent = ''
+  find('demo-fill').hidden = false
+}
+function chooseExample(sample, index = 0) {
+  resetExample()
+  find('demo-choices').hidden = true
+  find('demo-work').hidden = false
+  find('demo-art').className = 'landscape ' + sample.art
+  find('demo-title').textContent = sample.title
+  find('demo-body').textContent = sample.body + [' #旅行随拍','',' #在路上'][index]
+  find('demo-material').textContent = ['图文 · 1 张图片','贴图 · 1 张图片','视频 · 15 秒'][index]
+  for (const [i, button] of [...find('demo-platforms').children].entries()) {
+    button.setAttribute('aria-pressed', String(i === index))
+    button.onclick = () => chooseExample(sample, i)
+  }
+  demo.scrollTop = 0
+}
+for (const sample of examples) {
+  const card = element('button', '', 'example-card')
+  card.type = 'button'
+  const art = element('span', '', 'landscape ' + sample.art)
+  const meta = element('span')
+  meta.append(element('small', sample.series), element('strong', sample.title))
+  card.append(art, meta)
+  card.onclick = () => chooseExample(sample)
+  find('demo-list').append(card)
+}
+for (const name of samplePlatforms) {
+  const button = element('button', name)
+  button.type = 'button'
+  find('demo-platforms').append(button)
+}
+function showSamples() {
+  resetExample()
+  find('demo-choices').hidden = false
+  find('demo-work').hidden = true
+  demo.scrollTop = 0
+}
+function startDemo() {
+  if (draft || picking || refreshing || pickerLoading || pendingAction || receiptSaving || demo.open) return
+  showSamples()
+  demo.showModal()
+}
+find('try-demo').onclick = startDemo
+find('demo-exit').onclick = () => demo.close()
+find('demo-back').onclick = showSamples
+find('demo-again').onclick = showSamples
+find('demo-fill').onclick = () => {
+  find('demo-input').value = find('demo-title').textContent
+  find('demo-text').value = find('demo-body').textContent
+  find('demo-fill').hidden = true
+  find('demo-form').hidden = false
+  find('demo-result').disabled = false
+  find('demo-form').scrollIntoView({block:'nearest'})
+}
+find('demo-form').oninput = () => {
+  find('demo-result').disabled = !find('demo-input').value.trim() || !find('demo-text').value.trim()
+}
+find('demo-result').onclick = () => {
+  const site = find('demo-platforms').querySelector('[aria-pressed=true]').textContent
+  find('demo-post').textContent = find('demo-input').value.trim()
+  find('demo-detail').textContent = site + ' · 示例账号 · 模拟已发布'
+  find('demo-form').hidden = true
+  find('demo-receipt').hidden = false
+  find('demo-receipt').scrollIntoView({block:'nearest'})
+}
+demo.addEventListener('close', showSamples)
+
+function syncRefresh() {
+  const button = find('panel-refresh')
+  button.disabled = refreshing || pickerLoading || picking || pendingAction || receiptSaving || titleSaving || copySaving
+  button.setAttribute('aria-busy', String(refreshing || pickerLoading))
+}
+
 function syncPickerToggle() {
+  syncRefresh()
   const toggle = find('toggle-picker')
   const busy = pendingAction || receiptSaving || titleSaving || copySaving || picking
   toggle.disabled = busy
-  toggle.hidden = pickerOpen && !draft
+  toggle.hidden = !find('offline').hidden || (pickerOpen && !draft)
   toggle.setAttribute('aria-expanded', String(pickerOpen))
   toggle.textContent = pickerOpen ? '返回当前' : (draft ? '切换作品' : '选择作品')
 }
@@ -613,6 +729,9 @@ async function prepareManual(scheduleOnly) {
   const site = editorSite(draft)
   // Request optional origin access during the trusted side-panel click.
   const granted = allowCreatorPage(site).catch(error => error)
+  const photo = selected.platform === 'wechat__image_set' && site.id === 'wechat' &&
+    site.contentType === 'image_set' && !scheduleOnly && !tools.detected
+    ? capturePhotoEditor(windowId, site, granted).catch(error => ({ error })) : null
   await runAction(async (task, details, signal) => {
     const denied = await granted
     if (denied) throw denied
@@ -620,14 +739,20 @@ async function prepareManual(scheduleOnly) {
     if (!scheduleOnly && task.platform === 'wechat__image_set' && tools.detected) {
       throw Error('已读取这件图文的平台结果，请先核对回执，未重复上传。')
     }
-    await adoptActiveTab(task, site)
-    const tabId = await activeEditor(task, site)
+    const pinned = await photo
+    if (pinned?.error) throw pinned.error
+    if (signal.aborted || current !== task || !find('manual-account').checked) return
+    if (!pinned) await adoptActiveTab(task, site)
+    const target = pinned ? { ...task, windowId, tabId:pinned.tabId } : task
+    const tabId = await activeEditor(target, site)
     const report = text => { if (current === task) feedback('feedback', text) }
     if (!scheduleOnly) resetSteps()
     if (written(details)) {
-      await runEditor(task, details, tabId, signal, report, scheduleOnly, count => {
+      if (!scheduleOnly && task.platform === 'wechat__image_set') setStep('video', 'active', '核对原图')
+      await runEditor(target, details, tabId, signal, report, scheduleOnly, count => {
         if (current === task) setStep('video', 'active', `已核对 ${count}/${details.images.length} 张`)
-      })
+      }, pinned)
+      if (pinned && current === task && !signal.aborted) await bindTaskTab(task, tabId)
       if (!scheduleOnly) {
         setStep('video','done',`${details.images.length} 张已核对`)
         setStep('copy','done','已回读')
@@ -780,6 +905,9 @@ async function load(selection) {
   }
   tabBindSelection = null
   const seq = ++loading
+  ++pickerRequest
+  pickerLoading = false
+  setDisconnected(false)
   if (!selection) {
     abortController?.abort()
     current = draft = null
@@ -834,6 +962,7 @@ async function load(selection) {
     if (seq !== loading) return
     current = draft = null
     find('empty').textContent = error.message
+    if (error.code === 'DESK_UNREACHABLE') setDisconnected(true)
     syncPickerToggle()
   }
 }
@@ -919,7 +1048,7 @@ function renderPickerMeta() {
   }
   find('picker-scope-pending').setAttribute('aria-pressed', String(pickerScope === 'pending'))
   find('picker-scope-all').setAttribute('aria-pressed', String(pickerScope === 'all'))
-  find('picker-refresh').disabled = pickerLoading || picking
+  syncRefresh()
 }
 
 function renderPickerList() {
@@ -954,7 +1083,12 @@ function renderPickerList() {
   if (!filtered.length) {
     const box = element('div', '', 'picker-empty')
     box.append(element('span', pickerScope === 'pending' ? '当前筛选无待发布作品' : '没有匹配的作品'))
-    if (pickerScope === 'pending') {
+    if (!draft && !pickerData.works?.length) {
+      const tryDemo = element('button', '体验演示')
+      tryDemo.type = 'button'
+      tryDemo.onclick = startDemo
+      box.append(tryDemo)
+    } else if (pickerScope === 'pending') {
       const showAll = element('button', '查看全部作品')
       showAll.type = 'button'
       showAll.addEventListener('click', () => {
@@ -1078,7 +1212,8 @@ async function refreshDetectedTab() {
 async function openPicker({ resetOverride = false, forceFetch = true } = {}) {
   if (pendingAction || receiptSaving || titleSaving || copySaving || picking) return
   if (resetOverride) platformOverridden = false
-  setPickerOpen(true)
+  if (find('offline').hidden) setPickerOpen(true)
+  else pickerOpen = true
   feedback('picker-error', '')
   const req = ++pickerRequest
   if (forceFetch || !pickerData) {
@@ -1088,14 +1223,25 @@ async function openPicker({ resetOverride = false, forceFetch = true } = {}) {
       const data = await fetchPublishWorks(panelOrigin(), AbortSignal.timeout(15000))
       if (req !== pickerRequest) return
       pickerData = data
+      setDisconnected(false)
+      if (pickerOpen) setPickerOpen(true)
     } catch (error) {
       if (req !== pickerRequest) return
+      if (!draft && pickerOpen && error.code === 'DESK_UNREACHABLE') {
+        setDisconnected(true)
+        return
+      }
+      setDisconnected(false)
+      if (pickerOpen) setPickerOpen(true)
       feedback('picker-error', error.message || '无法读取作品列表。', 'error')
       pickerLoading = false
       renderPickerList()
       return
     } finally {
-      if (req === pickerRequest) pickerLoading = false
+      if (req === pickerRequest) {
+        pickerLoading = false
+        syncRefresh()
+      }
     }
   }
   if (req !== pickerRequest || !pickerOpen) return
@@ -1202,7 +1348,65 @@ find('toggle-picker').addEventListener('click', () => {
     void openPicker({ resetOverride: true })
   }
 })
-find('picker-refresh').addEventListener('click', () => void openPicker({ resetOverride: false, forceFetch: true }))
+function hasPanelEdits() {
+  return draft && (titleChanged() || copyChanged() || tools.hasEdits ||
+    (!find('copy-source-bar').hidden && (copyBodyInput.value !== (draft.materials.body || '') ||
+      (!written(draft) && copyTopicsInput.value !== (draft.materials.topics || '')))))
+}
+
+async function refreshPanel() {
+  if (find('panel-refresh').disabled || tools.readingResult) return
+  const seq = loading
+  const task = current
+  const original = draft
+  const stillCurrent = () => loading === seq && current === task && draft === original &&
+    !pendingAction && !receiptSaving && !titleSaving && !copySaving && !picking && !tools.readingResult
+  refreshing = true
+  syncRefresh()
+  feedback('refresh-error', '')
+  try {
+    const version = await localUpdateVersion().catch(() => null)
+    if (!stillCurrent()) return
+    if (version) {
+      const panels = await chrome.runtime.getContexts({documentUrls:[chrome.runtime.getURL('panel.html')]})
+      if (!stillCurrent()) return
+      if (panels.length === 1 && window.confirm(`已检测到发布助手 ${version}，现在重新加载扩展？\n侧栏会关闭，未保存的内容会丢失。平台页面将保留。`)) {
+        chrome.runtime.reload()
+        return
+      }
+      if (panels.length > 1) feedback('refresh-error', '其他窗口也打开了发布助手。关闭其他侧栏后可加载新版。', 'error')
+    }
+    if (pickerOpen) return await openPicker()
+    const stored = (await chrome.storage.session.get(key))[key]
+    if (!stillCurrent() || pickerOpen) return
+    if (!stored) return await openPicker()
+    // Request the current materials, not the old frozen key. A refresh never auto-fills.
+    const next = await fetchDraft(stored.origin, stored.workId, stored.platform, {method:stored.method, scheduledAt:stored.scheduledAt})
+    const latest = (await chrome.storage.session.get(key))[key]
+    if (!stillCurrent() || pickerOpen || !sameSelection(latest, stored)) return
+    if (next.work?.id !== stored.workId || (next.channelId || next.platform?.id) !== stored.platform ||
+        (stored.method === 'manual' && (next.method !== 'manual' || (next.scheduledAt || '') !== (stored.scheduledAt || '')))) {
+      throw Error('作品、平台或定时信息不匹配，已保留当前内容。')
+    }
+    if (hasPanelEdits() && !window.confirm('刷新会丢弃侧栏中未保存的修改或平台结果，继续刷新？')) return
+    const selection = { ...latest, materialKey:next.materialKey || '', freshTab:false }
+    if (next.sourceMaterialKey) selection.sourceMaterialKey = next.sourceMaterialKey
+    else delete selection.sourceMaterialKey
+    titleRefresh = { selection, next }
+    try {
+      await chrome.storage.session.set({ [key]:selection })
+      if (titleRefresh?.next === next && stillCurrent()) await load(selection)
+    } finally {
+      if (titleRefresh?.next === next) titleRefresh = null
+    }
+  } catch (error) {
+    if (stillCurrent() && find('offline').hidden) feedback('refresh-error', error.message || '刷新失败，已保留当前内容。', 'error')
+  } finally {
+    refreshing = false
+    syncRefresh()
+  }
+}
+find('panel-refresh').addEventListener('click', refreshPanel)
 find('picker-search').addEventListener('input', event => {
   pickerQuery = event.target.value
   renderPickerList()
@@ -1440,17 +1644,27 @@ windowId = (await chrome.windows.getCurrent()).id
 const key = slot(windowId)
 syncDeskLink()
 let selectionChanged = false
+let deferredSelection = false
+demo.addEventListener('close', async () => {
+  if (!deferredSelection) return
+  deferredSelection = false
+  const seq = loading
+  const next = (await chrome.storage.session.get(key))[key]
+  if (seq === loading && !demo.open) await load(next && { ...next, freshTab:false })
+})
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'session' && key in changes) {
     selectionChanged = true
+    if (demo.open) { deferredSelection = true; return }
     load(changes[key].newValue)
   }
 })
 chrome.tabs.onActivated?.addListener(info => {
-  if (pickerOpen && info.windowId === windowId) void refreshDetectedTab()
+  if (!demo.open && pickerOpen && info.windowId === windowId) void refreshDetectedTab()
 })
 chrome.tabs.onUpdated?.addListener((_tabId, changeInfo, tab) => {
-  if (pickerOpen && tab?.windowId === windowId && tab.active && changeInfo.url) void refreshDetectedTab()
+  if (!demo.open && pickerOpen && tab?.windowId === windowId && tab.active && changeInfo.url) void refreshDetectedTab()
 })
 const initialSelection = (await chrome.storage.session.get(key))[key]
-if (!selectionChanged) load(initialSelection)
+if (!selectionChanged) await load(initialSelection)
+syncRefresh()

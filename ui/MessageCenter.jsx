@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { DialogHeader, FormError, Modal } from './DialogParts'
 import { InlineSkeleton } from './LoadingSkeleton'
-import { Action, SelectControl } from './FormControls'
+import { Action, SelectControl, IconAction } from './FormControls'
 import { Logo, StickerListingLink, todayBeijing, useDesk } from './shared'
 
 const retentionChoices = [['0', '永久'], ['7', '7 天'], ['30', '30 天'], ['90', '90 天']]
@@ -185,8 +185,8 @@ export function MessageCenter({ data, close, run, openItem, error, busy, running
     {settings ? <Preferences {...{ preferences, run, busy }} back={() => setSettings(false)} /> : <>
       <div className="mc-tools">
         <span aria-live="polite">{unreadCount} 未读 · {pendingCount} 待处理</span>
-        <Action data-message-read-all="" disabled={busy || !unreadCount} onClick={readAll}>全部已读</Action>
-        <Action data-message-preferences="" disabled={!preferences || busy} onClick={() => setSettings(true)}>偏好设置</Action>
+        <IconAction icon="readAll" label="全部已读" data-message-read-all="" disabled={busy || !unreadCount} onClick={readAll} />
+        <IconAction icon="settings" label="偏好设置" data-message-preferences="" disabled={!preferences || busy} onClick={() => setSettings(true)} />
       </div>
       <div className="mc-filters" role="group" aria-label="消息筛选">
         {filters.map(([key, label]) => <Action key={key} className="btn" data-message-filter={key} aria-pressed={filter === key} onClick={() => { setFilter(key); setHistoryOpen(false) }}>{label}</Action>)}

@@ -1,4 +1,5 @@
 import React from 'react'
+import { ActionIcon, IconAction } from './FormControls'
 import { Review } from './Review'
 import { archiveMatches, workStage, workStages } from './work-archive.mjs'
 import { archiveOrder } from './archive-order.mjs'
@@ -43,8 +44,8 @@ function WorkMenu({ work, archived, channel }) {
     <Action className="filter-select-item" {...action}>{label}</Action>
   </Menu.Item>
   return <Menu.Root modal={false}>
-    <Menu.Trigger asChild><Action ref={trigger} className="work-more" data-work-menu={work.id} aria-label={`更多操作 · ${work.title}`}>
-      <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="currentColor">{[3,9,15].map(x => <circle key={x} cx={x} cy="9" r="1.6" />)}</svg>
+    <Menu.Trigger asChild><Action ref={trigger} className="work-more desk-icon" data-work-menu={work.id} aria-label={`更多操作 · ${work.title}`}>
+      <ActionIcon name="more" />
     </Action></Menu.Trigger>
     <Menu.Portal><Menu.Content className="filter-select-content work-menu" align="end" sideOffset={4} collisionPadding={8}>
       {item('AI 草稿', { 'data-work':work.id, 'data-tab':'drafts' })}
@@ -75,7 +76,7 @@ function MaterialPreview({ work, entries }) {
   const materials = entries.filter(({ id }) => nonVideo(work,id))
   if (!materials.length) return null
   return <>
-    <Action ref={trigger} aria-haspopup="dialog" onClick={() => setOpen(true)}>预览素材</Action>
+    <IconAction ref={trigger} icon="preview" label="预览素材" aria-haspopup="dialog" onClick={() => setOpen(true)} />
     {open && <Modal id="card-material" titleId="card-material-title" className="dialog-md" setDialog={() => setOpen(false)}
       onCloseAutoFocus={event => { event.preventDefault(); trigger.current?.focus() }}>
       <DialogHeader id="card-material" titleId="card-material-title" title={work.title} />
@@ -118,7 +119,7 @@ function DistributionCard({ work, archived, platformId, columns, all }) {
     </div>
     <div className="distribution-card-actions">
       <MaterialPreview work={work} entries={entries} />
-      <Action data-work={work.id}>详情</Action>
+      <IconAction icon="info" label="详情" data-work={work.id} />
       <WorkMenu work={work} archived={archived} channel={channel} />
     </div>
   </article>
@@ -167,10 +168,10 @@ export function Distribution({ filter = {}, setFilter, publicationSync, preserve
   return <div className="publish-board">
     <PageHead title="发布" actions={<>
       <nav className="filter-pills" aria-label="发布视图">
-        <a href="#distribution" className={`filter-pill${calendar ? '' : ' on'}`} aria-current={!calendar ? 'page' : undefined}>列表</a>
-        <a href="#calendar" className={`filter-pill${calendar ? ' on' : ''}`} aria-current={calendar ? 'page' : undefined}>日历</a>
+        <a href="#distribution" className={`filter-pill${calendar ? '' : ' on'}`} aria-current={!calendar ? 'page' : undefined} aria-label="列表"><ActionIcon name="list" /></a>
+        <a href="#calendar" className={`filter-pill${calendar ? ' on' : ''}`} aria-current={calendar ? 'page' : undefined} aria-label="日历"><ActionIcon name="calendar" /></a>
       </nav>
-      <Action className="btn btn-pill btn-sm" data-add-account="">新增账号</Action>
+      <IconAction icon="account" label="新增账号" data-add-account="" />
       <Action id="new-plan" className="btn btn-primary btn-sm" data-open-plan="">＋ 登记计划</Action>
     </>} />
     <PublicationSync sync={publicationSync} preserveEditingFocus={preserveEditingFocus} />

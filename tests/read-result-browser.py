@@ -187,6 +187,15 @@ class Result(unittest.TestCase):
         for change in [dict(explain=False),dict(lookupToday=False),dict(lookupHistory=False),dict(account='其他账号'),dict(scheduledAt='2026-06-01T00:00'),dict(contentType='video'),dict(title='测试 AI')]:
             self.assertNotIn('status',self.read(card,**{**args,**change}) or {})
 
+        photo=card.replace('mass-appmsg"', 'mass-img"')
+        args['contentType']='image_set'
+        for sec in ['1780243217','1780243277']:
+            self.assertEqual(self.read(photo.replace('1780243217',sec),**args),expected)
+        for bad in [photo+photo,photo.replace('1780243217','1780243337'),photo.replace('已发表','审核中'),photo.replace('00:00','00:01')]:
+            self.assertNotIn('status',self.read(bad,**args) or {})
+        for change in [dict(explain=False),dict(account='其他账号'),dict(lookupHistory=False),dict(scheduledAt='2026-06-01T00:00')]:
+            self.assertNotIn('status',self.read(photo,**{**args,**change}) or {})
+
     def test_wechat_timer_and_image_set(self):
         host='https://mp.weixin.qq.com'
         args=dict(origin=host, site=host, platform='wechat', path='/cgi-bin/home', contentType='image_set',lookupToday=True)

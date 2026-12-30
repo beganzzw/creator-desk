@@ -75,7 +75,11 @@ async function updateStatus(check) {
 }
 const manifest = JSON.parse(readFileSync(join(app, 'chrome-extension', 'manifest.json'), 'utf8'))
 const extensionId = createHash('sha256').update(Buffer.from(manifest.key, 'base64')).digest('hex').slice(0, 32).replace(/[0-9a-f]/g, value => String.fromCharCode(97 + parseInt(value, 16)))
-const extensionOrigin = `chrome-extension://${extensionId}`
+// The Web Store signs its own build. Keep the unpacked release usable alongside it.
+const extensionOrigins = new Set([
+  `chrome-extension://${extensionId}`,
+  'chrome-extension://ligjncfjhmioogipfleepicecbipbcjh',
+])
 const host = '127.0.0.1'
 const frontend = next({ dir: await ensureFrontend(app), dev: false, hostname: host, port })
 await frontend.prepare()
@@ -2965,8 +2969,8 @@ const server = createServer(async (req, res) => {
       res.setHeader('Content-Security-Policy', `${res.getHeader('Content-Security-Policy')}; style-src-elem 'self' '${scrollLock}' '${selectViewport}'`)
     }
     const extensionRoute = (req.method === 'GET' && (pathname === '/api/accounts' || pathname === '/api/publish-works')) || pathname === '/api/publish' || pathname === '/api/publish-title' || pathname === '/api/publish-copy' || pathname === '/api/publish-manual' || pathname === '/api/publish-watch' || pathname === '/api/publish-receipt' || pathname.startsWith('/asset/')
-    if (req.headers.origin === extensionOrigin && extensionRoute) {
-      res.setHeader('Access-Control-Allow-Origin', extensionOrigin)
+    if (extensionRoute && extensionOrigins.has(req.headers.origin)) {
+      res.setHeader('Access-Control-Allow-Origin', req.headers.origin)
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
       res.setHeader('Vary', 'Origin')

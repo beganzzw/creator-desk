@@ -104,5 +104,30 @@ with ThreadingHTTPServer(('127.0.0.1',0),Fixture) as server,tempfile.TemporaryDi
   panel.locator('#receipt-form [type=submit]').click()
   expect(panel.locator('#status')).to_contain_text('已预约')
   assert posts==[('/api/publish-manual',dict(account='验收账号',status='booked',workId='test',platform='wechat__image_set',contentType='image_set',scheduledAt=at,materialKey='timed'))],posts
+  panel.close();home.close()
+  yesterday=midnight-timedelta(days=1)
+  editor=f"""<meta charset=utf-8><header class="acount_box-nickname">验收账号</header>
+  <div class="publish_hover_content"><em class="weui-desktop-mass__time">昨天 10:04</em>
+  <span class="weui-desktop-mass__status_text">已发表</span>
+  <div class="weui-desktop-mass-media weui-desktop-mass-img">
+  <a class="weui-desktop-mass-appmsg__title" href="/s/photo"><span>测试 AI 视频</span></a>
+  <a href="/cgi-bin/mpunderline?send_time={int(yesterday.replace(hour=10,minute=5).timestamp())}&appmsg_id=987&item_idx=1">0</a></div></div>"""
+  page.bring_to_front()
+  with ctx.expect_page(timeout=8000) as opened:page.locator('button').click()
+  original=opened.value
+  panel=ctx.new_page();panel.goto(worker.url.replace('worker.js','panel.html'))
+  expect(panel.locator('#reload-receipt-accounts')).to_be_enabled()
+  independent=ctx.new_page();independent.goto(url);independent.bring_to_front()
+  assert independent.evaluate("window.opener===null")
+  panel.evaluate("document.querySelector('#read-result').click()")
+  expect(panel.locator('[name=reportedWorkId]')).to_have_value('987:1')
+  expect(panel.locator('[name=submittedAt]')).to_have_value(yesterday.strftime('%Y-%m-%dT10:04'))
+  assert len(posts)==1
+  panel.locator('#receipt-form [type=submit]').click()
+  for _ in range(50):
+   if len(posts)>1:break
+   panel.wait_for_timeout(100)
+  assert len(posts)==2 and posts[-1][1]['status']=='published' and posts[-1][1]['reportedWorkId']=='987:1',posts
+  print('PASS: independent WeChat home, yesterday photo, card minute, explicit save only')
  finally:ctx.close();server.shutdown()
 print('PASS: MV3 WeChat same-day video, publication, ID and account prefilled; image timer saved only on confirmation to fixture')

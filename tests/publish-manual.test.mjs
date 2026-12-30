@@ -230,6 +230,30 @@ test('图文和文章入口与原生编辑器匹配，定时视频保留视频�
   }
 })
 
+test('商店和本地发布助手分别校验来源，商店版可保存回执，其他扩展和越界路由仍拒绝', async () => {
+  const store = 'chrome-extension://ligjncfjhmioogipfleepicecbipbcjh'
+  assert.notEqual(store, extension)
+  for (const allowed of [store, extension]) {
+    for (const [method, path] of [['GET','/api/accounts'],['GET','/api/publish-works'],['OPTIONS',endpoint]]) {
+      const res = await fetch(origin + path, {method, headers:{origin:allowed}})
+      assert.equal(res.status, method === 'OPTIONS' ? 204 : 200)
+      assert.equal(res.headers.get('access-control-allow-origin'), allowed)
+      await res.arrayBuffer()
+    }
+    await request('/api/catalog', undefined, 403, {origin:allowed})
+  }
+  const platform = 'wechat__image_set'
+  const query = new URLSearchParams({workId,platform,method:'manual'})
+  const body = payload(await request('/api/publish?' + query, undefined, 200, {origin:store}))
+  for (const foreign of [store.slice(0,-1)+'a', store + '.example.com', store + '/', 'null']) {
+    await request(endpoint, body, 403, {origin:foreign})
+  }
+  assert.equal(plan(platform), null)
+  assert.equal((await request(endpoint, body, 200, {origin:store})).status, 'published')
+  assert.equal(plan(platform).publishedAt, past.replace('T',' '))
+  assert.deepEqual(tasks(), [])
+})
+
 test('手动登记拒绝越权、伪造证据、跨渠道复用、错误账号及素材变更', async () => {
   const platform = 'wechat__image_set'
   const body = payload(await draft(platform))

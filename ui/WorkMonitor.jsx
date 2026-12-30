@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { Modal, DialogHeader } from './DialogParts'
-import { Action, SelectControl } from './FormControls'
+import { Action, SelectControl, ActionIcon } from './FormControls'
 import { Logo, stickerCheckedTime } from './shared'
 
 const labels = { violation: '违规', limited: '限制推荐', removed: '下架', private: '仅自己可见', deleted: '已删除' }
@@ -122,12 +122,11 @@ export function WorkMonitor() {
   const choose = key => { setStatus(key); setType('all') }
   const failure = error || (!/^\d+ 件作品未能核实状态$/.test(state?.error) ? state?.error : '')
   return <>
-    <button ref={trigger} type="button" className="wm-entry" aria-haspopup="dialog" onClick={()=>{
+    <button ref={trigger} type="button" className="wm-entry desk-icon" aria-label={`作品状态${attention ? '，异常 ' + attention : pending ? '，待核实 ' + pending : failure ? '，读取失败' : ''}`} aria-haspopup="dialog" onClick={()=>{
       choose('all'); setOpen(true); void run()
     }}>
-      <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9.5"/><path d="M5 12h4l2-5 2 10 2-5h4"/></svg>
-      作品状态
-      {attention ? <span data-tone="red">异常 {attention}</span> : pending ? <span data-tone="amber">待核实 {pending}</span> : failure ? <span data-tone="amber">!</span> : null}
+      <ActionIcon name="monitor" />
+      {(attention || pending || failure) ? <span aria-hidden="true" data-tone={attention ? 'red' : 'amber'}>{attention || pending || '!'}</span> : null}
     </button>
     {open && <Modal id="work-monitor" titleId="wm-title" data-compact={items.length<6} setDialog={()=>setOpen(false)} aria-describedby={undefined}
       onCloseAutoFocus={e=>{e.preventDefault();trigger.current?.focus()}}>

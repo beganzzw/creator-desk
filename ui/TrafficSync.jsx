@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import * as Tabs from '@radix-ui/react-tabs'
-import { Action, SelectControl } from './FormControls'
+import { Action, SelectControl, ActionIcon } from './FormControls'
 import { basePlatform } from '../content-key.mjs'
 import { Logo, useDesk } from './shared'
 
@@ -257,10 +257,10 @@ function TaskSummary({ entries, batchId, version, update, disabled, eligible = [
           <details className="traffic-entry-details"><summary>采集明细</summary>{batchDetail}<TaskDetail entry={entry} eligible={eligible} visibleReason={reason} /></details>
         </div>
         {update && <div className="traffic-issue-actions">
-          {(waiting || (batchId && entry.canRetry !== false)) && <button type="button" className="btn btn-pill" disabled={disabled}
+          {(waiting || (batchId && entry.canRetry !== false)) && <button type="button" className="desk-icon" disabled={disabled}
             aria-label={`${waiting ? '登录后继续' : '重试'} · ${label}`}
             onClick={() => void (waiting ? update({ action: 'resume', taskId: entry.id }) : retry(entry.id))}>
-            {waiting ? '登录后继续' : '重试此项'}</button>}
+            <ActionIcon name={waiting ? 'login' : 'retry'} /></button>}
           {waiting && <button type="button" className="text-button" disabled={disabled}
             aria-label={`取消此项 · ${label}`} onClick={() => void update({ action: 'cancel', taskId: entry.id })}>取消此项</button>}
         </div>}

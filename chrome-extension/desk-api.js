@@ -1,6 +1,20 @@
 export const deskOrigin = 'http://127.0.0.1:8789'
 export const slot = windowId => `publish:${windowId}`
 
+// Only inspect the manifest packaged with this extension.
+export async function localUpdateVersion() {
+  const current = chrome.runtime.getManifest()
+  if (!current.key || current.update_url) return
+  const response = await fetch(chrome.runtime.getURL('manifest.json'), {cache:'no-store'})
+  if (!response.ok) return
+  const next = await response.json()
+  if (next.key !== current.key || next.name !== current.name || !/^\d+(?:\.\d+){0,3}$/.test(next.version)) return
+  const parts = current.version.split('.').map(Number)
+  const delta = next.version.split('.').map((part,i) => Number(part) - (parts[i] || 0))
+  if (!(delta.find(n => n !== 0) > 0)) return
+  return next.version
+}
+
 export async function deskRequest(origin, path, body, signal) {
   let response
   try {
@@ -8,7 +22,7 @@ export async function deskRequest(origin, path, body, signal) {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
     } : { signal })
   } catch {
-    throw new Error('无法连接本地工作台，请确认它已启动。')
+    throw Object.assign(new Error('无法连接本地工作台，请确认它已启动。'), {code:'DESK_UNREACHABLE'})
   }
   let result
   try { result = await response.json() } catch { throw new Error(`工作台未返回 JSON（HTTP ${response.status}）。`) }

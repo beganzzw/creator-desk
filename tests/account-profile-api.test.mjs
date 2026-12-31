@@ -31,7 +31,7 @@ before(async () => {
     env: { ...process.env, CREATOR_DESK_WORKSPACE: directory, CREATOR_DESK_DB: file('desk.sqlite'), CREATOR_DESK_PORT: '0', LOCALAPPDATA: directory,
       CREATOR_DESK_CLOSE_SPACE: '0', CREATOR_DESK_HANDOFF_SPACE: '0', CREATOR_DESK_AUTO_UPDATE: '0' }, stdio: ['ignore', 'pipe', 'inherit'],
   })
-  for await (const line of createInterface({ input: child.stdout })) { const match = /^洞察\s+(http:\/\/127\.0\.0\.1:\d+)$/.exec(line); if (match) { origin = match[1]; break } }
+  for await (const line of createInterface({ input: child.stdout })) { const match = /^风筝\s+(http:\/\/127\.0\.0\.1:\d+)$/.exec(line); if (match) { origin = match[1]; break } }
   assert.ok(origin)
   db = new DatabaseSync(file('desk.sqlite'))
   db.exec('PRAGMA busy_timeout=5000')
@@ -177,7 +177,7 @@ test('login scopes completion to its profile, account and revision and checks ar
   const base = { platform: 'douyin', account: '合成账号乙' }
   const create = fields => request('/api/browser/profiles', { ...base, ...fields })
   assert.equal((await create({ profileId:'other' })).code, 400)
-  assert.equal((await create({})).data.profile.name, '洞察 douyin 合成账号乙')
+  assert.equal((await create({})).data.profile.name, '风筝 douyin 合成账号乙')
   const path = '/api/accounts/binding'
   const call = (action, extra) => request(path, { ...base, profileId:profiles[1].id, expectedRevision:null, action, ...extra })
   assert.equal((await call('unknown')).code, 400)

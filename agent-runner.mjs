@@ -331,7 +331,7 @@ export function createAgentRunner({
       uploadObservation: saved.uploadObservation, latestCheck: saved.receiptChecks?.at(-1), receipt: saved.receipt ?? null, lastMessage: saved.message ?? '',
       recent: (Array.isArray(saved.log) ? saved.log : []).slice(-6).map(entry => `${entry.at} ${entry.text}`),
     }
-    let prompt = `用户在「洞察」工作台就任务 ${id} 提出了一个问题。请用中文直接回答，语气平和具体。
+    let prompt = `用户在「风筝」工作台就任务 ${id} 提出了一个问题。请用中文直接回答，语气平和具体。
 任务事实（JSON）：${JSON.stringify(facts)}
 用户的话：${asked?.text ?? saved.userReply ?? ''}
 backgroundCheck 是独立后台只读核对结果，候选不代表核实，不得要求用户回到无法定位的原页，不能建议重复上传或提交。未覆盖的列表不能当作空列表。

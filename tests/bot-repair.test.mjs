@@ -330,7 +330,7 @@ test('repair and re-check routes repair one task at a time and stop on changed m
     const lines = createInterface({ input: child.stdout })
     const found = (async () => {
       for await (const line of lines) {
-        const match = /^洞察\s+(http:\/\/127\.0\.0\.1:\d+)$/.exec(line)
+        const match = /^风筝\s+(http:\/\/127\.0\.0\.1:\d+)$/.exec(line)
         if (match) return match[1]
       }
       throw new Error(`测试工作台已退出：${diagnostics}`)

@@ -305,9 +305,12 @@ export async function main(input, runtime = globalThis) {
     if (input.action !== 'space' && input.expected !== undefined && (!text(input.expected?.nativeType, 80) || !text(input.expected?.nativeId))) fail('invalid_input')
     const entries = await runtime.listTaskSpaces()
     if (!Array.isArray(entries)) fail('task_space_unavailable')
-    const taskPrefix = `洞察发布 ${input.taskId}`
+    const taskPrefix = `风筝发布 ${input.taskId}`
+    const legacyTaskPrefix = `洞察发布 ${input.taskId}`
     const executionName = taskPrefix + (input.attemptId ? ` ${input.attemptId}` : '')
+    const legacyExecutionName = legacyTaskPrefix + (input.attemptId ? ` ${input.attemptId}` : '')
     const recoveryPrefix = `${executionName} 恢复 `
+    const legacyRecoveryPrefix = `${legacyExecutionName} 恢复 `
     let original, originalSpace, restoreMissing = hasVideo && input.taskSpaceId === undefined, continueRecovery = false
     if (input.taskSpaceId !== undefined) {
       if (hasVideo && !entries.some(row => row.id === input.taskSpaceId)) restoreMissing = true
@@ -334,8 +337,9 @@ export async function main(input, runtime = globalThis) {
         // The parent persists this intent only for a pending known-video recovery.
         // Names can validate a recorded video but never grant navigation on their own.
         if (original.createdBy !== 'agent') fail('video_unverified')
-        const marker = original.name?.startsWith(taskPrefix + ' ') ? original.name.lastIndexOf(' 恢复 ') : -1
-        if (marker >= taskPrefix.length) {
+        const matchedPrefix = [taskPrefix, legacyTaskPrefix].find(p => original.name?.startsWith(p + ' '))
+        const marker = matchedPrefix ? original.name.lastIndexOf(' 恢复 ') : -1
+        if (matchedPrefix && marker >= matchedPrefix.length) {
           const tail = original.name.slice(marker + ' 恢复 '.length)
           if (!/^[\w-]{11} [\da-f-]{36}$/i.test(tail)) fail('video_unverified')
           if (tail.slice(0, 11) !== input.videoId) fail('video_mismatch')
@@ -347,9 +351,10 @@ export async function main(input, runtime = globalThis) {
     if (input.action === 'space') return { status: 'ok', profileId, ...originalCoordinates }
     const isNewExecution = input.action === 'prepare' && (!original || restoreMissing)
     if (isNewExecution && entries.some(row => row.id !== original?.id &&
-        (row.name === executionName || (restoreMissing && row.name?.startsWith(recoveryPrefix))))) fail('task_space_required')
-    const inspectionName = input.taskId && input.attemptId ? `洞察账号核验 ${input.taskId} ${input.attemptId}` :
-      `洞察账号核验 ${input.platform} ${randomUUID()}`
+        (row.name === executionName || row.name === legacyExecutionName ||
+         (restoreMissing && (row.name?.startsWith(recoveryPrefix) || row.name?.startsWith(legacyRecoveryPrefix)))))) fail('task_space_required')
+    const inspectionName = input.taskId && input.attemptId ? `风筝账号核验 ${input.taskId} ${input.attemptId}` :
+      `风筝账号核验 ${input.platform} ${randomUUID()}`
     const name = restoreMissing ? `${recoveryPrefix}${input.videoId} ${randomUUID()}` :
       isNewExecution ? executionName : inspectionName
     space = await runtime.taskSpace(name, { profileId })

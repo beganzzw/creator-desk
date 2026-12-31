@@ -52,7 +52,7 @@ if (process.argv.includes('--workbench-fixture')) {
       })
       child.stderr.on('data', chunk => { diagnostics += chunk })
       for await (const line of createInterface({ input: child.stdout })) {
-        const match = /^洞察\s+(http:\/\/127\.0\.0\.1:\d+)$/.exec(line)
+        const match = /^风筝\s+(http:\/\/127\.0\.0\.1:\d+)$/.exec(line)
         if (match) { origin = match[1]; return }
       }
       throw new Error(`测试工作台未启动：${diagnostics}`)

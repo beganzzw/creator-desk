@@ -322,8 +322,8 @@ class AccountProfiles(unittest.TestCase):
         expect(group.get_by_role('combobox')).to_contain_text('independent-123')
         dialog.press('Escape')
         expect(dialog).to_have_count(0)
-        self.profiles[-1]['name'] = '洞察 xhs 未绑定账号'
-        self.profiles.append(dict(id='other', name='洞察 xhs 甲账号', isDefault=False))
+        self.profiles[-1]['name'] = '风筝 xhs 未绑定账号'
+        self.profiles.append(dict(id='other', name='风筝 xhs 甲账号', isDefault=False))
         dialog = self.open_accounts()
         expect(group).to_contain_text('independent-123')
         expect(group.get_by_role('button', name='绑定此环境')).to_be_enabled()
@@ -333,7 +333,7 @@ class AccountProfiles(unittest.TestCase):
         expect(group).to_contain_text('尚未核验')
         expect(self.group('甲账号').get_by_role('combobox')).to_contain_text('创作环境甲')
         dialog.press('Escape')
-        self.profiles.append(dict(id='duplicate', name='洞察 xhs 未绑定账号', isDefault=False))
+        self.profiles.append(dict(id='duplicate', name='风筝 xhs 未绑定账号', isDefault=False))
         self.open_accounts()
         expect(group.get_by_role('combobox')).to_be_enabled()
         expect(group.get_by_role('combobox')).to_contain_text('未选择登录环境')

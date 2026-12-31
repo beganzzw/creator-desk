@@ -37,7 +37,7 @@ async function server(t, platform = 'bilibili') {
     rmSync(dir, { recursive: true, force: true })
   })
   for await (const line of createInterface({ input: child.stdout })) {
-    const match = /^洞察\s+(http:\/\/127\.0\.0\.1:\d+)$/.exec(line)
+    const match = /^风筝\s+(http:\/\/127\.0\.0\.1:\d+)$/.exec(line)
     if (match) { origin = match[1]; break }
   }
   assert.ok(origin)

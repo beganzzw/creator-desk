@@ -15,13 +15,27 @@ export function intervals(age) {
 }
 
 // Compare exact, identically attributed counters only. A changed native work is a new baseline.
-export function surged(before, after) {
-  if (!before?.platformWorkId || ['platformWorkId','account','platform','workId','window','contentType'].some(k => before[k] !== after[k]) ||
-      before.accountIdentity?.nativeId !== after.accountIdentity?.nativeId || before.source?.title !== after.source?.title) return false
+function sameCounter(before, after) {
+  return !!before?.platformWorkId && ['platformWorkId','account','platform','workId','window','contentType'].every(k => before[k] === after[k]) &&
+    before.accountIdentity?.nativeId === after.accountIdentity?.nativeId && before.source?.title === after.source?.title
+}
+
+export function surged(before, after, history = []) {
+  if (!sameCounter(before, after)) return false
   return ['播放次数','观看次数','观看数','阅读人数','阅读次数','累计下载','累计发送'].some(name => {
     const a = before.metrics?.[name], b = after.metrics?.[name]
-    return [a,b].every(v => Number.isSafeInteger(v) && v >= 0) && before.units?.[name] && before.units[name] === after.units?.[name] &&
-      ![before,after].some(s => s.approximateMetrics?.includes(name)) && b-a >= Math.max(100,a * 0.5)
+    const exact = s => Number.isSafeInteger(s.metrics?.[name]) && s.metrics[name] >= 0 &&
+      s.units?.[name] === after.units?.[name] && !s.approximateMetrics?.includes(name)
+    const jumped = base => b - base >= Math.max(100, base * 0.5)
+    if (!after.units?.[name] || !exact(before) || !exact(after) || !jumped(a)) return false
+    // Only consult older readings for a possible playback surge. A recovery
+    // must clear the threshold relative to every valid pre-reset reading.
+    if (['播放次数','观看次数','观看数'].includes(name)) {
+      for (const older of history) {
+        if (sameCounter(older, after) && exact(older) && !jumped(older.metrics[name])) return false
+      }
+    }
+    return true
   })
 }
 
@@ -29,7 +43,7 @@ export function createCadence(db, instant, followerPlatforms) {
   db.exec(`CREATE TABLE IF NOT EXISTS traffic_wakes(platform TEXT,account TEXT,kind TEXT,at INTEGER NOT NULL,
     PRIMARY KEY(platform,account,kind))`)
   const wake = db.prepare(`INSERT INTO traffic_wakes VALUES(?,?,?,?) ON CONFLICT(platform,account,kind) DO UPDATE SET at=max(at,excluded.at)`)
-  const previous = db.prepare('SELECT payload FROM traffic_snapshots WHERE work=? AND platform=? AND account=? AND captured<? ORDER BY captured DESC LIMIT 1')
+  const previous = db.prepare('SELECT payload FROM traffic_snapshots WHERE work=? AND platform=? AND account=? AND captured<? ORDER BY captured DESC')
   const priorFans = db.prepare('SELECT total,source,approximate,captured_at FROM traffic_follower_days WHERE platform=? AND account=? AND live=1 ORDER BY date DESC LIMIT 1')
   const history = db.prepare('SELECT * FROM traffic_attempts')
   const fanAttempts = db.prepare('SELECT * FROM traffic_follower_attempts')
@@ -39,8 +53,17 @@ export function createCadence(db, instant, followerPlatforms) {
     const {workId,platform,account} = snapshot
     const captured = instant(snapshot.capturedAt)
     if (!(captured <= now && captured - instant(publishedAt) >= 7*day)) return
-    const row = previous.get(workId,platform,account,captured)
-    if (row && surged(JSON.parse(row.payload),snapshot)) wake.run(basePlatform(platform),account,'traffic',captured)
+    function* readings() {
+      for (const row of previous.iterate(workId, platform, account, captured)) yield JSON.parse(row.payload)
+    }
+    const history = readings()
+    let boost
+    try {
+      boost = surged(history.next().value, snapshot, history)
+    } finally {
+      history.return()
+    }
+    if (boost) wake.run(basePlatform(platform),account,'traffic',captured)
   }
   function recordFans(platform, account, f, now) {
     const old = priorFans.get(platform,account)

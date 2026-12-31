@@ -1,6 +1,6 @@
 {
   "name": "creator-desk",
-  "version": "4.3.0",
+  "version": "4.4.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/beganzzw/creator-desk.git"
@@ -250,7 +250,7 @@
     "ui/useStorage.js",
     "ui/WorkStorage.jsx"
   ],
-  "description": "洞察 · 本地内容与多平台分发工作台",
+  "description": "风筝 · 本地内容与多平台分发工作台",
   "bin": {
     "creator-desk": "desk.mjs"
   },

@@ -316,7 +316,7 @@ def make_drafts():
             'channel': {'status': 'prepared', 'statusLabel': '已备稿', 'account': '验收账号'},
             'materialKey': 'key-ready-v1',
             'originalTitle': '黑白照上色真能还原原色？',
-            'materials': {'title': '黑白照上色真能还原原色？', 'body': '第一段正文。', 'topics': '#AI知识大赏'},
+            'materials': {'title': '黑白照上色真能还原原色？', 'body': '第一段正文。', 'topics': '#AI知识大赏', 'sourceText': '备稿原文\n第二行'},
             'copySource': {'mode': 'dedicated', 'platform': 'xhs', 'label': '本平台专属文案'},
             'copySources': [{'id': 'xhs', 'platform': 'xhs', 'label': '小红书文案', 'title': '黑白照上色真能还原原色？', 'body': '第一段正文。', 'topics': '#AI知识大赏', 'dedicated': True}],
             'adapted': False,
@@ -341,7 +341,7 @@ def make_drafts():
             ],
             'assets': [
                 {'title': '01.png', 'href': '/asset/cover.png', 'path': '01.png', 'role': 'image'},
-                {'title': '02.png', 'href': '/asset/cover2.png', 'path': '02.png', 'role': 'image'},
+                {'title': '02.png', 'href': '/asset/cover2.png', 'path': 'assets/02.png', 'role': 'image'},
             ],
             'watchEnabled': False,
         },
@@ -365,6 +365,28 @@ def check_panel_layout(page, label, width, height):
       const problems = []
       if (document.documentElement.scrollWidth > window.innerWidth + 1) {
         problems.push(`horizontal overflow: ${document.documentElement.scrollWidth} > ${window.innerWidth}`)
+      }
+      const nav = document.querySelector('#panel-nav')
+      if (!nav || !nav.offsetHeight || nav.getBoundingClientRect().top !== 0 ||
+          nav.offsetHeight > 60 || document.querySelector('.brand, .brand-mark') ||
+          nav.textContent.includes('风筝发布助手')) problems.push('missing or duplicate header')
+      let right = 0
+      for (const el of nav.querySelectorAll('button, a, h1')) {
+        const rect = el.getBoundingClientRect()
+        if (!rect.width) continue
+        if (rect.left < right || rect.right > nav.clientWidth || rect.top < 0 || rect.bottom > nav.offsetHeight)
+          problems.push('overlapping or clipped navigation: ' + el.id)
+        if (el.scrollWidth > el.clientWidth + 1 || (el.matches('button,a') && rect.height < 32))
+          problems.push('truncated text or undersized button: ' + el.id)
+        right = rect.right
+      }
+      for (const el of document.querySelectorAll('.desk-icon')) {
+        const rect = el.getBoundingClientRect()
+        if (!rect.width) continue
+        const size = matchMedia('(pointer: coarse)').matches ? 44 : 32
+        if (!el.getAttribute('aria-label') || el.type !== 'button' || !el.querySelector('svg[aria-hidden=true] path') ||
+            rect.height !== size || rect.width < size || rect.right > innerWidth || rect.left < 0 ||
+            el.scrollWidth > el.clientWidth + 1) problems.push('invalid icon: ' + el.outerHTML.slice(0,160))
       }
       for (const el of document.querySelectorAll('[title]')) {
         problems.push(`forbidden title tooltip on ${el.tagName}#${el.id}`)
@@ -464,7 +486,7 @@ def run():
             )
         mp = ext / 'manifest.json'
         manifest = json.loads(mp.read_bytes())
-        assert manifest['version'] == '1.5.26', manifest['version']
+        assert manifest['version'] == '1.5.30', manifest['version']
         manifest['host_permissions'].extend([ORIGIN + '/*', CHANNELS + '/*'])
         manifest['optional_host_permissions'] = []
         mp.write_text(json.dumps(manifest), encoding='utf8')
@@ -514,46 +536,86 @@ def run():
 
             # Bring creator tab active so chrome.tabs.onActivated triggers platform auto-detection
             creator.bring_to_front()
-            expect(panel.locator('#picker-detected')).to_contain_text('当前页 · 小红书·视频')
-            expect(panel.locator('#picker-platform')).to_have_value('xhs')
-            expect(panel.locator('#picker-scope-pending')).to_have_attribute('aria-pressed', 'true')
-            # Under XHS video tab + 待发布: video-ready works sorted newest-first, legacy never hijacks top,
-            # and image-only work follows below video-ready works; booked-only work is hidden.
-            card_ids = lambda: panel.evaluate("[...document.querySelectorAll('.picker-card')].map(c => c.querySelector('[data-work-id]')?.dataset.workId)")
-            expect(panel.locator('.picker-card')).to_have_count(4)
-            assert card_ids() == ['w-ready', 'w-essay', 'w-legacy', 'w-new-img'], card_ids()
-            check_panel_layout(panel, 'picker', 360, 800)
-            check_panel_layout(panel, 'picker', 420, 900)
+            def kind(key):
+                return panel.locator(f'#picker-kinds [data-kind="{key}"]')
+            def selected(key):
+                expect(kind(key)).to_have_attribute('aria-pressed', 'true')
+            expect(panel.get_by_role('combobox',name='平台',exact=True)).to_have_value('xhs')
+            expect(panel.get_by_role('combobox',name='系列',exact=True)).to_have_value('')
+            selected('video')
+            expect(panel.locator('#picker-scope-all')).to_have_attribute('aria-pressed', 'true')
+            card_ids = lambda: panel.locator('.picker-card').evaluate_all("els=>els.map(c=>c.querySelector('[data-work-id]').dataset.workId)")
+            assert card_ids() == ['w-ready','w-essay','w-legacy','w-new-img','w-booked'],card_ids()
+            assert panel.locator('.group-head').all_text_contents() == ['待发布3','已预约2']
+            expect(panel.locator('[data-work-id="w-new-img"] time')).to_have_text('12/30 06:00')
+            panel.locator('#picker-scope-pending').click()
+            assert card_ids() == ['w-ready','w-essay','w-legacy']
+            expect(panel.locator('#picker-count')).to_have_text('3 件')
+            # A thumbnail is an independent button. It cannot adopt a tab or open a draft.
+            cover = panel.locator('.picker-thumb').first
+            before = len(ctx.pages)
+            reads = sum(path=='/api/publish' for _,path,_ in requests_log)
+            cover.click()
+            viewer = panel.get_by_role('dialog', name='图片预览')
+            expect(viewer).to_be_visible()
+            expect(viewer.locator('img')).to_be_visible()
+            expect(panel.locator('#image-next')).to_be_hidden()
+            expect(panel.locator('#image-previous')).to_be_hidden()
+            panel.keyboard.press('Escape')
+            expect(viewer).to_be_hidden()
+            expect(cover).to_be_focused()
+            assert not posts and len(ctx.pages)==before
+            assert reads==sum(path=='/api/publish' for _,path,_ in requests_log)
+            expect(panel.locator('#picker')).to_be_visible()
+            nav = panel.get_by_role('navigation', name='页面导航')
+            expect(nav.locator('#picker-title')).to_be_visible()
+            expect(nav.get_by_role('link', name='返回工作台')).to_have_attribute('href', desk + '/#distribution')
+            expect(nav.locator('#toggle-picker')).to_be_hidden()
+            expect(nav.locator('#open-page')).to_be_hidden()
+            for width in (320, 360, 396, 420):
+                check_panel_layout(panel, 'picker', width, 900 if width == 420 else 800)
+            touch = ctx.new_cdp_session(panel)
+            try:
+                touch.send('Emulation.setTouchEmulationEnabled', {'enabled':True, 'maxTouchPoints':1})
+                panel.wait_for_function("matchMedia('(pointer:coarse)').matches")
+                check_panel_layout(panel, 'touch-picker', 320, 505)
+                for selector in ('#picker-platform', '#picker-series', '#picker-kinds [data-kind=video]',
+                                 '#picker-scope-all', '#picker-scope-pending', '#find-work', '.picker-thumb'):
+                    box = panel.locator(selector).first.bounding_box()
+                    assert min(box['width'], box['height']) >= 44, (selector, box)
+            finally:
+                touch.send('Emulation.setTouchEmulationEnabled', {'enabled':False})
+                touch.detach()
             panel.set_viewport_size({'width': 360, 'height': 800})
 
-            # Same-tab navigation must update type priority. The other platform's ready video
-            # must not qualify a booked Channels video. Image-only candidates remain selectable.
+            # Detection filters the current type, even when another type is ready.
             creator.goto(CHANNELS_VIDEO)
+            creator.bring_to_front()
             expect(panel.locator('#picker-platform')).to_have_value('channels')
-            expect(panel.locator('#picker-detected')).to_contain_text('视频号·视频')
+            selected('video')
             ordered = [f'ep-{ep}' for ep in range(28, 20, -1)]
-            assert card_ids() == ordered, card_ids()
-            first = lambda: panel.locator('.picker-card .picker-channel:first-child').evaluate_all(
-                'items => items.map(item => item.dataset.channelId)')
-            assert first() == ['channels'] * 4 + ['channels__image_set'] * 4, first()
+            assert card_ids() == ordered[:4], card_ids()
+            expect(panel.locator('[data-channel-id="channels__image_set"]')).to_have_count(0)
             check_panel_layout(panel, 'channels-video', 360, 800)
             creator.goto(CHANNELS_IMAGE)
-            expect(panel.locator('#picker-detected')).to_contain_text('视频号·图文')
-            assert card_ids() == ordered and first() == ['channels__image_set'] * 8, first()
+            selected('image_set')
+            assert card_ids() == ordered, card_ids()
+            expect(panel.locator('[data-channel-id="channels__image_set"]')).to_have_count(8)
             creator.goto(UPLOAD_VIDEO)
             expect(panel.locator('#picker-platform')).to_have_value('xhs')
-            expect(panel.locator('#picker-detected')).to_contain_text('小红书·视频')
+            selected('video')
             assert not posts
-
-            # All includes bookings, with episode 28 before 27 even when 27 was edited later.
             panel.locator('#picker-scope-all').click()
             expect(panel.locator('.picker-card')).to_have_count(5)
-            assert card_ids() == ['w-new-img', 'w-ready', 'w-booked', 'w-essay', 'w-legacy'], card_ids()
             check_panel_layout(panel, 'picker-all', 360, 800)
             panel.locator('#picker-series').select_option('AI 知识大赏')
-            expect(panel.locator('.picker-card')).to_have_count(4)
-            assert card_ids() == ['w-new-img', 'w-ready', 'w-booked', 'w-legacy'], card_ids()
+            assert card_ids() == ['w-ready','w-legacy','w-new-img','w-booked'],card_ids()
+            panel.locator('[data-state="booked"] .group-head').click()
+            expect(panel.locator('#list-booked')).to_be_hidden()
+            panel.locator('[data-state="booked"] .group-head').click()
+            expect(panel.locator('#list-booked')).to_be_visible()
             panel.locator('#picker-series').select_option('')
+            panel.locator('#find-work').click()
             panel.locator('#picker-search').fill('27')
             expect(panel.locator('.picker-card')).to_have_count(1)
             expect(panel.locator('.picker-card')).to_contain_text('已预约作品标题')
@@ -563,7 +625,8 @@ def run():
             expect(refresh).to_be_enabled()
             expect(panel.locator('#picker-search')).to_have_value('27')
             expect(panel.locator('.picker-card')).to_have_count(1)
-            panel.locator('#picker-search').fill('')
+            panel.locator('#picker-search').press('Escape')
+            expect(panel.locator('#search-bar')).to_be_hidden()
             panel.locator('#picker-platform').select_option('douyin')
             panel.locator('#picker-series').select_option('连续选稿')
             assert card_ids() == ordered, card_ids()
@@ -571,9 +634,26 @@ def run():
             panel.locator('#picker-series').select_option('随笔')
             expect(panel.locator('.picker-card')).to_have_count(1)
             expect(panel.locator('.picker-card')).to_contain_text('明天不用来了')
+            expect(panel.locator('#picker-count')).to_have_text('1 件')
+            panel.locator('.picker-expand').click()
+            expect(panel.locator('.picker-targets .picker-channel')).to_have_count(2)
+            assert panel.locator('.picker-targets button').evaluate_all(
+                "els=>els.map(e=>e.dataset.channelId).sort()") == ['douyin','xhs']
             panel.locator('#picker-series').select_option('')
             panel.locator('#picker-platform').select_option('xhs')
             panel.locator('#picker-scope-pending').click()
+
+            # A stale index must not open a different type, platform or work.
+            original = drafts[('w-ready','xhs','')]
+            for patch in ({'contentType':'article'}, {'platform':{'id':'douyin'}}, {'work':{'id':'other'}}):
+                drafts[('w-ready','xhs','')] = {**original, **patch}
+                with panel.expect_response('**/api/publish?*'):
+                    panel.locator('[data-work-id="w-ready"][data-channel-id="xhs"]').click()
+                expect(panel.locator('#picker-error')).to_contain_text('作品、平台或类型已变化')
+                expect(panel.locator('#picker')).to_be_visible()
+                expect(panel.locator('#draft')).to_be_hidden()
+                assert not posts
+            drafts[('w-ready','xhs','')] = original
 
             # 2. Pick pending XHS video work while creator tab is active -> binds directly to creator tab, NO duplicate tab, NO auto-start!
             tabs_before = len(ctx.pages)
@@ -591,10 +671,62 @@ def run():
             assert creator.locator('#post-textarea').inner_text().strip() == ''
             # Verify NO /api/publish-watch was called
             assert not any(path == '/api/publish-watch' for path, _ in posts)
-            check_panel_layout(panel, 'draft', 360, 800)
+            expect(nav.locator('#picker-title')).to_be_hidden()
+            expect(panel.locator('#work-kind')).to_have_text('视频')
+            expect(panel.locator('#status')).to_have_text('待发布')
+            expect(nav.get_by_role('button', name='切回发布页')).to_be_visible()
+            expect(nav.get_by_role('button', name='切换作品')).to_be_visible()
+            expect(panel.locator('#page-actions #auto-fill-all')).to_be_visible()
+            expect(panel.locator('#receipt #read-result')).to_be_visible()
+            for width in (320, 360, 396):
+                check_panel_layout(panel, 'draft', width, 800)
             check_panel_layout(panel, 'refresh', 320, 800)
+            # Capture only the panel's write requests. Keep the system clipboard untouched.
+            panel.evaluate("""() => {
+              window.writes = []
+              navigator.clipboard.writeText = async text => {
+                if (window.rejectWrite) throw new Error('denied')
+                window.writes.push(text)
+              }
+            }""")
+            def check_copy(label, expected):
+                button = panel.get_by_role('button', name=label, exact=True)
+                before = panel.evaluate('writes.length')
+                expect(button).to_have_text('')
+                expect(button.locator('.sheets')).to_be_visible()
+                button.click()
+                expect(button.locator('.tick')).to_be_visible()
+                expect(button.locator('.sheets')).to_be_hidden()
+                expect(panel.locator('#clipboard-status')).to_contain_text('已复制')
+                assert panel.evaluate('writes.slice(-1)') == [expected]
+                assert panel.evaluate('writes.length') == before + 1
+                return button
+
             item = drafts[('w-ready','xhs','')]
             original_title = item['materials']['title']
+            expect(panel.locator('#save-title')).to_be_hidden()
+            check_copy('复制标题', original_title)
+            body_copy = check_copy('复制正文', item['materials']['body'])
+            check_copy('复制话题', item['materials']['topics'])
+            expect(body_copy.locator('.tick')).to_be_hidden()
+            source = check_copy('复制原文', item['materials']['sourceText'])
+            expect(source.locator('.sheets')).to_be_visible(timeout=3500)
+            panel.evaluate('window.rejectWrite = true')
+            source.click()
+            expect(panel.locator('#clipboard-error')).to_contain_text('无法写入剪贴板')
+            expect(source.locator('.tick')).to_be_hidden()
+            assert panel.evaluate('writes.length') == 4
+            panel.evaluate('window.rejectWrite = false')
+            panel.locator('#publish-title').fill('  尚未保存  ')
+            expect(panel.locator('#save-title')).to_be_enabled()
+            check_copy('复制标题', '尚未保存')
+            expect(panel.locator('#clipboard-error')).to_be_hidden()
+            panel.locator('#cancel-title').click()
+            expect(panel.locator('#copy-title .tick')).to_be_hidden()
+            expect(panel.locator('#publish-title')).to_have_value(original_title)
+            expect(panel.locator('#save-title')).to_be_hidden()
+            panel.evaluate('scrollTo(0,0)')
+            print('PASS: copy icons, correct values, timer, retry and cancel, no writes to desk',flush=True)
             item['materials']['title'] = '更新后的标题'
             item['materialKey'] = 'new-material'
             refresh.click()
@@ -616,6 +748,57 @@ def run():
             expect(panel.locator('#publish-title')).to_have_value(original_title)
             assert not posts and creator.locator('#title-in').input_value()==''
             print('PASS: refresh filters, fresh title, cancel unsaved edits, no writes',flush=True)
+
+            # Returning from the picker preserves the editor, even when entered at the bottom of a short panel.
+            panel.set_viewport_size({'width':320, 'height':505})
+            edit = panel.locator('#copy-preview-block').get_by_role('button',name='编辑正文',exact=True)
+            expect(edit.locator('.pencil')).to_be_visible()
+            edit.click()
+            collapse = panel.get_by_role('button',name='收起编辑',exact=True)
+            expect(collapse.locator('.collapse')).to_be_visible()
+            expect(panel.locator('#copy-fields')).to_be_hidden()
+            panel.locator('#publish-body').fill('正在编辑的正文')
+            panel.locator('#publish-topics').fill('#未保存')
+            collapse.click()
+            expect(panel.locator('#auto-fill-all')).to_be_disabled()
+            resume = panel.get_by_role('button',name='继续编辑',exact=True)
+            expect(resume.locator('span')).to_be_visible()
+            expect(panel.locator('#copy-fields')).to_contain_text('正在编辑的正文')
+            check_panel_layout(panel, 'resume', 320, 505)
+            check_copy('复制正文', '正在编辑的正文')
+            check_copy('复制话题', '#未保存')
+            resume.click()
+            expect(panel.locator('#publish-body')).to_have_value('正在编辑的正文')
+            offset = panel.evaluate('() => {scrollTo(0,document.body.scrollHeight); return scrollY}')
+            assert offset > 100
+            check_panel_layout(panel, 'copy-editor', 320, 505)
+            # Click directly where a user sees the sticky button, without auto-scrolling.
+            back = nav.locator('#toggle-picker').bounding_box()
+            panel.mouse.click(back['x'] + back['width']/2, back['y'] + back['height']/2)
+            expect(nav.get_by_role('button', name='返回当前')).to_be_visible()
+            expect(nav.locator('#open-page')).to_be_hidden()
+            expect(panel.locator('#find-work')).to_be_in_viewport()
+            kind('image_set').click()
+            panel.locator('.picker-thumb').first.click()
+            expect(viewer).to_be_visible()
+            panel.keyboard.press('Escape')
+            expect(viewer).to_be_hidden()
+            expect(panel.locator('#picker')).to_be_visible()
+            selected('image_set')
+            check_panel_layout(panel, 'switch', 320, 505)
+            panel.once('dialog', dismiss_refresh)
+            panel.locator('[data-work-id="w-ready"][data-channel-id="xhs__image_set"]').click()
+            assert '切换' in dialogs[-1] and not posts
+            nav.locator('#toggle-picker').click()
+            expect(panel.locator('#publish-body')).to_have_value('正在编辑的正文')
+            restored = panel.evaluate('scrollY')
+            assert abs(restored - offset) <= 1, (offset, restored)
+            panel.locator('#cancel-copy').click()
+            expect(panel.locator('#copy-fields')).to_contain_text(item['materials']['body'])
+            check_copy('复制话题', item['materials']['topics'])
+            assert not posts
+            panel.set_viewport_size({'width':320,'height':800})
+            print('PASS: compact page navigation, draft scroll, kept unsaved copy on cancelled switch',flush=True)
 
             # Edit & save title on panel-picked work; verify inspector copy/assets tab switch & inline title copy
             expect(panel.locator('#copy-title')).to_be_visible()
@@ -642,7 +825,9 @@ def run():
             panel.locator('#toggle-picker').click()
             expect(panel.locator('#picker')).to_be_visible()
             expect(panel.locator('#toggle-picker')).to_have_text('返回当前')
+            expect(nav.locator('#open-page')).to_be_hidden()
             panel.keyboard.press('Escape')
+            expect(nav.locator('#open-page')).to_be_visible()
             expect(panel.locator('#picker')).to_be_hidden()
             expect(panel.locator('#draft')).to_be_visible()
 
@@ -658,25 +843,32 @@ def run():
             expect(panel.locator('#receipt')).to_be_visible()
             expect(panel.locator('#feedback')).to_contain_text('已手动登记平台预约')
             expect(panel.locator('#reload-receipt-accounts')).to_be_enabled()
+            expect(nav.locator('#open-page')).to_be_hidden()
             check_panel_layout(panel, 'booked-draft', 360, 800)
+            expect(panel.locator('#edit-copy')).to_be_hidden()
+            check_copy('复制标题', '已预约作品标题')
             creator.bring_to_front()
             panel.evaluate("document.querySelector('#read-result').click()")
             expect(panel.locator('[name=scheduledAt]')).to_have_value('2099-12-28T18:00', timeout=8000)
             expect(panel.locator('[name=reportedWorkId]')).to_have_value('0123456789abcdef01234567')
             expect(panel.locator('[name=account]')).to_have_value('验收账号')
 
-            # 4. Pick written image_set channel -> verify image-ready works sort first (unconfigured new work beats old configured video!),
-            # then load in manual mode and run full two-stage XHS upload & copy fill!
+            # 4. Pick an image set. Unconfigured options remain accessible under All.
             creator.goto(UPLOAD_IMAGE)
             panel.locator('#toggle-picker').click()
             expect(panel.locator('#picker')).to_be_visible()
-            panel.locator('#picker-scope-pending').click()
             creator.bring_to_front()
-            expect(panel.locator('#picker-detected')).to_contain_text('当前页 · 小红书·图文')
-            assert card_ids() == ['w-new-img', 'w-ready', 'w-essay', 'w-legacy'], card_ids()
+            selected('image_set')
+            panel.locator('#picker-scope-all').click()
+            assert card_ids() == ['w-ready','w-new-img'],card_ids()
+            expect(panel.locator('#list-inactive [data-work-id="w-new-img"]')).to_be_visible()
+            panel.locator('#picker-scope-pending').click()
+            assert card_ids() == ['w-ready'], card_ids()
             panel.evaluate("document.querySelector('[data-work-id=\"w-ready\"][data-channel-id=\"xhs__image_set\"]').click()")
             expect(panel.locator('#draft')).to_be_visible(timeout=10000)
-            expect(panel.locator('#platform')).to_have_text('小红书 · 图文')
+            expect(panel.locator('#platform')).to_have_text('小红书')
+            expect(panel.locator('#work-kind')).to_have_text('图文')
+            expect(panel.locator('#work-series')).to_have_text('AI 知识大赏 · 第 28 期')
             expect(panel.locator('#manual-account-label')).to_be_visible()
             expect(panel.locator('#auto-fill-all')).to_be_disabled()
             panel.locator('#manual-account').check()
@@ -688,6 +880,37 @@ def run():
             expect(panel.locator('[data-step=copy]')).to_have_attribute('data-state', 'done')
             expect(panel.locator('[data-step=confirm]')).to_have_attribute('data-state', 'ready')
             check_panel_layout(panel, 'image-draft', 360, 800)
+            panel.locator('#inspector-tab-assets').click()
+            expect(panel.locator('#inspector-panel-assets .asset')).to_have_count(2)
+            check_panel_layout(panel, 'assets', 320, 800)
+            panel.locator('.asset img').nth(1).click()
+            expect(viewer).to_be_visible()
+            expect(viewer.locator('img')).to_be_visible()
+            expect(panel.locator('#image-position')).to_have_text('2 / 2')
+            expect(panel.locator('#image-title')).to_have_text('02.png')
+            panel.keyboard.press('ArrowLeft')
+            expect(panel.locator('#image-title')).to_have_text('01.png')
+            expect(panel.locator('#image-previous')).to_be_disabled()
+            panel.locator('#image-next').click()
+            expect(panel.locator('#image-next')).to_be_disabled()
+            # Reaching the last image disables the focused button. Arrows still navigate.
+            panel.keyboard.press('ArrowLeft')
+            expect(panel.locator('#image-position')).to_have_text('1 / 2')
+            expect(viewer.locator('img')).to_be_visible()
+            expect(panel.locator('#image-larger')).to_be_enabled()
+            panel.keyboard.press('=')
+            expect(panel.locator('#image-reset')).to_have_text('150%')
+            panel.keyboard.press('ArrowRight')
+            expect(panel.locator('#image-position')).to_have_text('2 / 2')
+            expect(viewer.locator('img')).to_be_visible()
+            expect(panel.locator('#image-reset')).to_have_text('100%')
+            panel.locator('#image-close').click()
+            expect(viewer).to_be_hidden()
+            expect(panel.locator('#inspector-panel-assets')).to_be_visible()
+            assert all(path=='/api/publish-title' for path,_ in posts)
+            check_copy('复制路径 · 01.png', '01.png')
+            check_copy('复制路径 · 02.png', 'assets/02.png')
+            panel.locator('#inspector-tab-copy').click()
             assert creator.locator('.img-list .top .status').inner_text().strip() == '2/18'
             assert creator.locator('input[placeholder="填写标题会有更多赞哦"]').input_value() == '黑白照图文标题'
             assert creator.locator('.tiptap.ProseMirror').inner_text().strip() == '图文正文内容。'
@@ -702,12 +925,30 @@ def run():
             expect(panel.locator('[name=account]')).to_have_value('验收账号')
             expect(panel.locator('#read-feedback')).to_contain_text('审核中 · 定时发布 2099-12-28 18:20')
             assert all(path == '/api/publish-title' for path, _ in posts), posts
-            check_panel_layout(panel, 'image-result', 360, 800)
+            account_row = panel.get_by_role('group', name='发布账号')
+            expect(account_row.get_by_role('combobox', name='发布账号')).to_be_visible()
+            for name in ('刷新账号','新增账号'):
+                control = account_row.get_by_role('button',name=name,exact=True)
+                expect(control).to_be_enabled()
+                expect(control).to_have_attribute('type','button')
+            save = panel.locator('#receipt-form > button[type=submit]')
+            expect(save).to_be_enabled()
+            for width in (320, 396, 360):
+                check_panel_layout(panel, 'image-result', width, 800)
+                row = account_row.bounding_box()
+                button = save.bounding_box()
+                assert button['y'] >= row['y'] + row['height'] and abs(button['width'] - row['width']) < 1
             if QA_DIR:
                 panel.locator('#receipt').screenshot(path=str(QA_DIR / 'image-receipt.png'))
             # Only a user save may submit the observed image booking to the isolated desk.
             panel.locator('#receipt button[type=submit]').click()
             expect(panel.locator('#status')).to_have_text('已预约（手动登记）')
+            expect(panel.locator('#work-time')).to_have_text('12/28 18:20')
+            expect(nav.locator('#open-page')).to_be_hidden()
+            expect(nav.locator('#toggle-picker')).to_be_enabled()
+            expect(panel.locator('#edit-copy')).to_be_hidden()
+            expect(panel.locator('#copy-editor')).to_be_hidden()
+            check_panel_layout(panel, 'saved', 320, 800)
             assert [(path, body) for path, body in posts if path != '/api/publish-title'] == [
                 ('/api/publish-manual', dict(workId='w-ready', platform='xhs__image_set', contentType='image_set',
                  status='booked', scheduledAt='2099-12-28T18:20', reviewStatus='reviewing', account='验收账号',
@@ -719,6 +960,7 @@ def run():
             panel.locator('#toggle-picker').click()
             expect(panel.locator('#picker')).to_be_visible()
             panel.locator('#picker-platform').select_option('xhs')
+            kind('video').click()
             panel.locator('#picker-scope-pending').click()
             workbench.bring_to_front()
             panel.evaluate("document.querySelector('[data-work-id=\"w-ready\"][data-channel-id=\"xhs\"]').click()")
@@ -738,6 +980,7 @@ def run():
             # 5b. Pick again from non-creator tab and click「打开发布页」-> opens upload tab and updates button
             workbench.bring_to_front()
             panel.locator('#toggle-picker').click()
+            kind('image_set').click()
             panel.evaluate("document.querySelector('[data-work-id=\"w-ready\"][data-channel-id=\"xhs__image_set\"]').click()")
             expect(panel.locator('#draft')).to_be_visible(timeout=10000)
             expect(panel.locator('#open-page')).to_have_text('打开发布页')

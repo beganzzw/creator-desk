@@ -61,7 +61,7 @@ before(async () => {
       CREATOR_DESK_WORKSPACE:dir, CREATOR_DESK_DB:database, CREATOR_DESK_PORT:'0', LOCALAPPDATA:dir, XDG_STATE_HOME:dir,
       CREATOR_DESK_CLOSE_SPACE:'0', CREATOR_DESK_HANDOFF_SPACE:'0'} })
   for await (const line of createInterface({input:child.stdout})) {
-    const match = /^洞察\s+(http:\/\/127\.0\.0\.1:\d+)$/.exec(line)
+    const match = /^风筝\s+(http:\/\/127\.0\.0\.1:\d+)$/.exec(line)
     if (match) { origin = match[1]; break }
   }
   assert.ok(origin)

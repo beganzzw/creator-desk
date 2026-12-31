@@ -85,6 +85,6 @@ async function startPublish({ workId, platform, method, scheduledAt, materialKey
   const watch = manualReceipt ? null : await registerPublishWatch(origin, { workId, platform }, draft.watchEnabled)
   const opened = await panelOpened
   await chrome.storage.session.set({ [key]: { ...options, startedAt, windowId, workId, platform, origin, materialKey: draft.materialKey, tabId: tab.id, workbenchTabId, freshTab: freshTab && opened && !manualReceipt, watch } })
-  const message = opened ? `已打开${draft.platform.name}发布页和侧栏。` : `已打开${draft.platform.name}发布页。请点击工具栏的洞察发布助手。`
+  const message = opened ? `已打开${draft.platform.name}发布页和侧栏。` : `已打开${draft.platform.name}发布页。请点击工具栏的风筝发布助手。`
   return { ok: true, watch, manualReceipt, message: message + (watch?.message || '') }
 }

@@ -2912,8 +2912,8 @@ function scanMessages() {
   const traffic=trafficSync.noticeState?.() ?? {}
   traffic.eligible=Array.from(messageTitles,([workId,title])=>({workId,title}))
   const items = [...workMonitor.notices(now), ...moderationNotices(listPlans.all(),messageTitles,now), ...publishNotices(db,now), ...collectionNotices(db,now,traffic,stickerSync.state?.() ?? {}),
-    {id:'system:version',key:currentVersion,title:'洞察工作台',at:now,category:'系统',summary:`当前版本 v${currentVersion}`,pending:false,preference:'none'}]
-  if (updateReady) items.push({id:'system:update',key:updateReady,title:'洞察工作台',at:now,category:'系统',summary:`新版本 v${updateReady} 已就绪`,pending:false,preference:'none'})
+    {id:'system:version',key:currentVersion,title:'风筝工作台',at:now,category:'系统',summary:`当前版本 v${currentVersion}`,pending:false,preference:'none'}]
+  if (updateReady) items.push({id:'system:update',key:updateReady,title:'风筝工作台',at:now,category:'系统',summary:`新版本 v${updateReady} 已就绪`,pending:false,preference:'none'})
   for (const item of items) {
     if (item.target?.kind==='publish' && item.key==='failed') {
       const row=getTaskRow.get(item.target.id)
@@ -3146,7 +3146,7 @@ const server = createServer(async (req, res) => {
       return response(res,result.code||200,result)
     }
     if (pathname === '/api/creative-sessions') {
-      const deny=()=>response(res,403,{error:'请在本机洞察中操作创作会话。'})
+      const deny=()=>response(res,403,{error:'请在本机风筝中操作创作会话。'})
       if(token!=null || req.headers['sec-fetch-site'] && !['same-origin','none'].includes(req.headers['sec-fetch-site'])) return deny()
       let body=null
       if(req.method==='POST') {
@@ -3166,7 +3166,7 @@ const server = createServer(async (req, res) => {
     }
     if (pathname === '/api/creative-drafts' || pathname === '/api/creative-drafts/save') {
       const save=pathname.endsWith('/save')
-      const deny=()=>response(res,403,{error:'请从洞察作品详情确认，或使用本地草稿接口。'})
+      const deny=()=>response(res,403,{error:'请从风筝作品详情确认，或使用本地草稿接口。'})
       if(token!=null || req.headers['sec-fetch-site'] && !['same-origin','none'].includes(req.headers['sec-fetch-site'])) return deny()
       if(req.method==='GET' && !save) {
         if(searchParams.size===1 && searchParams.get('summary')==='1') return response(res,200,creativeDrafts.summary())
@@ -3247,7 +3247,7 @@ const server = createServer(async (req, res) => {
         if (bindingReads.has('create')) return response(res, 409, { error: '正在创建登录环境。' })
         bindingReads.add('create')
         try {
-          const result = await createBrowserProfile(readBrowserProfiles, `洞察 ${platform} ${account}`.slice(0, 60).trim())
+          const result = await createBrowserProfile(readBrowserProfiles, `风筝 ${platform} ${account}`.slice(0, 60).trim())
           return response(res, result.error ? 503 : 201, result.error ? result : { ...result, profiles: deskProfiles(result.profiles) })
         } finally { bindingReads.delete('create') }
       }
@@ -4180,7 +4180,7 @@ server.listen(port, host, () => {
   publicationSync.start()
   workMonitor.start()
   const address = `http://${host}:${server.address().port}`
-  console.log(`洞察  ${address}`)
+  console.log(`风筝  ${address}`)
   if (process.argv.includes('--open') && process.platform === 'win32') {
     execFile('rundll32.exe', ['url.dll,FileProtocolHandler', address], error => {
       if (error) console.error(`请在浏览器中打开 ${address}`)

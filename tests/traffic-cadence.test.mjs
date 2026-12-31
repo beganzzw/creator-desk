@@ -8,9 +8,9 @@ import { intervals, surged } from '../traffic-cadence.mjs'
 const day=86400000
 const old='2026-01-01 08:00'
 const work=(id, account, publishedAt=old, platform='douyin') => ({id,title:id,channels:{[platform]:{account,status:'published',publishedAt,platformWorkId:id}}})
-function fixture(t,works,registry=[]) {
+function fixture(t,works,registry=[],plays=20) {
   const jobs=[],comments=[],db=new DatabaseSync(':memory:')
-  const state={now:Date.parse('2026-05-01T23:59:00+08:00'),total:50,plays:20,works,jobs,comments}
+  const state={now:Date.parse('2026-05-01T23:59:00+08:00'),total:50,plays,works,jobs,comments}
   const services=[]
   state.open=()=>{
     const s=createTrafficSync({db,allowStartup:true,registry:()=>registry,now:()=>state.now,catalog:()=>({data:{works,snapshots:[]}}),
@@ -18,7 +18,8 @@ function fixture(t,works,registry=[]) {
         jobs.push(job)
         if(state.login) return {status:'login_required'}
         return {platform:job.platform,account:job.account,status:'ok',complete:true,rows:job.works.map(i=>({id:i.id,title:i.title,
-          metrics:{播放次数:state.plays,评论数:2},units:{播放次数:'次',评论数:'条'}})),
+          metrics:{[job.platform === 'xhs' ? '观看数' : '播放次数']:state.plays,评论数:2},
+          units:{[job.platform === 'xhs' ? '观看数' : '播放次数']:'次',评论数:'条'}})),
           ...(job.collectFollowers && {follower:{total:state.total,account:job.account,capturedAt:new Date(state.now).toISOString(),source:'creator'}})}
       }})
     services.push(s);state.service=s;s.start()
@@ -85,6 +86,34 @@ test('停更老作品流量大增后提频三个自然日，再回落',async t=>
   assert.equal(f.jobs.length,5);assert.equal(f.service.state().cadence[0].workDays,14)
   assert.equal(f.service.mergeSnapshots({works:f.works,snapshots:[]}).length,5)
 })
+test('关闭两天再启动不会补造停机日，保留跨日实际采集时刻', async t => {
+  const f = fixture(t, [work('1','A','2026-05-01 12:00')])
+  await setImmediate()
+  f.service.stop()
+  f.now += day * 3
+  f.plays = 23
+  f.open()
+  await setImmediate()
+  const data = f.service.mergeSnapshots({ works:f.works, snapshots:[] })
+  assert.deepEqual(data.map(row => [row.capturedAt.slice(0,10), row.metrics.播放次数]),
+    [['2026-05-04',23], ['2026-05-01',20]])
+})
+
+test('小红书低读数、连续回落和正常恢复保留原值，真实增长才提频', async t => {
+  const f = fixture(t, [work('1','A',old,'xhs')], [], 1520)
+  await setImmediate()
+  for (const views of [1, 0, 1540]) {
+    f.plays = views
+    await f.tick(14)
+    assert.equal(f.service.state().cadence[0].boosted, false)
+  }
+  const saved = f.service.mergeSnapshots({works:f.works,snapshots:[]})
+  assert.deepEqual(saved.map(s => s.metrics.观看数), [1540,0,1,1520])
+  f.plays = 2400
+  await f.tick(14)
+  assert.equal(f.service.state().cadence[0].boosted, true)
+})
+
 test('单位、账号、统计窗口、原生 ID 或近似值不同不能触发提频',()=>{
   const a={platformWorkId:'s',platform:'xhs',workId:'1',account:'a',metrics:{观看数:200},units:{观看数:'次'}}
   const b={...a,metrics:{观看数:300}};assert.ok(surged(a,b))

@@ -50,6 +50,7 @@ let copySaving = false
 let titleRefresh
 let tabBindSelection = null
 let pickerOpen = false
+let draftScrollTop = 0
 let pickerData = null
 let pickerLoading = false
 let refreshing = false
@@ -57,10 +58,12 @@ let pickerRequest = 0
 let picking = false
 let pickerPlatform = 'all'
 let pickerSeries = ''
-let pickerScope = 'pending'
+let pickerScope = 'all'
+let pickerKind = ''
+let kindOverridden = false
+const closedGroups = new Set()
 let pickerQuery = ''
 let platformOverridden = false
-let detectedPlatform = null
 const expandedWorks = new Set()
 const shortBaseNames = {
   douyin: '抖音', xhs: '小红书', channels: '视频号', wechat: '公众号',
@@ -75,6 +78,7 @@ let receiptAccountState = { choices: [], disabled: true, loading: true, error: '
 const receiptAccountUI = mountReceiptAccount(find('receipt-account-root'), {
   onValueChange(value) { receipt.elements.account.value = value; tools.accountChanged(); syncReceiptSave() },
   onRefresh() { void loadReceiptAccounts() },
+  onAdd: openAccountManager,
 })
 const tools = publishingTools({
   context: () => ({ task: current, draft, ready: accountsReady, choices: receiptAccountState.choices, busy: pendingAction || receiptSaving || titleSaving || copySaving || picking }),
@@ -123,16 +127,44 @@ function link(label, href) {
   return node
 }
 
-function copyButton(label, value) {
-  const button = element('button', label)
-  button.type = 'button'
+let copiedButton
+let copiedTimer
+let copyRequest = 0
+
+function clearClipboardFeedback() {
+  copyRequest++
+  clearTimeout(copiedTimer)
+  copiedButton?.classList.remove('copied')
+  copiedButton = null
+  find('clipboard-status').textContent = ''
+  feedback('clipboard-error', '')
+}
+
+function bindCopy(button, readValue) {
+  button.append(find('copy-icon').content.cloneNode(true))
   button.addEventListener('click', async () => {
+    const value = readValue()
+    if (!value) return
+    clearClipboardFeedback()
+    const request = copyRequest
     try {
       await navigator.clipboard.writeText(value)
-      button.textContent = '已复制'
-      setTimeout(() => { button.textContent = label }, 1600)
-    } catch { feedback('feedback', '剪贴板不可用，可以选中文案手动复制。', 'error') }
+      if (request !== copyRequest || !button.isConnected) return
+      copiedButton = button
+      button.classList.add('copied')
+      find('clipboard-status').textContent = button.getAttribute('aria-label') + '，已复制'
+      copiedTimer = setTimeout(clearClipboardFeedback, 1600)
+    } catch {
+      if (request === copyRequest) feedback('clipboard-error', '无法写入剪贴板。', 'error')
+    }
   })
+}
+
+function copyButton(label, value) {
+  const button = element('button', '', 'desk-icon')
+  button.type = 'button'
+  button.setAttribute('aria-label', label)
+  bindCopy(button, () => value)
   return button
 }
 
@@ -148,13 +180,19 @@ function setInspectorTab(name) {
   find('inspector-panel-assets').hidden = !isAssets
 }
 
-function materialRows() {
+function renderCopyPreview() {
   const { title, body, topics, sourceText } = draft.materials
   const titleEditedAbove = !find('title-editor').hidden
+  const editable = !find('copy-source-bar').hidden
+  find('edit-copy').hidden = !editable
+  if (!editable) find('copy-editor').hidden = true
+
+  // Collapsing the editor keeps the pending text local. Copy exactly what the preview shows.
+  const pending = editable && copyChanged()
   const details = [
     ...(!titleEditedAbove ? [['标题', title]] : []),
-    ['正文', body],
-    ['话题', topics],
+    ['正文', pending ? copyBodyInput.value : body],
+    ['话题', pending && !written(draft) ? copyTopicsInput.value : topics],
   ].filter(([, value]) => value)
   const items = details.map(([name, value]) => {
     const row = element('div', '', 'copy-row')
@@ -170,25 +208,167 @@ function materialRows() {
     if (sourceText) row.append(copyButton('复制原文', sourceText))
     items.push(row)
   }
-  find('copy-preview-block').hidden = !items.length && Boolean(titleEditedAbove && title)
-  return items.length ? items : [element('p', '这个平台还没有可复制的文案。', 'help')]
+  find('copy-preview-block').hidden = !editable && !items.length && Boolean(titleEditedAbove && title)
+  if (!items.length && !editable) items.push(element('p', '这个平台还没有可复制的文案。', 'help'))
+  find('copy-fields').replaceChildren(...items)
 }
 
+// The viewer only receives already bound local image URLs. It never selects a
+// channel, requests a draft or starts a publishing action.
+const viewer = find('image-viewer')
+const stage = find('image-stage')
+let gallery = []
+let slide = 0
+let picture
+let scale = 1
+let panX = 0
+let panY = 0
+let drag
+
+function movePicture(x, y) {
+  if (!picture) return
+  const maxX = Math.max(0, (picture.offsetWidth * scale - stage.clientWidth) / 2)
+  const maxY = Math.max(0, (picture.offsetHeight * scale - stage.clientHeight) / 2)
+  panX = Math.min(maxX, Math.max(-maxX, x))
+  panY = Math.min(maxY, Math.max(-maxY, y))
+  picture.style.transform = `translate(${panX}px, ${panY}px) scale(${scale})`
+  picture.classList.toggle('can-pan', maxX > 0 || maxY > 0)
+}
+
+function zoomPicture(next, anchorX = 0, anchorY = 0) {
+  const previous = scale
+  scale = Math.max(1, Math.min(8, next))
+  const ratio = scale / previous
+  movePicture(anchorX - (anchorX - panX) * ratio, anchorY - (anchorY - panY) * ratio)
+  find('image-reset').textContent = Math.round(scale * 100) + '%'
+  find('image-smaller').disabled = find('image-reset').disabled = scale === 1
+  find('image-larger').disabled = scale === 8 || !picture || picture.hidden
+}
+
+function showImage(index) {
+  if (index < 0 || index >= gallery.length) return
+  slide = index
+  drag = null
+  picture?.remove()
+  const item = gallery[index]
+  const img = new Image()
+  picture = img
+  img.alt = item.title
+  img.draggable = false
+  img.hidden = true
+  find('image-title').textContent = item.title
+  find('image-position').textContent = gallery.length > 1 ? `${index + 1} / ${gallery.length}` : ''
+  find('image-previous').hidden = find('image-next').hidden = gallery.length < 2
+  find('image-previous').disabled = index === 0
+  find('image-next').disabled = index === gallery.length - 1
+  const status = find('image-loading')
+  status.textContent = '正在读取图片…'
+  stage.append(img)
+  zoomPicture(1)
+  img.onload = () => {
+    if (picture !== img) return
+    status.textContent = ''
+    img.hidden = false
+    zoomPicture(1)
+  }
+  img.onerror = () => {
+    if (picture === img) status.textContent = '图片无法加载'
+  }
+  img.src = item.url
+}
+
+function closeViewer() {
+  if (!viewer.open) return
+  viewer.close()
+  picture?.remove()
+  picture = drag = null
+  gallery = []
+}
+
+function previewButton(items, index, label, className) {
+  const button = element('button', '', 'preview-image ' + className)
+  button.type = 'button'
+  button.setAttribute('aria-label', label)
+  button.setAttribute('aria-haspopup', 'dialog')
+  const thumb = new Image()
+  thumb.alt = ''
+  thumb.loading = 'lazy'
+  thumb.decoding = 'async'
+  thumb.src = items[index].url
+  button.append(thumb)
+  button.onclick = () => {
+    if (viewer.open) return
+    gallery = items
+    viewer.showModal()
+    showImage(index)
+  }
+  return button
+}
+
+find('image-close').onclick = closeViewer
+find('image-previous').onclick = () => showImage(slide - 1)
+find('image-next').onclick = () => showImage(slide + 1)
+find('image-reset').onclick = () => zoomPicture(1)
+find('image-smaller').onclick = () => zoomPicture(scale / 1.5)
+find('image-larger').onclick = () => zoomPicture(scale * 1.5)
+viewer.addEventListener('cancel', event => {
+  event.preventDefault()
+  closeViewer()
+})
+document.addEventListener('keydown', event => {
+  if (!viewer.open || event.ctrlKey || event.metaKey || event.altKey) return
+  if (event.key === 'ArrowLeft') showImage(slide - 1)
+  else if (event.key === 'ArrowRight') showImage(slide + 1)
+  else if (picture && !picture.hidden && ['+', '=', '-', '0'].includes(event.key)) {
+    zoomPicture(event.key === '0' ? 1 : event.key === '-' ? scale / 1.5 : scale * 1.5)
+  } else return
+  event.preventDefault()
+})
+viewer.addEventListener('click', event => {
+  if (event.target === viewer || event.target === stage || event.target.matches('#image-viewer header, .image-controls')) closeViewer()
+})
+stage.addEventListener('wheel', event => {
+  event.preventDefault()
+  if (!picture || picture.hidden) return
+  const bounds = stage.getBoundingClientRect()
+  const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? bounds.height : 1)
+  zoomPicture(scale * Math.exp(-delta * .002),
+    event.clientX - bounds.left - bounds.width / 2, event.clientY - bounds.top - bounds.height / 2)
+}, { passive:false })
+stage.addEventListener('pointerdown', event => {
+  if (event.target !== picture || event.button !== 0 || !event.isPrimary || scale === 1) return
+  picture.setPointerCapture(event.pointerId)
+  drag = { id:event.pointerId, left:event.clientX - panX, top:event.clientY - panY }
+})
+stage.addEventListener('pointermove', event => {
+  if (drag?.id === event.pointerId) movePicture(event.clientX - drag.left, event.clientY - drag.top)
+})
+stage.addEventListener('lostpointercapture', () => { drag = null })
+new ResizeObserver(() => movePicture(panX, panY)).observe(stage)
+
 function assetRows() {
-  return draft.assets.length ? draft.assets.map(asset => {
+  const images = []
+  const rows = draft.assets.map(asset => {
     const row = element('div', '', 'asset')
     const label = element('span')
     const href = `${current.origin}${asset.href}`
-    if (/\.(png|jpe?g|gif|webp)$/i.test(asset.path)) {
-      const image = new Image()
-      image.alt = ''
-      image.src = href
-      label.append(image)
+    if (/\.(png|jpe?g|gif|webp|avif|bmp)$/i.test(asset.path || asset.name || asset.title) || asset.role === 'image') {
+      const index = images.push({ url:href, title:asset.title || asset.name || '图片' }) - 1
+      label.append(previewButton(images, index, '预览图片 · ' + images[index].title, 'asset-thumb'))
     }
     label.append(link(asset.title, href))
-    row.append(label, copyButton('复制路径', asset.path))
+    row.append(label, copyButton(`复制路径 · ${asset.title}`, asset.path))
     return row
-  }) : [element('p', '工作台暂未归档这件作品的成片或封面。', 'help')]
+  })
+  const cover = find('work-cover')
+  cover.replaceChildren()
+  cover.hidden = !images.length
+  if (images.length) {
+    const selected = draft.channel.cover?.href
+    const coverIndex = selected ? images.findIndex(item => item.url === current.origin + selected) : 0
+    cover.append(previewButton(images, Math.max(0, coverIndex), '预览图片 · ' + draft.work.title, 'work-thumb'))
+  }
+  return rows.length ? rows : [element('p', '工作台暂未归档这件作品的成片或封面。', 'help')]
 }
 
 function sameSelection(a, b) {
@@ -201,9 +381,10 @@ function titleChanged() {
 }
 
 function copyChanged() {
-  if (find('copy-source-bar').hidden || find('copy-editor').hidden) return false
-  return copyBodyInput.value !== (draft.materials.body || '') ||
-    (!written(draft) && copyTopicsInput.value !== (draft.materials.topics || ''))
+  if (find('copy-source-bar').hidden) return false
+  // The textarea normalizes line endings and a single-line input strips them.
+  return copyBodyInput.value !== (draft.materials.body || '').replace(/\r\n?/g, '\n') ||
+    (!written(draft) && copyTopicsInput.value !== (draft.materials.topics || '').replace(/[\r\n]/g, ''))
 }
 
 function titleBlocksFill() {
@@ -217,8 +398,12 @@ function syncCopy() {
   const dirty = copyChanged()
   const isWrittenDraft = written(draft)
   copySourceSelect.disabled = busy || copySourceSelect.options.length <= 1
-  find('edit-copy').disabled = busy
-  find('edit-copy').textContent = find('copy-editor').hidden ? '编辑正文' : '收起编辑'
+  const edit = find('edit-copy')
+  const expanded = !find('copy-editor').hidden
+  edit.disabled = busy
+  edit.setAttribute('aria-expanded', String(expanded))
+  edit.setAttribute('aria-label', expanded ? '收起编辑' : dirty ? '继续编辑' : '编辑正文')
+  edit.querySelector('span').hidden = expanded || !dirty
   find('reset-copy').disabled = busy
   copyBodyInput.disabled = busy
   copyTopicsInput.disabled = busy
@@ -237,6 +422,7 @@ function syncTitle() {
   count.classList.toggle('error', over)
   titleInput.setAttribute('aria-invalid', String(over))
   titleInput.disabled = busy
+  find('save-title').hidden = !dirty && !titleSaving
   find('save-title').disabled = busy || !dirty || over || (!value && draft.materials.title === originalTitle(draft))
   find('save-title').textContent = titleSaving ? '保存中…' : '保存标题'
   find('copy-title').disabled = !value
@@ -275,22 +461,15 @@ async function saveTitle(title) {
 }
 
 titleInput.addEventListener('input', () => {
+  clearClipboardFeedback()
   feedback('title-feedback', '')
   syncButtons()
 })
 find('save-title').addEventListener('click', () => saveTitle(titleInput.value.trim()))
-find('copy-title').addEventListener('click', async () => {
-  const value = titleInput.value.trim() || draft?.materials?.title || ''
-  if (!value) return
-  const button = find('copy-title')
-  try {
-    await navigator.clipboard.writeText(value)
-    button.textContent = '已复制'
-    setTimeout(() => { button.textContent = '复制标题' }, 1600)
-  } catch { feedback('feedback', '剪贴板不可用，可以选中文案手动复制。', 'error') }
-})
+bindCopy(find('copy-title'), () => titleInput.value.trim())
 find('reset-title').addEventListener('click', () => saveTitle(''))
 find('cancel-title').addEventListener('click', () => {
+  clearClipboardFeedback()
   titleInput.value = draft.materials.title || ''
   feedback('title-feedback', '')
   syncButtons()
@@ -333,12 +512,8 @@ copySourceSelect.addEventListener('change', () => {
 })
 find('edit-copy').addEventListener('click', () => {
   if (!draft) return
-  const opening = find('copy-editor').hidden
-  if (opening) {
-    copyBodyInput.value = draft.materials.body || ''
-    copyTopicsInput.value = draft.materials.topics || ''
-  }
-  find('copy-editor').hidden = !opening
+  find('copy-editor').hidden = !find('copy-editor').hidden
+  if (find('copy-editor').hidden) renderCopyPreview()
   feedback('copy-feedback', '')
   syncButtons()
 })
@@ -353,6 +528,7 @@ find('cancel-copy').addEventListener('click', () => {
   copyBodyInput.value = draft.materials.body || ''
   copyTopicsInput.value = draft.materials.topics || ''
   find('copy-editor').hidden = true
+  renderCopyPreview()
   feedback('copy-feedback', '')
   syncButtons()
 })
@@ -379,8 +555,6 @@ function syncButtons() {
 
   find('auto-box').hidden = !canPrepare
   find('auto-details').hidden = !canPrepare
-  find('open-page').hidden = !canPrepare
-  find('fallback-actions').hidden = canPrepare || Boolean(draft.blocked)
   find('auto-fill-all').disabled = fillLocked
   find('auto-fill-all').textContent = pendingAction ? '正在自动填好…' : '一键自动填好'
   find('cancel-auto').hidden = !pendingAction
@@ -394,24 +568,22 @@ function syncButtons() {
   find('upload').disabled = fillLocked || fileHandedOff
   find('autofill').disabled = fillLocked
   find('upload-cover').disabled = locked
-  const openLabel = current.tabId == null ? '打开发布页' : '切回发布页'
-  find('open-page').textContent = openLabel
-  find('open-page-fallback').textContent = openLabel
+  find('open-page').textContent = current.tabId == null ? '打开发布页' : '切回发布页'
   syncPickerToggle()
 }
 
 function syncReceiptSave() {
-  find('add-receipt-account').disabled = receiptSaving || pendingAction || !current || !draft
-  receiptAccountUI.update({ ...receiptAccountState, value: receipt.elements.account.value, saving: receiptSaving || pendingAction })
+  receiptAccountUI.update({ ...receiptAccountState, value: receipt.elements.account.value,
+    saving: receiptSaving || pendingAction, canAdd: Boolean(current && draft) })
   receipt.querySelector('[type="submit"]').disabled = pendingAction || receiptSaving || titleSaving || copySaving || tools.matchPending || !accountsReady || !receipt.elements.account.value || !current
 }
 
-find('add-receipt-account').addEventListener('click', async event => {
+async function openAccountManager(event) {
   if (!event.isTrusted || pendingAction || receiptSaving || !current || !draft || ![deskOrigin,deskOrigin.replace('127.0.0.1','localhost')].includes(current.origin)) return
   try {
     await chrome.tabs.create({ windowId, active:true, url:`${current.origin}/#overview?accounts=${encodeURIComponent(draft.platform.id)}` })
   } catch { feedback('receipt-feedback', '无法打开工作台账号管理。', 'error') }
-})
+}
 
 async function loadReceiptAccounts() {
   if (!current || !draft) return
@@ -440,6 +612,8 @@ async function loadReceiptAccounts() {
 }
 
 function render() {
+  closeViewer()
+  clearClipboardFeedback()
   find('empty').hidden = true
   find('draft').hidden = false
   const { work, platform, channel } = draft
@@ -483,8 +657,12 @@ function render() {
   const manual = current.method === 'manual'
   const timed = Boolean(draft.scheduledAt)
   find('manual-account').checked = false
-  find('platform').textContent = platform.name
+  find('platform').textContent = platform.name.replace(/\s*·.*$/, '')
   find('platform').dataset.platform = platform.id
+  find('work-kind').textContent = platform.id === 'stickers' ? '' : kindNames[draft.contentType || 'video']
+  const entry = pickerData?.works?.find(item => item.id === work.id)
+  find('work-series').textContent = [work.series || entry?.series, episodeLabel(work.episode || entry?.episode)].filter(Boolean).join(' · ')
+  find('work-time').textContent = channelTime(channel)
   find('timing').hidden = !timed
   find('timing').textContent = timed ? `北京时间 ${draft.scheduledAt.replace('T',' ')}` : ''
   document.querySelector('[data-step=video] b').textContent = written(draft) ? `原图 · ${draft.images.length} 张` : '上传成片'
@@ -493,10 +671,15 @@ function render() {
   document.querySelector('[data-step=schedule]').hidden = !timed
   find('receipt-heading').textContent = manual || current.pickedInPanel || draft.watchEnabled === false || watchSkipped(current.watch) ? '平台结果' : '后台回执核对'
   find('booked-option').hidden = find('booked-option').disabled = !timed
-  find('status').textContent = channel.statusLabel
-  find('status').dataset.tone = channelTone({ status: channel.status, blocked: Boolean(draft.blocked) })
+  const indexed = entry?.channels.find(item => item.id === current.platform)
+  const state = pickerState(entry || work, {
+    configured:indexed?.configured, ready:!draft.blocked, status:channel.status, materialError:draft.materialError,
+  })
+  const usePickerLabel = platform.id !== 'stickers' && ['ready', 'inactive', 'checking', 'error'].includes(state)
+  find('status').textContent = usePickerLabel ? pickerStates[state][0] : channel.statusLabel
+  find('status').dataset.tone = channelTone(state)
   find('account').textContent = [channel.account || channel.configuredAccount, channel.note].filter(Boolean).join(' · ')
-  find('copy-fields').replaceChildren(...materialRows())
+  renderCopyPreview()
   find('assets').replaceChildren(...assetRows())
   find('assets-count').textContent = draft.assets.length ? String(draft.assets.length) : ''
   setInspectorTab('copy')
@@ -531,10 +714,9 @@ function safeOrigin(rawUrl) {
 
 function setDisconnected(disconnected) {
   find('offline').hidden = !disconnected
-  find('desk-link').hidden = disconnected
-  find('panel-refresh').hidden = disconnected
+  find('panel-nav').hidden = disconnected
   if (disconnected) {
-    find('empty').hidden = find('picker').hidden = find('toggle-picker').hidden = true
+    find('empty').hidden = find('picker').hidden = true
     find('connection-status').textContent = 'Creator Desk · ' + new URL(panelOrigin()).host
   }
 }
@@ -566,6 +748,7 @@ const examples = [
 ]
 const samplePlatforms = ['小红书','微信公众号','抖音']
 function resetExample() {
+  find('demo-back').textContent = '切换作品'
   find('demo-form').hidden = find('demo-receipt').hidden = true
   find('demo-input').value = find('demo-text').value = ''
   find('demo-post').textContent = find('demo-detail').textContent = ''
@@ -573,8 +756,8 @@ function resetExample() {
 }
 function chooseExample(sample, index = 0) {
   resetExample()
-  find('demo-choices').hidden = true
-  find('demo-work').hidden = false
+  find('demo-choices').hidden = find('demo-heading').hidden = true
+  find('demo-work').hidden = find('demo-back').hidden = false
   find('demo-art').className = 'landscape ' + sample.art
   find('demo-title').textContent = sample.title
   find('demo-body').textContent = sample.body + [' #旅行随拍','',' #在路上'][index]
@@ -602,8 +785,8 @@ for (const name of samplePlatforms) {
 }
 function showSamples() {
   resetExample()
-  find('demo-choices').hidden = false
-  find('demo-work').hidden = true
+  find('demo-choices').hidden = find('demo-heading').hidden = false
+  find('demo-work').hidden = find('demo-back').hidden = true
   demo.scrollTop = 0
 }
 function startDemo() {
@@ -614,7 +797,6 @@ function startDemo() {
 find('try-demo').onclick = startDemo
 find('demo-exit').onclick = () => demo.close()
 find('demo-back').onclick = showSamples
-find('demo-again').onclick = showSamples
 find('demo-fill').onclick = () => {
   find('demo-input').value = find('demo-title').textContent
   find('demo-text').value = find('demo-body').textContent
@@ -632,6 +814,7 @@ find('demo-result').onclick = () => {
   find('demo-detail').textContent = site + ' · 示例账号 · 模拟已发布'
   find('demo-form').hidden = true
   find('demo-receipt').hidden = false
+  find('demo-back').textContent = '重新体验'
   find('demo-receipt').scrollIntoView({block:'nearest'})
 }
 demo.addEventListener('close', showSamples)
@@ -647,18 +830,23 @@ function syncPickerToggle() {
   const toggle = find('toggle-picker')
   const busy = pendingAction || receiptSaving || titleSaving || copySaving || picking
   toggle.disabled = busy
-  toggle.hidden = !find('offline').hidden || (pickerOpen && !draft)
+  toggle.hidden = pickerOpen && !draft
+  find('picker-title').hidden = !toggle.hidden
+  find('open-page').hidden = pickerOpen || !draft || Boolean(draft.blocked) || find('draft').hidden
   toggle.setAttribute('aria-expanded', String(pickerOpen))
   toggle.textContent = pickerOpen ? '返回当前' : (draft ? '切换作品' : '选择作品')
 }
 
-function setPickerOpen(next) {
-  pickerOpen = Boolean(next)
+function setPickerOpen(next, { loadingDraft = false } = {}) {
+  const changed = pickerOpen !== next
+  if (changed && next) draftScrollTop = draft ? window.scrollY : 0
+  pickerOpen = next
   find('picker').hidden = !pickerOpen
-  find('draft').hidden = pickerOpen || !draft
+  find('draft').hidden = pickerOpen || !draft || loadingDraft
   if (pickerOpen) find('empty').hidden = true
   syncDeskLink()
   syncPickerToggle()
+  if (changed) window.scrollTo(0, !pickerOpen && !loadingDraft ? draftScrollTop : 0)
 }
 
 async function bindTaskTab(task, tabId) {
@@ -682,7 +870,7 @@ async function adoptActiveTab(task, site) {
 }
 
 async function switchToTargetTab() {
-  if (!current || !draft) return
+  if (pickerOpen || !current || !draft || draft.blocked || find('draft').hidden) return
   const task = current
   const tab = task.tabId != null ? await chrome.tabs.update(task.tabId, { active: true }).catch(() => null) : null
   if (!tab) {
@@ -904,6 +1092,7 @@ async function load(selection) {
     return
   }
   tabBindSelection = null
+  closeViewer()
   const seq = ++loading
   ++pickerRequest
   pickerLoading = false
@@ -932,8 +1121,7 @@ async function load(selection) {
   accountRequest++
   accountsReady = false
   syncReceiptSave()
-  setPickerOpen(false)
-  find('draft').hidden = true
+  setPickerOpen(false, { loadingDraft: true })
   find('empty').hidden = false
   find('empty').textContent = '正在读取发布素材…'
   try {
@@ -1012,181 +1200,255 @@ function syncPickerSelects() {
   seriesSelect.value = pickerSeries
 }
 
-function channelTone(channel) {
-  if (channel.materialError) return 'is-error'
-  if (live.has(channel.status)) return 'is-live'
-  if (channel.status === 'booked' || channel.status === 'planned') return 'is-booked'
-  if (['queued', 'review', 'uploaded'].includes(channel.status)) return 'is-queued'
-  if (channel.ready) return 'is-ready'
+function channelTone(state) {
+  if (live.has(state)) return 'is-live'
+  if (state === 'booked' || state === 'planned') return 'is-booked'
+  if (['queued', 'review', 'uploaded', 'approved'].includes(state)) return 'is-queued'
+  if (state === 'ready' || state === 'error') return 'is-' + state
   return ''
 }
 
-function channelShortStatus(channel) {
-  if (channel.materialError) return '素材异常'
-  if (channel.status === 'booked') return '已预约'
-  if (channel.status === 'uploaded') return '待核实'
-  return channel.statusLabel || channel.status
+const pickerStates = {
+  ready: ['待发布', 'ready'],
+  planned: ['已排期', 'clock'],
+  booked: ['已预约', 'clock'],
+  queued: ['待审核', 'clock'],
+  review: ['审核中', 'clock'],
+  uploaded: ['已上传 · 待核实', 'clock'],
+  approved: ['审核通过 · 待上架', 'clock'],
+  published: ['已发布', 'done'],
+  listed: ['已上架', 'done'],
+  error: ['素材异常', 'error'],
+  checking: ['待审核交付', 'pending'],
+  inactive: ['未配置', 'pending'],
+  pending: ['待准备', 'pending'],
+  skipped: ['已跳过', 'pending'],
+  multiple: ['多平台', 'ready'],
 }
 
-function channelButtonLabel(channel, singlePlatform) {
-  const kind = kindNames[channel.contentType] || channel.contentType
-  if (singlePlatform) return kind
-  const base = shortBaseNames[channel.basePlatform] || channel.basePlatform
-  return channel.contentType === 'video' ? base : `${base}·${kind}`
+function pickerState(work, channel) {
+  // A missing local file cannot undo a platform receipt.
+  if (channel.status === 'planned' && channel.materialError) return 'error'
+  if (Object.hasOwn(pickerStates, channel.status) && channel.status !== 'pending') return channel.status
+  if (channel.materialError) return 'error'
+  if (work.deliveryStage === 'review') return 'checking'
+  if (channel.configured === false) return 'inactive'
+  return channel.status === 'prepared' && channel.ready ? 'ready' : 'pending'
+}
+
+function channelTime(channel) {
+  const at = live.has(channel.status) ? channel.publishedAt :
+    ['planned', 'booked'].includes(channel.status) ? channel.scheduledAt : ''
+  return at ? at.slice(5, 16).replace('-', '/').replace('T', ' ') : ''
+}
+
+function pickerMark(name) {
+  return find('picker-marks').content.querySelector(`[data-mark="${name}"]`).cloneNode(true)
+}
+
+function supportedKinds() {
+  return new Set((pickerData?.platforms ?? [])
+    .filter(p => pickerPlatform === 'all' || p.basePlatform === pickerPlatform)
+    .map(p => p.contentType || 'video'))
+}
+
+function syncPickerContext(detected) {
+  const previous = pickerPlatform
+  const bases = pickerBasePlatforms()
+  if (!platformOverridden && bases.some(item => item.id === detected?.basePlatform)) {
+    pickerPlatform = detected.basePlatform
+  }
+  const supported = supportedKinds()
+  const preferred = detected?.basePlatform === pickerPlatform && detected.preferredContentType
+  if (!kindOverridden) {
+    if (preferred && supported.has(preferred)) pickerKind = preferred
+    else if (!pickerKind || !supported.has(pickerKind) || previous !== pickerPlatform) {
+      pickerKind = supported.has('video') ? 'video' : [...supported][0] || 'video'
+    }
+  }
+  find('picker-platform').value = pickerPlatform
 }
 
 function renderPickerMeta() {
-  const chip = find('picker-detected')
-  if (detectedPlatform?.basePlatform) {
-    const base = shortBaseNames[detectedPlatform.basePlatform] || detectedPlatform.basePlatform
-    const kind = detectedPlatform.preferredContentType ? `·${kindNames[detectedPlatform.preferredContentType] || ''}` : ''
-    chip.textContent = `当前页 · ${base}${kind}`
-    chip.hidden = false
-  } else {
-    chip.hidden = true
-    chip.textContent = ''
+  const supported = supportedKinds()
+  for (const button of find('picker-kinds').children) {
+    const selected = button.dataset.kind === pickerKind
+    button.disabled = !supported.has(button.dataset.kind)
+    button.hidden = !selected && button.disabled
+    button.setAttribute('aria-pressed', String(selected))
   }
   find('picker-scope-pending').setAttribute('aria-pressed', String(pickerScope === 'pending'))
   find('picker-scope-all').setAttribute('aria-pressed', String(pickerScope === 'all'))
   syncRefresh()
 }
 
+function pickerChannels(work) {
+  const matches = new Map()
+  for (const channel of work.channels ?? []) {
+    if (pickerPlatform !== 'all' && channel.basePlatform !== pickerPlatform) continue
+    if ((channel.contentType || 'video') !== pickerKind) continue
+    // Older WeChat entries may have the legacy channel and a second,
+    // unconfigured image-set entry. Keep the actual configured record.
+    const prev = matches.get(channel.basePlatform)
+    if (!prev || (!prev.configured && channel.configured)) matches.set(channel.basePlatform, channel)
+  }
+  return [...matches.values()].filter(channel => {
+    if (pickerScope === 'all') return true
+    return channel.ready && ['ready', 'planned'].includes(pickerState(work, channel))
+  })
+}
+
+function pickerChannelButton(work, channel) {
+  const button = element('button', '', 'picker-channel')
+  button.type = 'button'
+  button.disabled = picking
+  button.dataset.workId = work.id
+  button.dataset.channelId = channel.id
+  button.dataset.basePlatform = channel.basePlatform
+  button.dataset.state = pickerState(work, channel)
+  if (current?.workId === work.id && current.platform === channel.id) button.setAttribute('aria-current', 'true')
+  const platform = shortBaseNames[channel.basePlatform] || channel.basePlatform
+  button.setAttribute('aria-label', [work.series, episodeLabel(work.episode), work.title, platform,
+    kindNames[pickerKind], pickerStates[button.dataset.state][0], channelTime(channel)].filter(Boolean).join(' '))
+  button.onclick = () => void pickWorkChannel(work, channel)
+  return button
+}
+
+function pickerCard(work, singlePlatform) {
+  const card = element('article', '', 'picker-card')
+  if (current?.workId === work.id && work.channels.some(c => c.id === current.platform)) card.classList.add('is-current')
+  if (work.coverHref) {
+    const cover = { url:panelOrigin() + work.coverHref, title:work.title }
+    card.append(previewButton([cover], 0, '预览封面 · ' + work.title, 'picker-thumb'))
+  } else {
+    card.append(element('div', (work.series || work.title || '作').slice(0, 1), 'picker-thumb-fallback'))
+  }
+  const channels = work.channels
+  const multiple = !singlePlatform && channels.length > 1
+  const main = multiple ? element('button', '', 'picker-expand') : pickerChannelButton(work, channels[0])
+  main.type = 'button'
+  main.classList.add('picker-text')
+  const meta = element('span', '', 'picker-meta')
+  const byline = [!singlePlatform && !multiple && shortBaseNames[channels[0].basePlatform],
+    !pickerSeries && work.series, episodeLabel(work.episode)].filter(Boolean).join(' · ')
+  if (byline) meta.append(element('span', byline))
+  if (!multiple) {
+    const at = channelTime(channels[0])
+    if (at) meta.append(element('time', at))
+    if (channels[0].materialError && main.dataset.state !== 'error') meta.append(element('span', '素材异常', 'error'))
+  }
+  if (meta.childElementCount) main.append(meta)
+  main.append(element('span', work.title, 'picker-title'))
+  card.append(main)
+  if (!multiple) return card
+
+  const targets = element('div', '', 'picker-targets')
+  const ordered = [...channels].sort((a, b) => Number(Boolean(b.configured)) - Number(Boolean(a.configured)))
+  for (const channel of ordered) {
+    const button = pickerChannelButton(work, channel)
+    const [caption, mark] = pickerStates[button.dataset.state]
+    button.append(pickerMark(mark), shortBaseNames[channel.basePlatform] || channel.basePlatform,
+      element('span', caption))
+    const at = channelTime(channel)
+    if (at) button.append(element('time', at))
+    targets.append(button)
+  }
+  const expand = () => {
+    if (expandedWorks.has(work.id)) expandedWorks.delete(work.id)
+    else expandedWorks.add(work.id)
+    update()
+  }
+  const arrow = pickerMark('arrow')
+  main.append(arrow)
+  main.onclick = expand
+  function update() {
+    const expanded = expandedWorks.has(work.id)
+    main.setAttribute('aria-expanded', String(expanded))
+    targets.hidden = !expanded
+  }
+  update()
+  card.append(targets)
+  return card
+}
+
+function pickerGroup(state, works, singlePlatform) {
+  const section = element('section', '', 'picker-group')
+  section.dataset.state = state
+  const [caption, mark] = pickerStates[state]
+  const head = element('button', '', 'group-head')
+  head.type = 'button'
+  head.append(pickerMark(mark), caption, element('span', String(works.length)), pickerMark('arrow'))
+  const block = element('div', '', 'surface-card picker-block')
+  block.id = 'list-' + state
+  head.setAttribute('aria-controls', block.id)
+  function fold(closed) {
+    block.hidden = closed
+    head.setAttribute('aria-expanded', String(!closed))
+  }
+  fold(closedGroups.has(state))
+  head.onclick = () => {
+    if (block.hidden) closedGroups.delete(state)
+    else closedGroups.add(state)
+    fold(!block.hidden)
+  }
+  block.append(...works.map(work => pickerCard(work, singlePlatform)))
+  section.append(head, block)
+  return section
+}
+
 function renderPickerList() {
   renderPickerMeta()
   const container = find('picker-list')
   const countNode = find('picker-count')
-  if (pickerLoading && !pickerData) {
-    countNode.textContent = ''
-    container.replaceChildren(element('div', '正在读取作品列表…', 'picker-empty'))
-    return
-  }
   if (!pickerData) {
     countNode.textContent = ''
     container.replaceChildren()
+    if (pickerLoading) container.append(element('div', '正在读取作品列表…', 'picker-empty'))
     return
   }
   const singlePlatform = pickerPlatform !== 'all'
-  const preferred = singlePlatform && detectedPlatform?.basePlatform === pickerPlatform
-    ? detectedPlatform.preferredContentType
-    : ''
   const query = pickerQuery.trim()
   const filtered = []
   for (const work of pickerData.works ?? []) {
     if (pickerSeries && work.series !== pickerSeries) continue
     if (!matchesPickerWork(work, query)) continue
-    const matchingChannels = (work.channels ?? []).filter(ch => !singlePlatform || ch.basePlatform === pickerPlatform)
-    if (!matchingChannels.length) continue
-    if (pickerScope === 'pending' && !matchingChannels.some(ch => ch.ready)) continue
-    filtered.push({ ...work, channels: matchingChannels })
+    const channels = pickerChannels(work)
+    if (channels.length) filtered.push({ ...work, channels })
   }
   countNode.textContent = `${filtered.length} 件`
   if (!filtered.length) {
     const box = element('div', '', 'picker-empty')
-    box.append(element('span', pickerScope === 'pending' ? '当前筛选无待发布作品' : '没有匹配的作品'))
-    if (!draft && !pickerData.works?.length) {
+    const hasWorks = pickerData.works?.length
+    const unsupported = hasWorks && !supportedKinds().has(pickerKind)
+    const message = !hasWorks ? '暂无作品' : unsupported ? '当前平台不支持' + kindNames[pickerKind] :
+      query ? '没有匹配的作品' : pickerScope === 'pending' ? '暂无待发布的' + kindNames[pickerKind] :
+      '暂无' + kindNames[pickerKind] + '作品'
+    box.append(element('span', message))
+    if (!draft && !hasWorks) {
       const tryDemo = element('button', '体验演示')
       tryDemo.type = 'button'
       tryDemo.onclick = startDemo
       box.append(tryDemo)
-    } else if (pickerScope === 'pending') {
+    } else if (hasWorks && !unsupported && pickerScope === 'pending') {
       const showAll = element('button', '查看全部作品')
       showAll.type = 'button'
-      showAll.addEventListener('click', () => {
-        pickerScope = 'all'
-        renderPickerList()
-      })
+      showAll.onclick = () => find('picker-scope-all').click()
       box.append(showAll)
     }
     container.replaceChildren(box)
     return
   }
-  const origin = panelOrigin()
-  container.classList.toggle('is-single-platform', singlePlatform)
-  const ordered = orderPublishWorks(filtered, pickerScope === 'pending' ? preferred : '')
-  const cards = ordered.map(work => {
-    const matchingChannels = work.channels
-    const card = element('article', '', 'picker-card')
-    const isWorkCurrent = Boolean(current && current.workId === work.id)
-    if (isWorkCurrent) card.classList.add('is-current')
-    const head = element('div', '', 'picker-card-head')
-    if (work.coverHref) {
-      const img = new Image()
-      img.className = 'picker-thumb'
-      img.alt = ''
-      img.loading = 'lazy'
-      img.decoding = 'async'
-      img.src = `${origin}${work.coverHref}`
-      head.append(img)
-    } else {
-      head.append(element('div', (work.series || work.title || '作').slice(0, 1), 'picker-thumb-fallback'))
-    }
-    const meta = element('div', '', 'picker-meta')
-    const eyebrow = [work.series, episodeLabel(work.episode), work.deliveryStage === 'review' ? '待审核交付' : ''].filter(Boolean).join(' · ')
-    if (eyebrow) meta.append(element('div', eyebrow, 'picker-eyebrow'))
-    meta.append(element('div', work.title, 'picker-title'))
-    head.append(meta)
-    card.append(head)
-
-    let visibleChannels = matchingChannels
-    let extraChannels = []
-    if (singlePlatform) {
-      visibleChannels = [...matchingChannels].sort((a, b) => {
-        if (pickerScope === 'pending' && a.ready !== b.ready) return a.ready ? -1 : 1
-        const prefA = preferred && a.contentType === preferred ? 0 : 1
-        const prefB = preferred && b.contentType === preferred ? 0 : 1
-        if (prefA !== prefB) return prefA - prefB
-        const cfgA = a.configured ? 0 : 1
-        const cfgB = b.configured ? 0 : 1
-        return cfgA - cfgB
-      })
-    } else {
-      const primary = matchingChannels.filter(ch => ch.configured && (pickerScope !== 'pending' || ch.ready))
-      const others = matchingChannels.filter(ch => !primary.includes(ch) && (pickerScope !== 'pending' || ch.ready))
-      if (primary.length) {
-        visibleChannels = primary
-        extraChannels = others
-      } else {
-        visibleChannels = others.slice(0, 4)
-        extraChannels = others.slice(4)
-      }
-    }
-    const expanded = expandedWorks.has(work.id)
-    const shown = expanded ? [...visibleChannels, ...extraChannels] : visibleChannels
-    const channelsRow = element('div', '', 'picker-channels')
-    for (const ch of shown) {
-      const btn = document.createElement('button')
-      btn.type = 'button'
-      btn.className = `picker-channel ${channelTone(ch)}`.trim()
-      const isCurrentChannel = Boolean(current && current.workId === work.id && current.platform === ch.id)
-      if (isCurrentChannel) {
-        btn.classList.add('is-current')
-        btn.setAttribute('aria-current', 'true')
-      } else if (singlePlatform && detectedPlatform?.basePlatform === ch.basePlatform && detectedPlatform.preferredContentType === ch.contentType) {
-        btn.classList.add('is-preferred')
-      }
-      btn.dataset.workId = work.id
-      btn.dataset.channelId = ch.id
-      if (ch.basePlatform) btn.dataset.basePlatform = ch.basePlatform
-      btn.disabled = picking
-      btn.append(element('b', channelButtonLabel(ch, singlePlatform)), element('span', channelShortStatus(ch)))
-      btn.addEventListener('click', () => void pickWorkChannel(work, ch))
-      channelsRow.append(btn)
-    }
-    if (!singlePlatform && extraChannels.length > 0) {
-      const more = element('button', expanded ? '收起' : `+${extraChannels.length} 平台`, 'picker-more')
-      more.type = 'button'
-      more.disabled = picking
-      more.addEventListener('click', () => {
-        if (expanded) expandedWorks.delete(work.id)
-        else expandedWorks.add(work.id)
-        renderPickerList()
-      })
-      channelsRow.append(more)
-    }
-    card.append(channelsRow)
-    return card
-  })
-  container.replaceChildren(...cards)
+  const groups = new Map()
+  for (const work of orderPublishWorks(filtered)) {
+    const state = work.channels.length > 1 ? 'multiple' : pickerState(work, work.channels[0])
+    if (!groups.has(state)) groups.set(state, [])
+    groups.get(state).push(work)
+  }
+  const blocks = []
+  for (const key of Object.keys(pickerStates)) {
+    if (groups.has(key)) blocks.push(pickerGroup(key, groups.get(key), singlePlatform))
+  }
+  container.replaceChildren(...blocks)
 }
 
 async function detectActiveTabPlatform() {
@@ -1195,23 +1457,24 @@ async function detectActiveTabPlatform() {
 }
 
 async function refreshDetectedTab() {
-  if (!pickerOpen) return
+  if (!pickerOpen || viewer.open || picking || pickerLoading) return
+  const request = pickerRequest
   const next = await detectActiveTabPlatform()
-  if (!pickerOpen) return
-  const changed = detectedPlatform?.basePlatform !== next?.basePlatform ||
-    detectedPlatform?.preferredContentType !== next?.preferredContentType
-  detectedPlatform = next
-  const bases = new Set(pickerBasePlatforms().map(item => item.id))
-  if (!platformOverridden && next?.basePlatform && bases.has(next.basePlatform)) {
-    pickerPlatform = next.basePlatform
-    find('picker-platform').value = pickerPlatform
-  }
-  if (changed || !platformOverridden) renderPickerList()
+  if (!pickerOpen || viewer.open || picking || request !== pickerRequest || !next) return
+  const previous = [pickerPlatform, pickerKind]
+  syncPickerContext(next)
+  if (pickerPlatform !== previous[0] || pickerKind !== previous[1]) filterPicker()
 }
 
 async function openPicker({ resetOverride = false, forceFetch = true } = {}) {
   if (pendingAction || receiptSaving || titleSaving || copySaving || picking) return
-  if (resetOverride) platformOverridden = false
+  if (resetOverride) {
+    platformOverridden = kindOverridden = false
+    if (draft) {
+      pickerPlatform = draft.platform.id
+      pickerKind = draft.contentType || 'video'
+    }
+  }
   if (find('offline').hidden) setPickerOpen(true)
   else pickerOpen = true
   feedback('picker-error', '')
@@ -1245,19 +1508,10 @@ async function openPicker({ resetOverride = false, forceFetch = true } = {}) {
     }
   }
   if (req !== pickerRequest || !pickerOpen) return
-  detectedPlatform = await detectActiveTabPlatform()
+  const detected = await detectActiveTabPlatform()
   if (req !== pickerRequest || !pickerOpen) return
-  const bases = new Set(pickerBasePlatforms().map(item => item.id))
-  if (!platformOverridden) {
-    if (detectedPlatform?.basePlatform && bases.has(detectedPlatform.basePlatform)) {
-      pickerPlatform = detectedPlatform.basePlatform
-    } else if (draft?.platform?.id && bases.has(draft.platform.id)) {
-      pickerPlatform = draft.platform.id
-    } else {
-      pickerPlatform = 'all'
-    }
-  }
   syncPickerSelects()
+  syncPickerContext(detected)
   renderPickerList()
 }
 
@@ -1288,6 +1542,7 @@ async function pickWorkChannel(work, channel) {
       if (current === task) setPickerOpen(false)
       return
     }
+    if (hasPanelEdits({ switching: true }) && !window.confirm('切换作品或渠道会丢弃未保存的修改或平台结果，继续切换？')) return
     const isWrittenChannel = channel.contentType === 'image_set' || channel.contentType === 'article'
     const wantManual = isWrittenChannel && !channel.blocked && !channel.materialError && !channel.hasActiveTask
     let details
@@ -1302,6 +1557,11 @@ async function pickWorkChannel(work, channel) {
       }
     } else {
       details = await fetchDraft(origin, work.id, channel.id)
+    }
+    if (details.work?.id !== work.id || details.platform?.id !== channel.basePlatform ||
+        (details.contentType || 'video') !== (channel.contentType || 'video') ||
+        (details.channelId && details.channelId !== channel.id)) {
+      throw Error('作品、平台或类型已变化，请刷新作品列表。')
     }
     const uploadOrigin = safeOrigin(details.platform?.upload)
     const managerOrigin = details.platform?.id === 'zhihu' && details.contentType === 'article' ? 'https://www.zhihu.com' : uploadOrigin
@@ -1348,10 +1608,14 @@ find('toggle-picker').addEventListener('click', () => {
     void openPicker({ resetOverride: true })
   }
 })
-function hasPanelEdits() {
-  return draft && (titleChanged() || copyChanged() || tools.hasEdits ||
-    (!find('copy-source-bar').hidden && (copyBodyInput.value !== (draft.materials.body || '') ||
-      (!written(draft) && copyTopicsInput.value !== (draft.materials.topics || '')))))
+function hasPanelEdits({ switching = false } = {}) {
+  if (!draft) return false
+  if (titleChanged() || copyChanged()) return true
+  if (find('receipt').hidden) return false
+  // Reading back an unchanged booking does not create another receipt.
+  const sameBooking = switching && draft.channel.status === 'booked' && tools.detected?.status === 'booked' &&
+    draft.channel.scheduledAt && draft.channel.scheduledAt === tools.detected.scheduledAt
+  return sameBooking ? tools.receiptEdited : tools.hasEdits
 }
 
 async function refreshPanel() {
@@ -1407,36 +1671,59 @@ async function refreshPanel() {
   }
 }
 find('panel-refresh').addEventListener('click', refreshPanel)
+function filterPicker() {
+  closedGroups.clear()
+  expandedWorks.clear()
+  renderPickerList()
+  window.scrollTo(0, 0)
+}
+
+function toggleSearch(show) {
+  const search = find('picker-search')
+  find('find-work').setAttribute('aria-expanded', String(show))
+  find('search-bar').hidden = !show
+  if (show) return search.focus()
+  pickerQuery = search.value = ''
+  filterPicker()
+  find('find-work').focus()
+}
+
+find('find-work').onclick = () => toggleSearch(find('search-bar').hidden)
 find('picker-search').addEventListener('input', event => {
   pickerQuery = event.target.value
-  renderPickerList()
+  filterPicker()
 })
 find('picker-platform').addEventListener('change', event => {
   pickerPlatform = event.target.value
   platformOverridden = true
-  renderPickerList()
+  filterPicker()
 })
 find('picker-series').addEventListener('change', event => {
   pickerSeries = event.target.value
-  renderPickerList()
+  filterPicker()
 })
-find('picker-scope-pending').addEventListener('click', () => {
-  pickerScope = 'pending'
-  renderPickerList()
-})
-find('picker-scope-all').addEventListener('click', () => {
-  pickerScope = 'all'
-  renderPickerList()
-})
-document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && pickerOpen && draft && !picking) {
-    if (document.activeElement === find('picker-search') && find('picker-search').value) return
-    setPickerOpen(false)
+for (const button of find('picker-kinds').children) {
+  button.onclick = () => {
+    kindOverridden = true
+    pickerKind = button.dataset.kind
+    filterPicker()
   }
+}
+for (const scope of ['all', 'pending']) {
+  find('picker-scope-' + scope).onclick = () => {
+    pickerScope = scope
+    filterPicker()
+  }
+}
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || !pickerOpen || picking || viewer.open || demo.open || event.isComposing) return
+  if (document.activeElement === find('picker-search')) {
+    event.preventDefault()
+    toggleSearch(false)
+  } else if (draft) setPickerOpen(false)
 })
 
 find('open-page').addEventListener('click', switchToTargetTab)
-find('open-page-fallback').addEventListener('click', switchToTargetTab)
 for (const [id, name] of [['inspector-tab-copy', 'copy'], ['inspector-tab-assets', 'assets']]) {
   find(id).addEventListener('click', () => setInspectorTab(name))
   find(id).addEventListener('keydown', event => {
@@ -1617,10 +1904,16 @@ receipt.addEventListener('submit', async event => {
     if (task !== current) return
     if (manual) {
       draft = { ...draft, blocked:'该渠道已有提交记录。' }
-      find('copy-source-bar').hidden = find('title-editor').hidden = find('receipt').hidden = find('auto-box').hidden = find('auto-details').hidden = find('open-page').hidden = true
+      find('copy-source-bar').hidden = find('title-editor').hidden = find('receipt').hidden = find('auto-box').hidden = find('auto-details').hidden = true
+      clearClipboardFeedback()
+      feedback('copy-feedback', '')
       find('status').textContent = ({ booked:'已预约', queued:'待审核', published:'已发布' })[result.status] + '（手动登记）'
-      find('status').dataset.tone = channelTone({ status: result.status, blocked: true })
-      find('copy-fields').replaceChildren(...materialRows())
+      find('status').dataset.tone = channelTone(result.status)
+      find('work-time').textContent = channelTime({
+        status:result.status, scheduledAt:result.scheduledAt || binding.scheduledAt,
+        publishedAt:result.publishedAt || result.submittedAt || fields.submittedAt,
+      })
+      renderCopyPreview()
       feedback('feedback','')
       return
     }

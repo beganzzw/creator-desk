@@ -17,7 +17,8 @@ export function accountEnvironments(profiles, bindings, platform, account) {
   const available = profiles.filter(p => !p.archived && !occupied.has(p.id))
   const usage = new Map(available.map(p => [p.id, bindings.filter(b => b.profileId === p.id && b.platform !== platform)]))
   const sameName = available.filter(p => usage.get(p.id).some(b => b.account === account))
-  const dedicated = available.filter(p => p.name === `洞察 ${platform} ${account}`.slice(0, 60).trim())
+  const dedicatedNames = new Set([`风筝 ${platform} ${account}`, `洞察 ${platform} ${account}`].map(n => n.slice(0, 60).trim()))
+  const dedicated = available.filter(p => dedicatedNames.has(p.name))
   const count = p => usage.get(p.id).length
   const shared = available.filter(count).sort((a,b) => count(b) - count(a) || Number(b.isDefault) - Number(a.isDefault))
   const matches = sameName.length ? sameName : dedicated

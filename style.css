@@ -51,6 +51,8 @@ button, input, select, textarea { font: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: wait; opacity: .58; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* The main landmark receives route and skip-link focus, including during loading. */
+main#main:focus { outline: none; }
 [hidden] { display: none !important; }
 h1, h2, h3, h4, p { margin: 0; }
 svg { display: block; }
@@ -115,14 +117,10 @@ svg { display: block; }
 .brand-mark {
   width: 30px;
   height: 30px;
-  border-radius: 9px;
-  background: var(--t1);
-  color: #fff;
   display: inline-grid;
   place-items: center;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, .14);
 }
-.brand-mark svg { width: 17px; height: 17px; }
+.brand-mark svg { width: 28px; height: 28px; }
 .brand-name {
   font-size: 19px;
   font-weight: 700;
@@ -257,7 +255,7 @@ svg { display: block; }
 }
 
 /* 按钮：共享基础样式见 ui/form-controls.css */
-/* 洞察页与弹窗共用的次级操作。保留导航、排名标题和翻页图标的独立样式。 */
+/* 风筝页与弹窗共用的次级操作。保留导航、排名标题和翻页图标的独立样式。 */
 :root {
   --action-fill: rgba(118,118,128,.105);
   --action-hover: rgba(118,118,128,.18);

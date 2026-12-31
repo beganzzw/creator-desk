@@ -168,8 +168,7 @@ export async function runInspectUpload(params, runtime = globalThis) {
     if (task?.handedOff) return unavailable('任务已记录页面交还，未接管或查看页面。')
     if (!task) return unavailable('无法确认任务授权、账号绑定或原上传页登记。')
     const { spaceId, profileId, label } = task
-    const prefix = `洞察发布 ${id}`
-    const namePattern = new RegExp(`^${prefix}(?: [a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})?$`)
+    const namePattern = new RegExp(`^(?:风筝|洞察)发布 ${id}(?: [a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})?$`)
     let name
     async function checkSpace() {
       const matches = (await runtime.listTaskSpaces()).filter(s => s?.id === spaceId)

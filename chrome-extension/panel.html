@@ -3,31 +3,30 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>洞察发布助手</title>
+  <title>风筝发布助手</title>
   <link rel="stylesheet" href="panel.css">
   <script type="module" src="panel.js"></script>
 </head>
 <body>
-  <header class="header">
-    <div class="brand">
-      <svg class="brand-mark" viewBox="0 0 18 18" aria-hidden="true">
-        <rect width="18" height="18" rx="5" fill="#1d1d1f"/>
-        <rect x="4.5" y="9.5" width="2" height="4.5" rx="1" fill="#fff"/>
-        <rect x="8" y="6.5" width="2" height="7.5" rx="1" fill="#fff"/>
-        <rect x="11.5" y="4" width="2" height="10" rx="1" fill="#fff"/>
-      </svg>
-      <strong>洞察发布助手</strong>
+  <nav id="panel-nav" aria-label="页面导航" hidden>
+    <div class="page-context">
+      <h1 id="picker-title">选择作品</h1>
+      <button id="toggle-picker" class="back-link" type="button" aria-expanded="false" aria-controls="picker" hidden>切换作品</button>
     </div>
-    <div class="header-actions">
-      <button id="panel-refresh" type="button" aria-label="刷新发布助手" aria-busy="false" disabled>
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" aria-hidden="true">
+    <button id="open-page" type="button" hidden>切回发布页</button>
+    <div class="page-tools">
+      <button id="panel-refresh" class="desk-icon" type="button" aria-label="刷新发布助手" aria-busy="false" disabled>
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" aria-hidden="true">
           <path d="M20.5 10A8.7 8.7 0 0 0 5 6.5L3 9m0-5v5h5 M3.5 14A8.7 8.7 0 0 0 19 17.5l2-2.5m0 5v-5h-5"/>
         </svg>
       </button>
-      <button id="toggle-picker" type="button" aria-expanded="false" aria-controls="picker">切换作品</button>
-      <a id="desk-link" href="http://127.0.0.1:8789/#distribution" target="_blank" rel="noopener noreferrer">返回工作台</a>
+      <a id="desk-link" aria-label="返回工作台" href="http://127.0.0.1:8789/#distribution" target="_blank" rel="noopener noreferrer">
+        工作台<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6 18 18 6M6 6h12v12"/>
+        </svg>
+      </a>
     </div>
-  </header>
+  </nav>
   <main>
     <p id="refresh-error" role="status" hidden></p>
     <p id="empty" role="status" hidden></p>
@@ -35,7 +34,7 @@
       <img src="icons/icon-128.png" alt="" width="68" height="68">
       <h1 id="connection-title">尚未连接本地工作台</h1>
       <p id="connection-status" role="status">Creator Desk · 127.0.0.1:8789</p>
-      <div class="connection-actions">
+      <div class="connection-actions" role="group" aria-label="工作台连接">
         <button type="button" class="primary" id="reconnect">重新连接</button>
         <details id="install-desk">
           <summary>安装工作台</summary>
@@ -47,22 +46,22 @@
             <a href="https://www.npmjs.com/package/creator-desk" target="_blank" rel="noopener noreferrer">查看 npm 软件包</a>
           </div>
         </details>
-        <button type="button" class="btn-ghost" id="try-demo">体验演示</button>
       </div>
+      <button type="button" class="btn-ghost" id="try-demo">体验演示</button>
     </section>
 
     <dialog id="demo" aria-labelledby="demo-heading">
-      <div class="demo-top">
+      <nav class="demo-top" aria-label="演示导航">
         <strong id="demo-heading">本地演示</strong>
+        <button id="demo-back" class="back-link" type="button" hidden>切换作品</button>
         <button type="button" id="demo-exit" autofocus>退出演示</button>
-      </div>
+      </nav>
       <p class="demo-state">示例数据 · 不上传、不发布</p>
       <div id="demo-choices">
         <h2>选择作品</h2>
         <div id="demo-list"></div>
       </div>
       <section id="demo-work" hidden>
-        <button id="demo-back" type="button">切换作品</button>
         <div id="demo-art" aria-hidden="true"></div>
         <div id="demo-platforms" role="group" aria-label="演示平台"></div>
         <div class="surface-card demo-copy">
@@ -80,47 +79,51 @@
         <div class="surface-card" id="demo-receipt" role="status" hidden>
           <h2>模拟回执</h2><strong id="demo-post"></strong>
           <p id="demo-detail"></p>
-          <button type="button" id="demo-again">重新体验</button>
         </div>
       </section>
     </dialog>
 
-    <section id="picker" class="surface-card picker" aria-label="选择作品" hidden>
-      <div class="picker-head">
-        <h2>选择作品</h2>
-        <span id="picker-detected" class="picker-chip" hidden></span>
-      </div>
-      <div class="picker-filters">
-        <label class="picker-search">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.8" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.7 10.7 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-          <input id="picker-search" type="search" aria-label="搜索作品" autocomplete="off">
-        </label>
-        <div class="picker-selects">
-          <select id="picker-platform" aria-label="按平台筛选"></select>
-          <select id="picker-series" aria-label="按系列筛选"></select>
+    <section id="picker" aria-label="选择作品" hidden>
+      <div class="surface-card picker-filters">
+        <div class="picker-sources">
+          <label><span>平台</span><select id="picker-platform"></select><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></label>
+          <label><span>系列</span><select id="picker-series"></select><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></label>
         </div>
-        <div class="picker-scope-row">
-          <div class="picker-scope" role="group" aria-label="状态筛选">
-            <button id="picker-scope-pending" type="button" class="picker-pill" aria-pressed="true">待发布</button>
-            <button id="picker-scope-all" type="button" class="picker-pill" aria-pressed="false">全部</button>
+        <div class="picker-type">
+          <span id="kind-caption">类型</span>
+          <div id="picker-kinds" class="picker-scope" role="group" aria-labelledby="kind-caption">
+            <button type="button" data-kind="image_set" class="picker-pill">图文</button>
+            <button type="button" data-kind="video" class="picker-pill">视频</button>
+            <button type="button" data-kind="article" class="picker-pill">文章</button>
           </div>
-          <span id="picker-count" class="picker-count"></span>
         </div>
       </div>
+      <div class="works-toolbar">
+        <h2 id="works-caption">作品 <span id="picker-count" aria-live="polite"></span></h2>
+        <div class="picker-scope" role="group" aria-label="发布状态">
+          <button id="picker-scope-all" type="button" class="picker-pill" aria-pressed="true">全部</button>
+          <button id="picker-scope-pending" type="button" class="picker-pill" aria-pressed="false">待发布</button>
+        </div>
+        <button id="find-work" type="button" class="desk-icon" aria-label="搜索作品" aria-expanded="false" aria-controls="search-bar"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6"/></svg></button>
+      </div>
+      <label id="search-bar" hidden><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6"/></svg>
+        <input id="picker-search" type="search" aria-label="按作品标题或期号搜索" autocomplete="off">
+      </label>
       <p id="picker-error" role="status" class="error" hidden></p>
-      <div id="picker-list" class="picker-list"></div>
+      <div id="picker-list" role="region" aria-labelledby="works-caption"></div>
     </section>
 
     <div id="draft" hidden>
       <section class="surface-card hero-card">
         <header class="work">
-          <div class="work-head">
-            <div class="work-tags">
-              <span id="platform"></span>
-              <span id="status"></span>
-            </div>
-            <button id="open-page" class="btn-utility" type="button" hidden>切回发布页</button>
+          <div id="work-cover" hidden></div>
+          <div class="work-tags">
+            <span id="platform"></span>
+            <span id="work-kind"></span>
+            <span id="status"></span>
+            <time id="work-time"></time>
           </div>
+          <p id="work-series"></p>
           <h1 id="title"></h1>
           <div class="work-meta">
             <p id="account"></p>
@@ -144,10 +147,6 @@
             <button id="schedule-only" type="button" hidden>仅设置定时</button>
             <button id="cancel-auto" type="button" hidden>停止</button>
           </div>
-        </div>
-
-        <div class="actions fallback-actions" id="fallback-actions" hidden>
-          <button id="open-page-fallback" type="button">切回发布页</button>
         </div>
 
         <p id="feedback" role="status" aria-live="polite" hidden></p>
@@ -209,10 +208,7 @@
             <label>平台作品 ID<input name="reportedWorkId" maxlength="128" autocomplete="off"></label>
             <input type="hidden" name="account">
             <div id="receipt-account-root"></div>
-            <div class="actions">
-              <button id="add-receipt-account" type="button" class="btn btn-pill btn-sm">新增账号</button>
-              <button type="submit" class="btn btn-primary">保存回执</button>
-            </div>
+            <button type="submit" class="btn btn-primary">保存回执</button>
             <p id="receipt-feedback" role="status" aria-live="polite" hidden></p>
           </form>
         </details>
@@ -226,20 +222,27 @@
           </div>
         </div>
 
+        <template id="copy-icon">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path class="sheets" d="M10 8h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2ZM15.5 5V4a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9.5a2 2 0 0 0 2 2h.5"/>
+            <path class="tick" d="m4.5 12.5 5 5 10-11"/>
+          </svg>
+        </template>
+        <span id="clipboard-status" class="desk-sr" aria-live="polite"></span>
+        <p id="clipboard-error" role="status" hidden></p>
+
         <div id="inspector-panel-copy" role="tabpanel" aria-labelledby="inspector-tab-copy">
           <div id="title-editor" class="content-block" hidden>
             <div class="field-head">
               <label for="publish-title" class="field-label">发布标题</label>
-              <div class="field-meta">
-                <span id="title-count" aria-live="polite"></span>
-                <button id="copy-title" type="button" class="btn-inline-copy">复制标题</button>
-              </div>
+              <span id="title-count" aria-live="polite"></span>
             </div>
             <div class="title-row">
               <input id="publish-title" aria-describedby="title-count" autocomplete="off">
-              <button id="save-title" class="btn-save" type="button">保存标题</button>
+              <button id="copy-title" type="button" class="desk-icon" aria-label="复制标题"></button>
             </div>
             <div class="title-sub-actions">
+              <button id="save-title" class="primary" type="button" hidden>保存标题</button>
               <button id="reset-title" type="button" class="btn-ghost">恢复原题</button>
               <button id="cancel-title" type="button" class="btn-ghost" hidden>取消</button>
             </div>
@@ -253,8 +256,20 @@
             </div>
             <div class="copy-source-controls">
               <select id="copy-source" aria-label="文案来源"></select>
-              <button id="edit-copy" type="button">编辑正文</button>
               <button id="reset-copy" type="button" class="btn-ghost" hidden>恢复原稿</button>
+            </div>
+          </div>
+
+          <div id="copy-preview-block" class="content-block copy-preview-block">
+            <div class="field-head">
+              <span class="field-label">发布文案</span>
+              <button id="edit-copy" class="desk-icon" type="button" aria-label="编辑正文" aria-expanded="false" aria-controls="copy-editor" hidden>
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path class="pencil" d="M15 5l4 4M4 20l5-1L21 7l-4-4L5 15z"/>
+                  <path class="collapse" d="m6 15 6-6 6 6"/>
+                </svg>
+                <span hidden>继续编辑</span>
+              </button>
             </div>
             <div id="copy-editor" hidden>
               <label>正文<textarea id="publish-body" rows="5"></textarea></label>
@@ -265,10 +280,6 @@
               </div>
             </div>
             <p id="copy-feedback" role="status" hidden></p>
-          </div>
-
-          <div id="copy-preview-block" class="content-block copy-preview-block">
-            <div class="field-head"><span class="field-label">发布文案</span></div>
             <div id="copy-fields"></div>
           </div>
         </div>
@@ -279,5 +290,30 @@
       </section>
     </div>
   </main>
+  <template id="picker-marks">
+    <svg aria-hidden="true" viewBox="0 0 20 20" data-mark="ready"><circle cx="10" cy="10" r="8" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+    <svg aria-hidden="true" viewBox="0 0 20 20" data-mark="clock"><circle cx="10" cy="10" r="9.3" fill="currentColor"/><path d="M10 4.7v5.5l3.5 2.2" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <svg aria-hidden="true" viewBox="0 0 20 20" data-mark="done"><circle cx="10" cy="10" r="9.3" fill="currentColor"/><path d="m5.7 10.1 2.9 2.9 5.8-6.1" stroke="white" stroke-width="2" fill="none" stroke-linejoin="round" stroke-linecap="round"/></svg>
+    <svg aria-hidden="true" viewBox="0 0 20 20" data-mark="pending"><circle cx="10" cy="10" r="9.3" fill="currentColor"/><path d="M6 10h8" stroke="white" stroke-width="2" stroke-linecap="round"/></svg>
+    <svg aria-hidden="true" viewBox="0 0 20 20" data-mark="error"><circle cx="10" cy="10" r="9.3" fill="currentColor"/><path d="M10 5.3v5.6m0 3.2v.2" stroke="white" stroke-width="2" stroke-linecap="round"/></svg>
+    <svg aria-hidden="true" viewBox="0 0 20 20" data-mark="arrow"><path d="m7.7 4.1 5.8 5.9-5.8 5.9" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/></svg>
+  </template>
+  <dialog id="image-viewer" aria-label="图片预览">
+    <header>
+      <span id="image-title"></span>
+      <button type="button" class="desk-icon" id="image-close" aria-label="关闭图片预览" autofocus><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    </header>
+    <div id="image-stage"><span id="image-loading" role="status"></span></div>
+    <div class="image-controls">
+      <button type="button" class="desk-icon" id="image-previous" aria-label="上一张"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 5-7 7 7 7"/></svg></button>
+      <span aria-live="polite" id="image-position"></span>
+      <button type="button" class="desk-icon" id="image-next" aria-label="下一张"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 7 7-7 7"/></svg></button>
+      <div id="image-zoom" role="group" aria-label="缩放">
+        <button type="button" class="desk-icon" id="image-smaller" aria-label="缩小图片"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg></button>
+        <button type="button" id="image-reset" aria-label="适应窗口">100%</button>
+        <button type="button" class="desk-icon" id="image-larger" aria-label="放大图片"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5v14"/></svg></button>
+      </div>
+    </div>
+  </dialog>
 </body>
 </html>

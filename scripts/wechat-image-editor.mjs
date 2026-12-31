@@ -87,7 +87,8 @@ async function currentTask(taskId, page) {
     page.spaceId === r.taskSpaceId && page.label === r.pageLabel, '须先 checkpoint-page 并沿用原空间原标签')
   const space = (await globalThis.listTaskSpaces()).find(s => s.id === page.spaceId)
   check(space?.ownership === 'agent' && space.profileId === binding.profileId &&
-    (space.name === `洞察发布 ${taskId}` || space.name?.startsWith(`洞察发布 ${taskId} `)), '原空间归属、控制权或登录环境不符')
+    (space.name === `风筝发布 ${taskId}` || space.name?.startsWith(`风筝发布 ${taskId} `) ||
+     space.name === `洞察发布 ${taskId}` || space.name?.startsWith(`洞察发布 ${taskId} `)), '原空间归属、控制权或登录环境不符')
   check(Array.isArray(d.images) && d.images.length > 0 && d.images.length <= 20 && set?.images?.length === d.images.length &&
     typeof set.title === 'string' && set.title.trim() && set.title.length <= 20 && !/[\r\n]/.test(set.title) &&
     typeof set.body === 'string' && set.body.trim() && set.body.length <= 1000 &&

@@ -4,7 +4,7 @@ import hashlib,json,re,zipfile
 root=Path(__file__).resolve().parents[1]
 manifest=json.loads((root/'chrome-extension/manifest.json').read_bytes())
 manifest.pop('key')
-manifest['description']='从本机洞察工作台选择作品，在侧栏准备视频、图文和文章，核对发布结果。最终由你在平台确认提交。'
+manifest['description']='从本机风筝工作台选择作品，在侧栏准备视频、图文和文章，核对发布结果。最终由你在平台确认提交。'
 files=[f.removeprefix('chrome-extension/') for f in json.loads((root/'package.json').read_bytes())['files'] if f.startswith('chrome-extension/') and not f.endswith('.jsx')]
 assert manifest['manifest_version']==3 and 'update_url' not in manifest
 assert not {'<all_urls>','*://*/*'}.intersection(manifest['host_permissions']+manifest['optional_host_permissions'])

@@ -15,7 +15,8 @@ if (!spaceId && !receiptTask && !(preparationTask && preparationAttempt && profi
 
 const isReceiptSpace = (name) => Boolean(receiptTask && typeof name === 'string' && name.includes(receiptTask) && /(?:receipt|回执)/i.test(name))
 const isPreparationSpace = name => Boolean(preparationTask && preparationAttempt && profileId && typeof name === 'string' &&
-  (name.startsWith(`洞察发布 ${preparationTask} `) || name.startsWith(`洞察账号核验 ${preparationTask} `)) && name.split(' ').includes(preparationAttempt))
+  (name.startsWith(`风筝发布 ${preparationTask} `) || name.startsWith(`风筝账号核验 ${preparationTask} `) ||
+   name.startsWith(`洞察发布 ${preparationTask} `) || name.startsWith(`洞察账号核验 ${preparationTask} `)) && name.split(' ').includes(preparationAttempt))
 
 const spaces = await listTaskSpaces()
 const closed = []

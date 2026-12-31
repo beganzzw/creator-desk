@@ -346,7 +346,7 @@ if (assigned && (!phaseCommands.includes(command) || rest[0] !== assigned)) {
   })
   console.log(JSON.stringify(data.task, null, 2))
 } else {
-  console.log(`洞察 Agent 队列 CLI (${base})
+  console.log(`风筝 Agent 队列 CLI (${base})
 用法:
   list [--active] [--status <st>] [--json]
   show <taskId>

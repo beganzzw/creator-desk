@@ -43,6 +43,8 @@ with sync_playwright() as pw:
     page.on('pageerror', lambda error: errors.append(str(error)))
     def route(request):
         url = urlsplit(request.request.url)
+        if url.hostname == 'panel.invalid' and url.path == '/icons/icon-128.png':
+            return request.fulfill(path=ext / 'icons/icon-128.png', content_type='image/png')
         file = ext / Path(url.path).name
         if url.hostname == 'panel.invalid' and file.is_file():
             return request.fulfill(path=file, content_type={'.html':'text/html;charset=utf-8','.js':'text/javascript','.mjs':'text/javascript','.css':'text/css'}[file.suffix])

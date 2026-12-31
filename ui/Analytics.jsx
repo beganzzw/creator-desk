@@ -11,12 +11,12 @@ import { ArchiveWorks } from './Views'
 
 const views = [['overview', '运营概况'], ['performance', '作品表现'], ['compare', '作品对比'], ['fans', '粉丝分析']]
 
-function Operations() {
+function Operations({ sync }) {
   const { catalog } = useDesk()
   const today = useAudienceDay()
   return <div className="analytics-overview">
     <AudienceCards catalog={catalog} today={today} showCollection={false} />
-    <OverviewMetrics catalog={catalog} today={today} />
+    <OverviewMetrics catalog={catalog} today={today} sync={sync.state} />
   </div>
 }
 
@@ -42,7 +42,7 @@ export function Analytics({ filter = {}, setFilter, request, refresh }) {
       {views.map(([id, label]) => <Action key={id} className={`filter-pill${view === id ? ' on' : ''}`}
         aria-pressed={view === id} onClick={() => setFilter({ ...filter, view: id })}>{label}</Action>)}
     </div>
-    {view === 'overview' && <Operations />}
+    {view === 'overview' && <Operations sync={sync} />}
     {view === 'fans' && <FanAnalytics initialPlatform={filter.fanPlatform} initialAccount={filter.fanAccount}
       initialPeriod={filter.fanPeriod} initialDate={filter.fanDate} />}
     {view === 'performance' && <Review filter={filter} setFilter={setFilter} />}

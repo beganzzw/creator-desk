@@ -130,7 +130,7 @@ def verify(pw, platform, name, domain, upload, manager, work_id, html, *, test_u
             p.write_text(p.read_text('utf8').replace(domain,'editor.invalid').replace(':8789',f':{server.server_port}'),'utf8')
         p = ext/'manifest.json'
         manifest = json.loads(p.read_bytes())
-        assert manifest['version'] == '1.5.26'
+        assert manifest['version'] == '1.5.30'
         manifest['host_permissions'].extend([origin+'/*','https://column.invalid/*'])
         manifest['optional_host_permissions'] = []
         p.write_text(json.dumps(manifest),'utf8')
@@ -228,6 +228,7 @@ def verify(pw, platform, name, domain, upload, manager, work_id, html, *, test_u
                 assert not posts
                 panel.locator('#receipt-form button[type=submit]').click()
                 expect(panel.locator('#status')).to_contain_text('已发布')
+                expect(panel.locator('#work-time')).to_have_text('01/02 18:00')
                 assert len(posts)==1 and posts[0][0]=='/api/publish-manual'
                 result=posts[0][1]
                 assert result['status']=='published' and result['platform']=='wechat__article' and result['contentType']=='article' and result['reportedWorkId']=='123:1' and result['submittedAt']=='2025-01-02T18:00'
@@ -411,7 +412,8 @@ def verify_copy_editor(pw):
             panel.locator('#copy-source').select_option('bilibili')
             expect(panel.locator('#copy-source-badge')).to_have_text('复用自 · B站文案')
             expect(panel.locator('#copy-fields')).to_contain_text('B站原正文')
-            panel.locator('#edit-copy').click()
+            panel.set_viewport_size({'width': 320, 'height': 600})
+            panel.get_by_role('button', name='编辑正文', exact=True).click()
             expect(panel.locator('#copy-editor')).to_be_visible()
             panel.locator('#publish-body').fill('小红书微调正文')
             panel.locator('#publish-topics').fill('#小红书改标签')
@@ -421,6 +423,8 @@ def verify_copy_editor(pw):
             expect(panel.locator('#copy-source-badge')).to_contain_text('已微调')
             expect(panel.locator('#copy-fields')).to_contain_text('小红书微调正文')
             expect(panel.locator('#auto-fill-all')).to_be_enabled()
+            expect(panel.get_by_role('button', name='恢复原稿')).to_be_visible()
+            assert panel.evaluate("document.documentElement.scrollWidth <= innerWidth")
             panel.locator('#reset-copy').click()
             expect(panel.locator('#copy-source-badge')).to_have_text('复用自 · 抖音文案')
             assert len(posts) == 3, posts

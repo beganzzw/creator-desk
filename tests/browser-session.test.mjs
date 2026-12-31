@@ -306,7 +306,7 @@ test('new prepare retains the verified execution space and uses the exact task n
   const f = fixture()
   const result = await main(input({ action: 'prepare', taskId: 'task-123' }), f.runtime)
   assert.deepEqual(result, { status: 'ok', profileId, taskSpaceId: 100, pageLabel: 'p1', identity })
-  assert.deepEqual(events(f, 'taskSpace'), [['taskSpace', '洞察发布 task-123', { profileId }]])
+  assert.deepEqual(events(f, 'taskSpace'), [['taskSpace', '风筝发布 task-123', { profileId }]])
   assert.equal(events(f, 'finish').length, 0)
   assert.equal(f.metadata.has(100), true)
   assert.deepEqual(f.pages[0].calls.filter(row => row[0] === 'goto').map(row => row[1]), [accountEntries.douyin])
@@ -373,7 +373,7 @@ test('prepare resume rejects a missing original page and never starts another ex
 })
 
 test('a reused execution name without its explicit space ID is rejected', async () => {
-  const f = fixture({ original: { id: 7, profileId, name: '洞察发布 task-123' } })
+  const f = fixture({ original: { id: 7, profileId, name: '风筝发布 task-123' } })
   assert.equal((await main(input({ action: 'prepare', taskId: 'task-123' }), f.runtime)).reason, 'task_space_required')
   assert.equal(events(f, 'taskSpace').length, 0)
 })
@@ -450,7 +450,7 @@ test('a missing YouTube space is recovered by verified channel and native video 
   const result = await main(youtubeInput(), f.runtime)
   assert.deepEqual(result, { status: 'ok', profileId, taskSpaceId: 100, pageLabel: 'p1', identity: youtubeIdentity, recoveredVideoId: knownVideoId })
   assert.deepEqual(events(f, 'taskSpace')[0][2], { profileId })
-  assert.match(events(f, 'taskSpace')[0][1], /^洞察发布 task-yt123 恢复 AbCde123_-x /)
+  assert.match(events(f, 'taskSpace')[0][1], /^风筝发布 task-yt123 恢复 AbCde123_-x /)
   assert.deepEqual(f.pages[0].calls.map(row => row.slice(0, 2)), [
     ['goto', accountEntries.youtube], ['evaluate', 'identityView'],
     ['goto', editorUrl(knownVideoId)], ['evaluate', 'youtubeVideoView'],
@@ -460,7 +460,7 @@ test('a missing YouTube space is recovered by verified channel and native video 
 })
 
 test('a missing original page recovers into another execution space while preserving the original space', async () => {
-  const f = fixture({ platform: 'youtube', page: youtubePageOptions(), original: { id: 7, profileId, name: '洞察发布 task-yt123' }, originalLabels: [] })
+  const f = fixture({ platform: 'youtube', page: youtubePageOptions(), original: { id: 7, profileId, name: '风筝发布 task-yt123' }, originalLabels: [] })
   const result = await main(youtubeInput(), f.runtime)
   assert.equal(result.status, 'ok')
   assert.equal(result.taskSpaceId, 100)
@@ -520,7 +520,7 @@ test('a missing page in a user-controlled space cannot trigger replacement recov
 })
 
 test('occupied execution names cannot be bypassed by choosing a recovery name', async () => {
-  for (const name of ['洞察发布 task-yt123', `洞察发布 task-yt123 恢复 ${knownVideoId} 11111111-1111-1111-1111-111111111111`]) {
+  for (const name of ['风筝发布 task-yt123', `风筝发布 task-yt123 恢复 ${knownVideoId} 11111111-1111-1111-1111-111111111111`, '洞察发布 task-yt123']) {
     const f = fixture({ platform: 'youtube', page: youtubePageOptions(), original: { id: 9, profileId, name } })
     assert.equal((await main(youtubeInput(), f.runtime)).reason, 'task_space_required')
     assert.equal(events(f, 'taskSpace').length, 0)
@@ -612,7 +612,7 @@ test('known-video continuation requires an explicit Boolean flag with a video ID
 test('a recovery-looking space name never grants navigation without the explicit continuation flag', async () => {
   for (const recoverKnownVideo of [undefined, false]) {
     const f = fixture({ platform: 'youtube', page: youtubePageOptions(), original: { id: 7, profileId,
-      name: `洞察发布 task-yt123 恢复 ${knownVideoId} 11111111-1111-1111-1111-111111111111` } })
+      name: `风筝发布 task-yt123 恢复 ${knownVideoId} 11111111-1111-1111-1111-111111111111` } })
     const result = await main(youtubeInput({ recoverKnownVideo }), f.runtime)
     assert.deepEqual(result, { status: 'ok', profileId, taskSpaceId: 7, pageLabel: 'p1', identity: youtubeIdentity })
     assert.deepEqual(f.pages[0].calls, [])
@@ -643,16 +643,16 @@ test('optional attempt UUIDs scope execution and inspection names without appear
   const execution = fixture()
   const prepared = await main(input({ action: 'prepare', taskId: 'task-123', attemptId }), execution.runtime)
   assert.equal(prepared.status, 'ok')
-  assert.equal(events(execution, 'taskSpace')[0][1], `洞察发布 task-123 ${attemptId}`)
+  assert.equal(events(execution, 'taskSpace')[0][1], `风筝发布 task-123 ${attemptId}`)
   assert.equal('attemptId' in prepared, false)
   const inspection = fixture()
   const inspected = await main(input({ taskId: 'task-123', attemptId }), inspection.runtime)
   assert.equal(inspected.status, 'ok')
-  assert.equal(events(inspection, 'taskSpace')[0][1], `洞察账号核验 task-123 ${attemptId}`)
+  assert.equal(events(inspection, 'taskSpace')[0][1], `风筝账号核验 task-123 ${attemptId}`)
   assert.equal('attemptId' in inspected, false)
   const noTask = fixture()
   assert.equal((await main(input({ attemptId }), noTask.runtime)).status, 'ok')
-  assert.match(events(noTask, 'taskSpace')[0][1], /^洞察账号核验 douyin /)
+  assert.match(events(noTask, 'taskSpace')[0][1], /^风筝账号核验 douyin /)
 })
 
 test('login continuation checks under the new attempt while preserving the previous attempt recovery space', async () => {
@@ -662,14 +662,14 @@ test('login continuation checks under the new attempt while preserving the previ
   assert.equal(waiting.status, 'awaiting_login')
   assert.equal(waiting.requestedVideoId, knownVideoId)
   const originalName = f.metadata.get(waiting.taskSpaceId).name
-  assert.ok(originalName.startsWith(`洞察发布 task-yt123 ${firstAttempt} 恢复 ${knownVideoId} `))
+  assert.ok(originalName.startsWith(`风筝发布 task-yt123 ${firstAttempt} 恢复 ${knownVideoId} `))
   options.login = false
   const recovered = await main(youtubeInput({ taskSpaceId: waiting.taskSpaceId, pageLabel: waiting.pageLabel,
     recoverKnownVideo: true, attemptId: nextAttempt }), f.runtime)
   assert.equal(recovered.recoveredVideoId, knownVideoId)
   assert.equal(recovered.taskSpaceId, waiting.taskSpaceId)
   assert.equal(f.metadata.get(waiting.taskSpaceId).name, originalName)
-  assert.equal(events(f, 'taskSpace').find(row => row[1] === `洞察账号核验 task-yt123 ${nextAttempt}`)?.length > 0, true)
+  assert.equal(events(f, 'taskSpace').find(row => row[1] === `风筝账号核验 task-yt123 ${nextAttempt}`)?.length > 0, true)
   assert.deepEqual(events(f, 'finish').map(row => row[1]), [101])
   assert.equal('attemptId' in recovered, false)
 })

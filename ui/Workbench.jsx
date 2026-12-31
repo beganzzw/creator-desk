@@ -491,11 +491,15 @@ export default function Workbench() {
             <div className="top-left">
               <a className="brand" href="#overview">
                 <span className="brand-mark" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
-                    <path d="M4 19V9 M10 19V5 M16 19v-7 M21 19v-4" />
+                  <svg viewBox="0 0 64 64" fill="none">
+                    <path d="M23.2 44.8 C20.4 50.6, 17.6 52.8, 11.2 57.6" stroke="#ff643d" strokeWidth="4.2" strokeLinecap="round" />
+                    <path d="M46.5 5.5 L23.2 11.8 L38.1 20.3 Z" fill="#ff8a4c" />
+                    <path d="M23.2 11.8 L22.6 45.6 L38.1 20.3 Z" fill="#ff5d38" />
+                    <path d="M46.5 5.5 L52.8 28.8 L38.1 20.3 Z" fill="#f23c2c" />
+                    <path d="M52.8 28.8 L22.6 45.6 L38.1 20.3 Z" fill="#c9211d" />
                   </svg>
                 </span>
-                <span className="brand-name">洞察</span>
+                <span className="brand-name">风筝</span>
               </a>
             </div>
             <nav className="nav-pills" aria-label="工作台导航">

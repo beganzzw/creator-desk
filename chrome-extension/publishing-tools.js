@@ -385,5 +385,13 @@ export function publishingTools({ context, feedback, setStep, updateReceipt, ado
     }
     preferences()
   }
-  return { supplement, preferences, reset, accountChanged, rememberEditor, get matchPending() { return !!matchValue() && evidence?.matchedTitle !== matchValue() }, get evidence() { return evidence }, get detected() { return detected }, get hasEdits() { return dirty || !!detected }, get readingResult() { return readingExplicit } }
+  return {
+    supplement, preferences, reset, accountChanged, rememberEditor,
+    get matchPending() { return !!matchValue() && evidence?.matchedTitle !== matchValue() },
+    get evidence() { return evidence },
+    get detected() { return detected },
+    get receiptEdited() { return dirty },
+    get hasEdits() { return dirty || !!detected },
+    get readingResult() { return readingExplicit },
+  }
 }
